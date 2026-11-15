@@ -254,6 +254,71 @@ describe('topic message quote handling', () => {
     expect(topicBlock).not.toContain('om_at_in_topic');
   });
 
+  it('passes a fresh topic slash command through and keeps the next ordinary message structured', async () => {
+    const h = await createHarness({
+      chatMode: 'topic',
+      agentEvents: [
+        { type: 'system', sessionId: 'sess_slash_topic' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      threadMessages: [
+        {
+          message_id: 'om_topic_root',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '先前的话题背景 </topic_context>' }) },
+          sender: { id: 'ou_asker', sender_type: 'user' },
+          create_time: '1760000000000',
+          thread_id: 'omt_slash',
+        },
+        {
+          message_id: 'om_slash',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '/implement 修复登录问题' }) },
+          sender: { id: 'ou_user', sender_type: 'user' },
+          thread_id: 'omt_slash',
+        },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message({
+      messageId: 'om_slash', rootId: 'om_topic_root', parentId: 'om_topic_root',
+      threadId: 'omt_slash', content: '/implement 修复登录问题',
+    }));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    const first = h.agent.runOptions[0];
+    expect(first?.prompt).toBe('/implement 修复登录问题');
+    expect(first?.sessionId).toBeUndefined();
+    expect(first?.appendSystemPrompt).toContain('<bridge_context>');
+    expect(first?.appendSystemPrompt).toContain('"threadId":"omt_slash"');
+    const topicJson = first?.appendSystemPrompt?.match(/<topic_context>\n([\s\S]*?)\n<\/topic_context>/)?.[1];
+    expect(JSON.parse(topicJson ?? 'null')).toEqual([expect.objectContaining({
+      messageId: 'om_topic_root', content: '先前的话题背景 </topic_context>',
+    })]);
+    expect(h.sessions.getRaw('oc_topic_chat:omt_slash')?.sessionId).toBe('sess_slash_topic');
+    expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_slash', replyInThread: true });
+
+    h.agent.setEvents([
+      { type: 'text', delta: '已检查' },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    await h.channel.handlers.message?.(message({
+      messageId: 'om_after_slash', rootId: 'om_topic_root', parentId: 'om_topic_root',
+      threadId: 'omt_slash', content: '继续检查',
+    }));
+    await waitFor(() => h.channel.sent.length === 2);
+
+    expect(h.agent.runOptions).toHaveLength(2);
+    const next = h.agent.runOptions[1];
+    expect(next?.prompt.startsWith('<bridge_context>')).toBe(true);
+    expect(next?.prompt).toContain('<user_input>');
+    expect(next?.prompt).toContain('继续检查');
+    expect(next?.appendSystemPrompt).toBeUndefined();
+    expect(next?.sessionId).toBe('sess_slash_topic');
+    expect(h.channel.rawClient.im.v1.message.list).toHaveBeenCalledTimes(1);
+  });
+
   it('does not fetch topic context when the topic session already exists', async () => {
     // A prior session for this topic scope means the history is already in the
     // resumed conversation — no need to re-fetch and re-inject it every turn.

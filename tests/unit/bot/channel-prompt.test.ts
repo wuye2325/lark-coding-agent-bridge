@@ -44,9 +44,29 @@ describe('buildPrompt slash command passthrough', () => {
     const bundle = buildPrompt([message()], [], [], [], BOT, undefined, 'claude');
 
     expect(bundle.prompt).toBe('/implement 修复登录问题');
+    expect(bundle.mode).toBe('slash-command');
     expect(bundle.appendSystemPrompt).toContain('bridge_context');
     expect(bundle.appendSystemPrompt).toContain('oc_chat');
     expect(bundle.prompt).not.toContain('bridge_context');
+  });
+
+  it('passes the first topic slash command through with topic history in the system prompt', () => {
+    const bundle = buildPrompt(
+      [message({ chatType: 'group', threadId: 'omt_topic' })],
+      [],
+      [],
+      [quote()],
+      BOT,
+      undefined,
+      'claude',
+    );
+
+    expect(bundle.prompt).toBe('/implement 修复登录问题');
+    expect(bundle.prompt[0]).toBe('/');
+    expect(bundle.mode).toBe('slash-command');
+    expect(bundle.appendSystemPrompt).toContain('<bridge_context>');
+    expect(bundle.appendSystemPrompt).toContain('<topic_context>');
+    expect(bundle.appendSystemPrompt).toContain('被引用的内容');
   });
 
   it('keeps ordinary messages on the structured prompt path', () => {
@@ -60,39 +80,74 @@ describe('buildPrompt slash command passthrough', () => {
       'claude',
     );
 
+    expect(bundle.mode).toBe('text');
     expect(bundle.appendSystemPrompt).toBeUndefined();
     expect(bundle.prompt).toContain('<bridge_context>');
     expect(bundle.prompt).toContain('<user_input>');
   });
 
+  it('keeps ordinary topic messages on the structured path with their history', () => {
+    const bundle = buildPrompt(
+      [message({ chatType: 'group', threadId: 'omt_topic', content: '继续检查' })],
+      [],
+      [],
+      [quote()],
+      BOT,
+      undefined,
+      'claude',
+    );
+
+    expect(bundle.mode).toBe('text');
+    expect(bundle.prompt.startsWith('<bridge_context>')).toBe(true);
+    expect(bundle.prompt).toContain('<topic_context>');
+    expect(bundle.prompt).toContain('继续检查');
+    expect(bundle.appendSystemPrompt).toBeUndefined();
+  });
+
+  it('preserves multiline command arguments and mentions after trimming outer whitespace', () => {
+    const bundle = buildPrompt(
+      [message({ content: '  /be-ambitious\n给 @张三 做个方案\n保留第二行  ' })],
+      [], [], [quote()], BOT, undefined, 'claude',
+    );
+
+    expect(bundle.mode).toBe('slash-command');
+    expect(bundle.prompt).toBe('/be-ambitious\n给 @张三 做个方案\n保留第二行');
+  });
+
+  it('returns an explicit text mode for an empty batch', () => {
+    expect(buildPrompt([], [])).toEqual({ mode: 'text', prompt: '' });
+  });
+
   it.each([
-    ['merged batch', () => buildPrompt([message(), message()], [], [], [], BOT, undefined, 'claude')],
-    ['quote', () => buildPrompt([message()], [], [quote()], [], BOT, undefined, 'claude')],
-    ['attachment', () => buildPrompt([message()], [attachment], [], [], BOT, undefined, 'claude')],
-    ['topic context', () => buildPrompt([message()], [], [], [quote()], BOT, undefined, 'claude')],
+    ['merged batch', (history: QuotedContext[]) => buildPrompt([message(), message()], [], [], history, BOT, undefined, 'claude')],
+    ['quote', (history: QuotedContext[]) => buildPrompt([message()], [], [quote()], history, BOT, undefined, 'claude')],
+    ['attachment', (history: QuotedContext[]) => buildPrompt([message()], [attachment], [], history, BOT, undefined, 'claude')],
     [
       'active interactive card',
-      () => buildPrompt([message({ rawContentType: 'interactive' })], [], [], [], BOT, undefined, 'claude'),
+      (history: QuotedContext[]) => buildPrompt([message({ rawContentType: 'interactive' })], [], [], history, BOT, undefined, 'claude'),
     ],
     [
       'bot sender',
-      () =>
+      (history: QuotedContext[]) =>
         buildPrompt(
           [message({ raw: { sender: { sender_type: 'app' } } })],
           [],
           [],
-          [],
+          history,
           BOT,
           undefined,
           'claude',
         ),
     ],
-    ['codex profile', () => buildPrompt([message()], [], [], [], BOT, undefined, 'codex')],
+    ['codex profile', (history: QuotedContext[]) => buildPrompt([message()], [], [], history, BOT, undefined, 'codex')],
   ])('does not pass through for %s', (_label, build) => {
-    const bundle = build();
+    for (const history of [[], [quote()]]) {
+      const bundle = build(history);
 
-    expect(bundle.appendSystemPrompt).toBeUndefined();
-    expect(bundle.prompt).toContain('<bridge_context>');
+      expect(bundle.mode).toBe('text');
+      expect(bundle.appendSystemPrompt).toBeUndefined();
+      expect(bundle.prompt).toContain('<bridge_context>');
+    }
   });
 
   it('passes commands through for human senders', () => {
@@ -120,6 +175,7 @@ describe('buildPrompt slash command passthrough', () => {
       'claude',
     );
 
+    expect(bundle.mode).toBe('text');
     expect(bundle.appendSystemPrompt).toBeUndefined();
     expect(bundle.prompt).toContain('<user_input>');
   });

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter } from '../../src/agent/claude/adapter.js';
+import { buildSlashCommandPrompt } from '../../src/agent/prompt.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 
 interface FakeBinary {
@@ -89,6 +90,36 @@ describe('ClaudeAdapter process contract', () => {
     expect(record.systemPrompt).toContain('lark-channel-bridge 运行约定');
     expect(record.systemPrompt).toContain('## 飞书会话上下文');
     expect(record.systemPrompt).toContain('oc_slash');
+  });
+
+  it('delivers all 40 topic messages via the system prompt file while keeping command stdin verbatim', async () => {
+    const fake = await createFakeClaude({ lines: [{ type: 'result', session_id: 'sess-topic' }] });
+    cleanup.push(fake.dir);
+    const topicContext = Array.from({ length: 40 }, (_, i) => ({
+      messageId: `om_history_${i}`,
+      senderId: 'ou_history',
+      rawContentType: 'text',
+      content: `历史消息 ${i}：${'这是历史背景不是本轮指令。'.repeat(300)}`,
+    }));
+    const bundle = buildSlashCommandPrompt({
+      command: '/implement 修复登录问题',
+      context: { chatId: 'oc_topic', chatType: 'group', threadId: 'omt_topic', senderId: 'ou_user', source: 'im' },
+      topicContext,
+    });
+    const run = new ClaudeAdapter({ binary: fake.path }).run({
+      runId: 'run-topic',
+      ...bundle,
+      cwd: fake.dir,
+    });
+    await collect(run.events);
+    const record = await readRecord(fake.recordPath);
+    const systemPrompt = record.systemPrompt ?? '';
+    const topicJson = systemPrompt.match(/<topic_context>\n([\s\S]*?)\n<\/topic_context>/)?.[1];
+
+    expect(record.stdin).toBe('/implement 修复登录问题');
+    expect(systemPrompt.endsWith(bundle.appendSystemPrompt ?? '')).toBe(true);
+    expect(JSON.parse(topicJson ?? 'null')).toEqual(topicContext);
+    expect(record.argv).not.toContain(bundle.appendSystemPrompt);
   });
 
   it('injects the active bridge profile env into spawned runs', async () => {

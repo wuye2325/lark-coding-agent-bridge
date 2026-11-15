@@ -1042,7 +1042,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const { prompt, appendSystemPrompt } = builtPrompt;
   log.info('prompt', 'built', {
     promptChars: prompt.length,
-    promptMode: appendSystemPrompt ? 'slash-command' : 'text',
+    promptMode: builtPrompt.mode,
     quotes: quotes.length,
     topicContext: topicContext.length,
     ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
@@ -2078,7 +2078,7 @@ export function buildPrompt(
   agentKind?: AgentKind,
 ): AgentPromptBundle {
   const first = batch[0];
-  if (!first) return { prompt: '' };
+  if (!first) return { mode: 'text', prompt: '' };
 
   const fileKeys = batch.flatMap((m) => m.resources.map((r) => r.fileKey));
   // When the debounce window merged messages (possibly from several senders —
@@ -2123,16 +2123,21 @@ export function buildPrompt(
     batch,
     attachments,
     quotes,
-    topicContext,
     agentKind,
     senderType,
     userPart,
   });
   if (slashCommand) {
-    return buildSlashCommandPrompt({ command: slashCommand, context, instructions });
+    return buildSlashCommandPrompt({
+      command: slashCommand,
+      context,
+      instructions,
+      topicContext: topicContext.map(toPromptTopicMessage),
+    });
   }
 
   return {
+    mode: 'text',
     prompt: buildAgentPrompt({
       context,
       instructions,
@@ -2152,7 +2157,6 @@ function resolveSlashCommand(input: {
   batch: NormalizedMessage[];
   attachments: LocalAttachment[];
   quotes: QuotedContext[];
-  topicContext: QuotedContext[];
   agentKind?: AgentKind;
   senderType: 'user' | 'bot' | undefined;
   userPart: string;
@@ -2167,10 +2171,9 @@ function resolveSlashCommand(input: {
   // than NormalizedMessage.senderIsBot (which only matches the literal `bot`).
   if (input.senderType === 'bot') return undefined;
   if (first.rawContentType === 'interactive') return undefined;
-  // Merged batches, quotes, topic history, and attachments all need the
-  // structured prompt; the command would no longer be the whole input.
+  // 合并消息、引用和附件仍需结构化 prompt；话题历史则随系统提示携带。
   if (input.batch.length !== 1) return undefined;
-  if (input.attachments.length > 0 || input.quotes.length > 0 || input.topicContext.length > 0) {
+  if (input.attachments.length > 0 || input.quotes.length > 0) {
     return undefined;
   }
   const command = input.userPart.trim();
