@@ -726,8 +726,7 @@
       const files = [...new Set(tools.filter((tool) => tool.status === 'done' && tool.filePath).map((tool) => tool.filePath))];
       const running = scenario.terminal === 'running';
       let color = 'green';
-      let tag = errors.length ? `已完成 · ${errors.length} 次工具错误` : '已完成';
-      if (errors.length) color = 'orange';
+      let tag = '已完成';
       if (running) { color = 'wathet'; tag = '运行中 ⏳'; }
       if (scenario.terminal === 'interrupted') { color = 'grey'; tag = '已中断'; }
       if (scenario.terminal === 'timeout') { color = 'orange'; tag = '已超时'; }
@@ -830,13 +829,8 @@ ${view.tag}` : ''}`;
       tag.className = `header-tag ${view.color === 'wathet' ? 'blue' : view.color}`;
       tag.textContent = view.tag;
       document.getElementById('answerMarkdown').textContent = view.answer;
-      document.getElementById('resultStats').innerHTML = [
-        `${view.total} 次工具调用`, `${view.success} 次成功`, `${view.errors} 次错误`,
-        ...(view.pending ? [`${view.pending} 次${view.running ? '进行中' : '未完成'}`] : [])
-      ].map((label) => `<span>${label}</span>`).join('');
-      const notice = document.getElementById('errorNotice');
-      notice.hidden = view.errors === 0;
-      notice.textContent = `⚠️ 本轮记录到 ${view.errors} 次工具错误。${view.showTools ? '首个错误详情如下，其余错误已收拢。' : '已按设置隐藏工具详情。'}`;
+      document.getElementById('resultStats').innerHTML = '';
+      document.getElementById('errorNotice').hidden = true;
       const tools = document.getElementById('toolsArea');
       const errors = view.visibleTools.filter((tool) => tool.status === 'error');
       // CoT 已展示正常工具过程，结果卡片只保留关键错误证据。

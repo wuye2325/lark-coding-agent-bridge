@@ -381,7 +381,7 @@ describe('topic message quote handling', () => {
       header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
     } }).card;
     expect(resultCard?.header?.text_tag_list?.[0]?.text?.content).toBe('已完成');
-    expect(JSON.stringify(resultCard)).toContain('工具调用：0 次 · 成功 0 · 错误 0');
+    expect(JSON.stringify(resultCard)).not.toContain('工具调用：');
     expect(JSON.stringify(resultCard)).toContain('未返回内容');
     expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });

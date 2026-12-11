@@ -626,11 +626,6 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
         "vertical_spacing": "8px",
       },
       {
-        "content": "⚠️ 本轮记录到 1 次工具错误。首个错误详情如下，其余错误已收拢。",
-        "tag": "markdown",
-        "text_size": "notation",
-      },
-      {
         "border": {
           "color": "red",
           "corner_radius": "5px",

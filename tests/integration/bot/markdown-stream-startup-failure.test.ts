@@ -838,10 +838,11 @@ describe('CoT 与最终结果卡片联动', () => {
     );
     expect(result?.body?.elements?.at(-1)?.content).toContain('处理时长');
     expect(result?.header?.text_tag_list?.[0]).toMatchObject({
-      text: { content: '已完成 · 1 次工具错误' },
-      color: 'orange',
+      text: { content: '已完成' },
+      color: 'green',
     });
-    expect(resultJson).toContain('工具调用：1 次 · 成功 0 · 错误 1');
+    expect(resultJson).not.toContain('工具调用：');
+    expect(resultJson).not.toContain('本轮记录到');
   });
 
   it.each(['card', 'markdown', 'text'] as const)(
@@ -944,8 +945,8 @@ describe('CoT 与最终结果卡片联动', () => {
       } else {
         expect(finalContent.card).toBeDefined();
         expect(finalContent.markdown).toBeUndefined();
-        expect(finalJson).toContain('工具调用：2 次 · 成功 1 · 错误 1');
-        expect(finalJson).toContain('已完成 · 1 次工具错误');
+        expect(finalJson).not.toContain('工具调用：');
+        expect(finalJson).not.toContain('次工具错误');
         if (showToolCalls) expect(finalJson).toContain('MATRIX_ERROR_OUTPUT');
         else expect(finalJson).not.toContain('MATRIX_ERROR_OUTPUT');
       }
@@ -1016,8 +1017,8 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(resultJson).toContain('📝 写入文件清单（2 个文件）');
     expect(resultJson).toContain('src/写入文件.ts');
     expect(resultJson).toContain('analysis/book.ipynb');
-    expect(resultJson).toContain('工具调用：4 次 · 成功 3 · 错误 1');
-    expect(resultJson).toContain('已完成 · 1 次工具错误');
+    expect(resultJson).not.toContain('工具调用：');
+    expect(resultJson).not.toContain('次工具错误');
     expect(resultJson).not.toMatch(/private\/failed\.ts|CONFIDENTIAL_ERROR_DETAIL|Edit|Write|NotebookEdit/);
     expect(cotBodies.join('\n')).not.toMatch(
       /CONFIDENTIAL_ERROR_DETAIL|TOOL_CALL_ARGS/,
@@ -1076,7 +1077,7 @@ describe('CoT 与最终结果卡片联动', () => {
 
     expect(Buffer.byteLength(resultJson, 'utf8')).toBeLessThan(15_000);
     expect(resultJson).toContain('FINAL_ANSWER_START');
-    expect(resultJson).toContain('已完成 · 1 次工具错误');
+    expect(resultJson).not.toContain('次工具错误');
     expect(resultJson).toContain('📝 写入文件清单（20 个文件）');
     expect(resultJson).toContain('另有');
     expect(resultJson).not.toMatch(/HIDDEN_BUDGET_ERROR|@example\.com/);
@@ -1102,7 +1103,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(h.channel.sent).toHaveLength(1);
     const resultJson = JSON.stringify(h.channel.sent[0]?.content);
     expect(resultJson).toContain('已完成');
-    expect(resultJson).toContain('工具调用：0 次 · 成功 0 · 错误 0');
+    expect(resultJson).not.toContain('工具调用：');
     expect(resultJson).toContain('未返回内容');
     const card = h.channel.sent[0]?.content as { card?: { header?: {
       template?: string;
@@ -1112,7 +1113,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(card.card?.header?.text_tag_list?.[0]?.color).toBe('green');
   });
 
-  it('没有最终正文的中断仍优先显示终态并列出未完成调用', async () => {
+  it('没有最终正文的中断仍优先显示终态', async () => {
     const cotUrls = mockCotApi(false);
     const h = await createHarness({
       agentKind: 'codex',
@@ -1147,7 +1148,7 @@ describe('CoT 与最终结果卡片联动', () => {
       color: 'neutral',
     });
     const resultJson = JSON.stringify(card.card);
-    expect(resultJson).toContain('工具调用：2 次 · 成功 0 · 错误 1 · 未完成 1');
+    expect(resultJson).not.toContain('工具调用：');
     expect(resultJson).not.toMatch(/中断前的过程文本|Bash|Read|hidden failure|hidden error|hidden path/);
   });
 
@@ -1308,7 +1309,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(cards[0]).not.toContain('CoT 更新失败时的过程文本');
   });
 
-  it('CoT 关闭且工具隐藏时省略过程卡片并显示完整统计', async () => {
+  it('CoT 关闭且工具隐藏时省略过程卡片并只保留最终答复', async () => {
     const progressCards: unknown[] = [];
     const h = await createHarness({
       agentKind: 'codex',
@@ -1339,11 +1340,11 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(h.channel.sent).toHaveLength(1);
     const resultJson = JSON.stringify(h.channel.sent[0]?.content);
     expect(resultJson).toContain('交互卡片最终答复');
-    expect(resultJson).toContain('工具调用：1 次 · 成功 1 · 错误 0');
+    expect(resultJson).not.toContain('工具调用：');
     expect(resultJson).not.toMatch(/Bash|hidden card command|hidden card output/);
   });
 
-  it('Claude card 回退在正文为空时仍发送终态与工具错误统计', async () => {
+  it('Claude card 回退在正文为空时仍发送终态', async () => {
     const h = await createHarness({
       agentKind: 'claude',
       messageReply: 'card',
@@ -1363,8 +1364,9 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(h.channel.sent).toHaveLength(1);
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_claude_empty_card' });
     const resultJson = JSON.stringify(h.channel.sent[0]?.content);
-    expect(resultJson).toContain('已完成 · 1 次工具错误');
-    expect(resultJson).toContain('工具调用：1 次 · 成功 0 · 错误 1');
+    expect(resultJson).toContain('已完成');
+    expect(resultJson).not.toContain('次工具错误');
+    expect(resultJson).not.toContain('工具调用：');
     expect(resultJson).not.toMatch(/Bash|hidden command|hidden output/);
   });
 
@@ -1502,9 +1504,7 @@ describe('CoT 与最终结果卡片联动', () => {
       text: { content: label },
       color,
     });
-    expect(resultJson).toContain(finalText
-      ? '工具调用：1 次 · 成功 0 · 错误 0 · 未完成 1'
-      : '工具调用：1 次 · 成功 0 · 错误 0');
+    expect(resultJson).not.toContain('工具调用：');
     expect(resultJson).not.toMatch(/Bash|hidden command/);
     if (finalText) {
       expect(resultJson).toContain(finalText);

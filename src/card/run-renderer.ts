@@ -73,10 +73,8 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     options.agentName !== undefined ||
     options.workspaceName !== undefined ||
     options.runTopic !== undefined ||
-    options.durationMs !== undefined ||
-    options.toolStats !== undefined;
+    options.durationMs !== undefined;
 
-  if (options.toolStats) elements.push(noteMd(toolStatsText(options.toolStats)));
   const resultContentStart = elements.length;
 
   if (state.reasoning.content) {
@@ -105,14 +103,12 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     elements.push(writtenFilesElement);
   }
 
-  const errorCount = options.toolStats?.errors ?? toolErrorsFromState(state).length;
   const showToolDetails = options.showToolDetails !== false;
   const firstToolError = showToolDetails
     ? options.firstToolError ?? firstToolErrorFromState(state)
     : undefined;
-  if (state.terminal !== 'running' && errorCount > 0) {
-    elements.push(noteMd(toolErrorWarning(errorCount, firstToolError !== undefined)));
-    if (firstToolError) elements.push(toolErrorPanel(firstToolError));
+  if (state.terminal !== 'running' && firstToolError) {
+    elements.push(toolErrorPanel(firstToolError));
   }
 
   if (state.terminal === 'interrupted') {
@@ -351,8 +347,7 @@ function compactHeader<T extends { header?: unknown }>(card: T): void {
 }
 
 function runHeader(state: RunState, options: RunCardRenderOptions): object {
-  const stats = options.toolStats;
-  const status = runStatus(state, stats);
+  const status = runStatus(state);
   const subtitle = state.terminal === 'running' ? runningStage(state) : '';
 
   return {
@@ -369,10 +364,7 @@ function runHeader(state: RunState, options: RunCardRenderOptions): object {
   };
 }
 
-function runStatus(
-  state: RunState,
-  stats?: RunToolStats,
-): { label: string; color: string; template: string } {
+function runStatus(state: RunState): { label: string; color: string; template: string } {
   if (state.terminal === 'interrupted') {
     return { label: '已中断', color: 'neutral', template: 'grey' };
   }
@@ -381,13 +373,6 @@ function runStatus(
   }
   if (state.terminal === 'error') {
     return { label: '运行失败', color: 'red', template: 'red' };
-  }
-  if (state.terminal === 'done' && stats && stats.errors > 0) {
-    return {
-      label: `已完成 · ${stats.errors} 次工具错误`,
-      color: 'orange',
-      template: 'orange',
-    };
   }
   if (state.terminal === 'done') return { label: '已完成', color: 'green', template: 'green' };
   return { label: '运行中', color: 'wathet', template: 'wathet' };
@@ -414,11 +399,6 @@ function runningStage(state: RunState): string {
   return '正在思考';
 }
 
-function toolStatsText(stats: RunToolStats): string {
-  const counts = `🧰 工具调用：${stats.total} 次 · 成功 ${stats.succeeded} · 错误 ${stats.errors}`;
-  return stats.unfinished === undefined ? counts : `${counts} · 未完成 ${stats.unfinished}`;
-}
-
 function writtenFilesPanel(
   files: string[],
   visibleCount = files.length,
@@ -442,12 +422,6 @@ function writtenFilesPanel(
     padding: '8px 8px 8px 8px',
     elements: [{ tag: 'markdown', content: lines.join('\n'), text_size: 'notation' }],
   };
-}
-
-function toolErrorWarning(count: number, detailsVisible: boolean): string {
-  return detailsVisible
-    ? `⚠️ 本轮记录到 ${count} 次工具错误。首个错误详情如下，其余错误已收拢。`
-    : `⚠️ 本轮记录到 ${count} 次工具错误，已按设置隐藏工具详情。`;
 }
 
 function toolErrorPanel(tool: ToolEntry): object {

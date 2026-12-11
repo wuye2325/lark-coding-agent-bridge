@@ -112,7 +112,7 @@ describe('run card renderer snapshots', () => {
       text: { tag: 'plain_text', content: '运行失败' },
       color: 'red',
     });
-    expect(JSON.stringify(card.body?.elements)).toContain('工具调用：3 次 · 成功 1 · 错误 1 · 未完成 1');
+    expect(JSON.stringify(card.body?.elements)).not.toContain('工具调用：');
     expect(JSON.stringify(card.body?.elements)).toContain('agent crashed');
   });
 
@@ -216,6 +216,44 @@ describe('run card renderer snapshots', () => {
     expect(errorPanel).toBeDefined();
     expect(errorPanel?.expanded).toBe(false);
     expect(expandedPanels).toHaveLength(0);
+  });
+
+  it('已完成卡片不显示工具统计与错误提示，仅在显示工具详情时保留首个错误面板', () => {
+    const state = stateFrom([
+      { type: 'tool_use', id: 'error', name: 'Bash', input: { command: 'fail' } },
+      { type: 'tool_result', id: 'error', output: 'ERROR_OUTPUT', isError: true },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    const render = (showToolDetails: boolean) =>
+      renderCard(state, {
+        agentName: '🤖 Codex',
+        workspaceName: 'bridge',
+        toolStats: { total: 1, succeeded: 0, errors: 1 },
+        showToolDetails,
+      }) as {
+        header?: {
+          template?: string;
+          text_tag_list?: Array<{ text?: { content?: string }; color?: string }>;
+        };
+        body?: { elements?: unknown[] };
+      };
+
+    const shown = render(true);
+    const shownJson = JSON.stringify(shown);
+    expect(shown.header?.template).toBe('green');
+    expect(shown.header?.text_tag_list?.[0]).toMatchObject({
+      text: { content: '已完成' },
+      color: 'green',
+    });
+    expect(shownJson).not.toContain('工具调用：');
+    expect(shownJson).not.toContain('本轮记录到');
+    expect(shownJson).toContain('ERROR_OUTPUT');
+
+    const hidden = render(false);
+    const hiddenJson = JSON.stringify(hidden);
+    expect(hiddenJson).not.toContain('工具调用：');
+    expect(hiddenJson).not.toContain('本轮记录到');
+    expect(hiddenJson).not.toContain('ERROR_OUTPUT');
   });
 
   it('limits first-error output to 500 characters', () => {
@@ -363,8 +401,8 @@ describe('run card renderer snapshots', () => {
     );
 
     expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(14_000);
-    expect(card.header?.template).toBe('orange');
-    expect(card.header?.text_tag_list?.[0]?.text?.content).toContain('已完成 · 1 次工具错误');
+    expect(card.header?.template).toBe('green');
+    expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('已完成');
     expect(cardJson).toContain('PRIMARY_ANSWER');
     expect(cardJson).toContain('KEY_ERROR_EVIDENCE');
     expect(cardJson).toContain('📝 写入文件清单（50 个文件）');
@@ -450,7 +488,7 @@ describe('run card renderer snapshots', () => {
     });
   });
 
-  it('gives timeout status priority over tool warnings and preserves unfinished counts', () => {
+  it('gives timeout status priority over tool error details', () => {
     const timedOut = markIdleTimeout(stateFrom([
       { type: 'tool_use', id: 'tool-pending', name: 'Bash', input: { command: 'secret' } },
     ]), 15);
@@ -473,7 +511,7 @@ describe('run card renderer snapshots', () => {
       text: { content: '已超时' },
       color: 'orange',
     });
-    expect(JSON.stringify(card.body?.elements)).toContain('工具调用：2 次 · 成功 0 · 错误 1 · 未完成 1');
+    expect(JSON.stringify(card.body?.elements)).not.toContain('工具调用：');
   });
 
   it('renders markdown text mode without card-only controls', () => {

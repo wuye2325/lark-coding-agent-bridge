@@ -6,7 +6,10 @@ export interface RunTopicMessage {
   mentions?: readonly { key?: string; name?: string }[];
 }
 
-const DEFAULT_TOPIC_CODE_POINTS = 24;
+const DEFAULT_TOPIC_CODE_POINTS = 48;
+const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?]/u;
+const TOPIC_BOUNDARY_LOOKBACK = 12;
+const TOPIC_MIN_BOUNDARY_PREFIX = 8;
 
 export function extractRunTopic(messages: readonly RunTopicMessage[]): string | undefined {
   const fileKeys = messages.flatMap((message) => message.resources.map(({ fileKey }) => fileKey));
@@ -15,12 +18,28 @@ export function extractRunTopic(messages: readonly RunTopicMessage[]): string | 
     const withoutMentions = normalizeTopicText(stripMentionRefs(withAttachmentsRemoved, message.mentions));
     const text = normalizeTopicText(withoutMentions ? withAttachmentsRemoved : withoutMentions);
     if (!text) continue;
-    const masked = maskEmails(text);
-    const points = Array.from(masked);
-    if (points.length <= DEFAULT_TOPIC_CODE_POINTS) return masked;
-    return `${points.slice(0, DEFAULT_TOPIC_CODE_POINTS - 1).join('')}…`;
+    return truncateTopic(maskEmails(text));
   }
   return undefined;
+}
+
+function truncateTopic(text: string): string {
+  const points = Array.from(text);
+  if (points.length <= DEFAULT_TOPIC_CODE_POINTS) return text;
+  // 省略号占用 1 个码点，正文最多保留 DEFAULT_TOPIC_CODE_POINTS - 1 个。
+  const budget = DEFAULT_TOPIC_CODE_POINTS - 1;
+  let cut = budget;
+  const lowestBoundary = Math.max(
+    TOPIC_MIN_BOUNDARY_PREFIX,
+    budget - TOPIC_BOUNDARY_LOOKBACK,
+  );
+  for (let index = budget - 1; index >= lowestBoundary; index -= 1) {
+    if (TOPIC_TRUNCATION_BOUNDARY.test(points[index] ?? '')) {
+      cut = index;
+      break;
+    }
+  }
+  return `${points.slice(0, cut).join('')}…`;
 }
 
 function normalizeTopicText(text: string): string {
