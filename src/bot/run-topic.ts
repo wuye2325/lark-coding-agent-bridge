@@ -7,9 +7,9 @@ export interface RunTopicMessage {
 }
 
 const DEFAULT_TOPIC_CODE_POINTS = 48;
-const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?]/u;
+const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?）】》」』”’〕〉—–…⋯]/u;
+const TOPIC_CLOSING_BOUNDARY = /[）】》」』”’〕〉]/u;
 const TOPIC_BOUNDARY_LOOKBACK = 12;
-const TOPIC_MIN_BOUNDARY_PREFIX = 8;
 
 export function extractRunTopic(messages: readonly RunTopicMessage[]): string | undefined {
   const fileKeys = messages.flatMap((message) => message.resources.map(({ fileKey }) => fileKey));
@@ -29,13 +29,13 @@ function truncateTopic(text: string): string {
   // 省略号占用 1 个码点，正文最多保留 DEFAULT_TOPIC_CODE_POINTS - 1 个。
   const budget = DEFAULT_TOPIC_CODE_POINTS - 1;
   let cut = budget;
-  const lowestBoundary = Math.max(
-    TOPIC_MIN_BOUNDARY_PREFIX,
-    budget - TOPIC_BOUNDARY_LOOKBACK,
-  );
+  // 只在接近上限的窗口内找标点，避免为早先的标点牺牲过多正文。
+  const lowestBoundary = Math.max(0, budget - TOPIC_BOUNDARY_LOOKBACK);
   for (let index = budget - 1; index >= lowestBoundary; index -= 1) {
-    if (TOPIC_TRUNCATION_BOUNDARY.test(points[index] ?? '')) {
-      cut = index;
+    const boundary = points[index] ?? '';
+    if (TOPIC_TRUNCATION_BOUNDARY.test(boundary)) {
+      // 收尾类标点保留在标题内，其余标点取其之前的正文。
+      cut = TOPIC_CLOSING_BOUNDARY.test(boundary) ? index + 1 : index;
       break;
     }
   }

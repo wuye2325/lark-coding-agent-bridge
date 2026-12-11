@@ -30,17 +30,9 @@ export interface RunCardRenderOptions {
   workspaceName?: string;
   runTopic?: string;
   durationMs?: number;
-  toolStats?: RunToolStats;
   writtenFiles?: string[];
   firstToolError?: ToolEntry;
   showToolDetails?: boolean;
-}
-
-export interface RunToolStats {
-  total: number;
-  succeeded: number;
-  errors: number;
-  unfinished?: number;
 }
 
 interface MarkdownElement {

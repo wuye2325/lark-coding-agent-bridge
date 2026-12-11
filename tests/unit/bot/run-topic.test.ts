@@ -44,6 +44,11 @@ describe('任务主题提取', () => {
       mentions: [],
       resources: [],
     }])).toBe(`${'甲'.repeat(40)}…`);
+    expect(extractRunTopic([{
+      content: `${'第'.repeat(43)}（一期）${'内容'.repeat(10)}`,
+      mentions: [],
+      resources: [],
+    }])).toBe(`${'第'.repeat(43)}（一期）…`);
   });
 
   it('有正文时保留结构化的人类 @ 对象，纯 @ 消息才跳过', () => {

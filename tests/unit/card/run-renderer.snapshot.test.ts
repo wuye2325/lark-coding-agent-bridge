@@ -75,7 +75,7 @@ describe('run card renderer snapshots', () => {
     expectCard(markIdleTimeout(stateFrom([{ type: 'text', delta: 'partial' }]), 15)).toMatchSnapshot();
   });
 
-  it('renders run metadata and full tool counts on an exceptional result card', () => {
+  it('renders run metadata on an exceptional result card', () => {
     const state: RunState = {
       blocks: [{ kind: 'text', content: '最终答复', streaming: false }],
       reasoning: { content: '', active: false },
@@ -88,7 +88,6 @@ describe('run card renderer snapshots', () => {
       agentName: '🤖 Codex',
       workspaceName: 'lark-coding-agent-bridge',
       durationMs: 62_000,
-      toolStats: { total: 3, succeeded: 1, errors: 1, unfinished: 1 },
     }) as {
       header?: {
         title?: { content?: string };
@@ -228,7 +227,6 @@ describe('run card renderer snapshots', () => {
       renderCard(state, {
         agentName: '🤖 Codex',
         workspaceName: 'bridge',
-        toolStats: { total: 1, succeeded: 0, errors: 1 },
         showToolDetails,
       }) as {
         header?: {
@@ -307,7 +305,6 @@ describe('run card renderer snapshots', () => {
         agentName: '🤖 Claude Code',
         workspaceName: 'demo',
         durationMs: 1_200,
-        toolStats: { total: 1, succeeded: 0, errors: 1 },
         firstToolError: {
           id: 'e',
           name: 'Bash',
@@ -371,7 +368,6 @@ describe('run card renderer snapshots', () => {
       agentName: '🤖 Claude Code',
       workspaceName: 'bridge',
       durationMs: 1_250,
-      toolStats: { total: 51, succeeded: 50, errors: 1 },
       terminalActions: {
         actions: [
           { label: '生成摘要', prompt: '将本轮主要结论整理成一段摘要' },
@@ -432,7 +428,6 @@ describe('run card renderer snapshots', () => {
     const card = renderCard(stateFrom(events), {
       agentName: '🤖 Codex',
       workspaceName: 'bridge',
-      toolStats: { total: 201, succeeded: 200, errors: 0 },
       signCallback: (action) => `signed-${action}`,
     }) as {
       header?: { template?: string; text_tag_list?: Array<{ text?: { content?: string } }> };
@@ -466,7 +461,6 @@ describe('run card renderer snapshots', () => {
     const card = renderCard(state, {
       agentName: '🤖 Codex',
       workspaceName: 'bridge',
-      toolStats: { total: 1, succeeded: 0, errors: 0 },
     }) as {
       header?: {
         template?: string;
@@ -486,6 +480,7 @@ describe('run card renderer snapshots', () => {
       text: { content: '运行中' },
       color: 'wathet',
     });
+    expect(JSON.stringify(card.body?.elements)).not.toContain('工具调用：');
   });
 
   it('gives timeout status priority over tool error details', () => {
@@ -497,7 +492,6 @@ describe('run card renderer snapshots', () => {
       agentName: '🤖 Claude Code',
       workspaceName: 'bridge',
       durationMs: 62_000,
-      toolStats: { total: 2, succeeded: 0, errors: 1, unfinished: 1 },
     }) as {
       header?: {
         template?: string;

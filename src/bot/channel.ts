@@ -29,7 +29,6 @@ import {
   renderCard,
   writtenFilesFromState,
   type RunCardRenderOptions,
-  type RunToolStats,
 } from '../card/run-renderer';
 import {
   finalizeIfRunning,
@@ -1221,7 +1220,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     agentName: controls.profileConfig.agentKind === 'claude' ? '🤖 Claude Code' : '🤖 Codex',
     workspaceName: basename(cwd),
     ...(runTiming.durationMs !== undefined ? { durationMs: runTiming.durationMs } : {}),
-    toolStats: runToolStats(state),
     writtenFiles: writtenFilesFromState(state),
     showToolDetails: getShowToolCalls(controls.cfg),
     ...(getShowToolCalls(controls.cfg) ? { firstToolError: firstToolErrorFromState(state) } : {}),
@@ -1730,19 +1728,6 @@ async function sendFinalReply(input: {
     requireMessageReceipt(result, 'text');
     log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
   }
-}
-
-function runToolStats(state: RunState): RunToolStats {
-  const tools = state.blocks.flatMap((block) => block.kind === 'tool' ? [block.tool] : []);
-  const stats: RunToolStats = {
-    total: tools.length,
-    succeeded: tools.filter((tool) => tool.status === 'done').length,
-    errors: tools.filter((tool) => tool.status === 'error').length,
-  };
-  if (state.terminal === 'error' || state.terminal === 'interrupted' || state.terminal === 'idle_timeout') {
-    stats.unfinished = tools.filter((tool) => tool.status === 'running').length;
-  }
-  return stats;
 }
 
 function cotResultState(state: RunState): RunState {
