@@ -6,10 +6,10 @@ export interface RunTopicMessage {
   mentions?: readonly { key?: string; name?: string }[];
 }
 
-const DEFAULT_TOPIC_CODE_POINTS = 48;
+const DEFAULT_TOPIC_CODE_POINTS = 30;
 const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?）】》」』”’〕〉—–…⋯]/u;
 const TOPIC_CLOSING_BOUNDARY = /[）】》」』”’〕〉]/u;
-const TOPIC_BOUNDARY_LOOKBACK = 12;
+const TOPIC_BOUNDARY_LOOKBACK = 10;
 
 export function extractRunTopic(messages: readonly RunTopicMessage[]): string | undefined {
   const fileKeys = messages.flatMap((message) => message.resources.map(({ fileKey }) => fileKey));

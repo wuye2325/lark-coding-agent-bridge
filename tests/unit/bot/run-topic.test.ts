@@ -24,31 +24,31 @@ describe('任务主题提取', () => {
 
   it('先脱敏再按 Unicode 码点截断，避免邮箱被切成未识别的 @ 片段', () => {
     expect(extractRunTopic([{
-      content: `${'前'.repeat(40)}foo@example.com`,
+      content: `${'前'.repeat(22)}foo@example.com`,
       mentions: [],
       resources: [],
-    }])).toBe(`${'前'.repeat(40)}foo[at]…`);
-    const emojiTopic = extractRunTopic([{ content: `${'😀'.repeat(48)}尾`, mentions: [], resources: [] }]);
-    expect(emojiTopic).toBe(`${'😀'.repeat(47)}…`);
-    expect(Array.from(emojiTopic ?? '')).toHaveLength(48);
+    }])).toBe(`${'前'.repeat(22)}foo[at]…`);
+    const emojiTopic = extractRunTopic([{ content: `${'😀'.repeat(30)}尾`, mentions: [], resources: [] }]);
+    expect(emojiTopic).toBe(`${'😀'.repeat(29)}…`);
+    expect(Array.from(emojiTopic ?? '')).toHaveLength(30);
   });
 
-  it('48 码点以内完整保留，超出时在接近上限的标点处收尾', () => {
+  it('30 码点以内完整保留，超出时在接近上限的标点处收尾', () => {
     expect(extractRunTopic([{
-      content: '甲'.repeat(48),
+      content: '甲'.repeat(30),
       mentions: [],
       resources: [],
-    }])).toBe('甲'.repeat(48));
+    }])).toBe('甲'.repeat(30));
     expect(extractRunTopic([{
-      content: `${'甲'.repeat(40)}，${'乙'.repeat(20)}`,
+      content: `${'甲'.repeat(22)}，${'乙'.repeat(20)}`,
       mentions: [],
       resources: [],
-    }])).toBe(`${'甲'.repeat(40)}…`);
+    }])).toBe(`${'甲'.repeat(22)}…`);
     expect(extractRunTopic([{
-      content: `${'第'.repeat(43)}（一期）${'内容'.repeat(10)}`,
+      content: `${'第'.repeat(25)}（一期）${'内容'.repeat(10)}`,
       mentions: [],
       resources: [],
-    }])).toBe(`${'第'.repeat(43)}（一期）…`);
+    }])).toBe(`${'第'.repeat(25)}（一期）…`);
   });
 
   it('有正文时保留结构化的人类 @ 对象，纯 @ 消息才跳过', () => {
