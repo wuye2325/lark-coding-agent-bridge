@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { configFormCard, type ConfigFormOpts } from '../../../src/card/config-card';
+import { configFormCard, configSavedCard, type ConfigFormOpts } from '../../../src/card/config-card';
 
 const base: ConfigFormOpts = {
   agentKind: 'claude',
@@ -51,5 +51,21 @@ describe('configFormCard model picker', () => {
 
     const claude = JSON.stringify(configFormCard(base));
     expect(claude).not.toContain('gpt-6.1-terra');
+  });
+});
+
+describe('configFormCard replyInThreadInGroup picker', () => {
+  it('defaults to yes and reflects false when disabled', () => {
+    const defaultForm = JSON.stringify(configFormCard(base));
+    expect(defaultForm).toContain('"name":"reply_in_thread_in_group"');
+    expect(defaultForm).toContain('"name":"reply_in_thread_in_group","initial_option":"yes"');
+
+    const disabledForm = JSON.stringify(configFormCard({ ...base, replyInThreadInGroup: false }));
+    expect(disabledForm).toContain('"name":"reply_in_thread_in_group","initial_option":"no"');
+
+    expect(JSON.stringify(configSavedCard(base))).toContain('**群聊默认话题内回复**:`是`');
+    expect(JSON.stringify(configSavedCard({ ...base, replyInThreadInGroup: false }))).toContain(
+      '**群聊默认话题内回复**:`否`',
+    );
   });
 });

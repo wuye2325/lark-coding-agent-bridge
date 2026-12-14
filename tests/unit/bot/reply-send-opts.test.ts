@@ -30,4 +30,27 @@ describe('replySendOpts', () => {
       replySendOpts({ chatType: 'p2p', chatMode: 'group', messageId: 'om_dm' }),
     ).toEqual({ replyTo: 'om_dm' });
   });
+
+  it('stays flat in a regular group when replyInThreadInGroup is disabled', () => {
+    expect(
+      replySendOpts({
+        chatType: 'group',
+        chatMode: 'group',
+        messageId: 'om_root',
+        replyInThreadInGroup: false,
+      }),
+    ).toEqual({ replyTo: 'om_root' });
+  });
+
+  it('still replies in-thread in a topic group when replyInThreadInGroup is disabled', () => {
+    expect(
+      replySendOpts({
+        chatType: 'group',
+        chatMode: 'topic',
+        threadId: 'omt_topic',
+        messageId: 'om_in_topic',
+        replyInThreadInGroup: false,
+      }),
+    ).toEqual({ replyTo: 'om_in_topic', replyInThread: true });
+  });
 });

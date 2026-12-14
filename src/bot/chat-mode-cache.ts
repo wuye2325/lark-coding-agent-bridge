@@ -20,14 +20,14 @@ export type ChatMode = 'p2p' | 'group' | 'topic';
  * a normal chat, one session per chatId, no thread split". Doesn't crash.
  */
 export class ChatModeCache {
-  private readonly cache = new Map<string, ChatMode>();
+  private readonly cache = new Map<string, { mode: ChatMode; resolvedAt: number }>();
 
   async resolve(channel: LarkChannel, chatId: string): Promise<ChatMode> {
     const hit = this.cache.get(chatId);
-    if (hit) return hit;
+    if (hit) return hit.mode;
     try {
       const mode = await channel.getChatMode(chatId);
-      this.cache.set(chatId, mode);
+      this.cache.set(chatId, { mode, resolvedAt: Date.now() });
       log.info('chat', 'mode-resolved', { chatId, mode });
       return mode;
     } catch (err) {
@@ -42,5 +42,12 @@ export class ChatModeCache {
 
   invalidate(chatId: string): void {
     this.cache.delete(chatId);
+  }
+
+  invalidateIfStale(chatId: string, minAgeMs: number, now = Date.now()): boolean {
+    const hit = this.cache.get(chatId);
+    if (!hit || now - hit.resolvedAt < minAgeMs) return false;
+    this.cache.delete(chatId);
+    return true;
   }
 }

@@ -515,6 +515,102 @@ describe('topic message quote handling', () => {
     expect(h.channel.streams[0]?.options).not.toMatchObject({ replyInThread: true });
   });
 
+  it('keeps regular-group replies flat when replyInThreadInGroup is disabled', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '好的' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    h.controls.cfg.preferences = { ...(h.controls.cfg.preferences ?? {}), replyInThreadInGroup: false };
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_group_flat',
+        rootId: 'om_group_flat',
+        parentId: 'om_group_flat',
+        content: '@Bridge 平铺回复',
+      }),
+    );
+    await waitFor(() => h.channel.streams.length === 1);
+
+    expect(h.channel.streams[0]?.options).toEqual({ replyTo: 'om_group_flat' });
+  });
+
+  it('does not re-probe getChatMode on regular-group in-thread follow-ups within cooldown', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '好的' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    const getChatModeSpy = vi.spyOn(h.channel, 'getChatMode');
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_root_1',
+        rootId: 'om_root_1',
+        parentId: 'om_root_1',
+        content: '@Bridge 第一句',
+      }),
+    );
+    await waitFor(() => h.channel.streams.length === 1);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_followup_1',
+        rootId: 'om_root_1',
+        parentId: 'om_root_1',
+        threadId: 'omt_opened',
+        content: '@Bridge 追问',
+      }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 2);
+
+    expect(getChatModeSpy).toHaveBeenCalledTimes(1);
+    expect(h.channel.streams[0]?.options).toMatchObject({
+      replyTo: 'om_root_1',
+      replyInThread: true,
+    });
+  });
+
+  it('skips CoT bubble on regular-group opening turn so no flat bubble leaks at group root', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '首轮回答' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    h.controls.cfg.preferences = { ...(h.controls.cfg.preferences ?? {}), cotMessages: 'brief' };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_cot_open',
+        rootId: 'om_cot_open',
+        parentId: 'om_cot_open',
+        content: '@Bridge 开话题测试 CoT',
+      }),
+    );
+    await waitFor(() => h.channel.streams.length === 1);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(h.channel.streams[0]?.options).toMatchObject({
+      replyTo: 'om_cot_open',
+      replyInThread: true,
+    });
+    fetchSpy.mockRestore();
+  });
+
   it('keeps non-root reply quotes in topic chats', async () => {
     const h = await createHarness({
       quotedMessages: {

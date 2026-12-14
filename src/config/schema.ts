@@ -153,6 +153,13 @@ export interface AppPreferences {
    * Cloud-doc comments still require @-mention unconditionally.
    */
   requireMentionInGroup?: boolean;
+  /**
+   * Whether regular-group replies automatically open a topic via `reply_in_thread: true`
+   * anchored at the triggering message. Default `true`.
+   * Only controls regular groups (`chatMode === 'group'`); existing topics in topic groups
+   * always stay in-thread, and DMs always stay flat.
+   */
+  replyInThreadInGroup?: boolean;
   /** Access control — user/chat allowlists + admin gating. See AppAccess. */
   access?: AppAccess;
   /**
@@ -266,6 +273,15 @@ export function getRequireMentionInGroup(cfg: AppConfig): boolean {
     return profileAccess.requireMentionInGroup;
   }
   return true;
+}
+
+/**
+ * Resolve whether regular-group replies open a topic via `reply_in_thread: true`.
+ * Default `true` — undefined inherits the default. Topic-group replies inside an
+ * existing topic always stay in-thread regardless of this setting.
+ */
+export function getReplyInThreadInGroup(cfg?: Pick<AppConfig, 'preferences'>): boolean {
+  return cfg?.preferences?.replyInThreadInGroup !== false;
 }
 
 /**

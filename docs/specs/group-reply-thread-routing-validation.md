@@ -5,7 +5,10 @@
 ## 改动
 
 - 新增 `src/bot/reply-send-opts.ts` 的 `replySendOpts`：群聊回复带 `replyInThread: true`，以触发消息为锚点；topic 群留在原话题；DM 平铺；topic 群事件丢失 threadId 时仍平铺（既有行为，避免回复落进新话题）。
-- `src/bot/channel.ts` 的 runAgentBatch 发送参数、`src/commands/index.ts` 的 `commandReplyOptions` 共用该规则，斜杠命令与设置卡回复一并进话题，不再各自拼装。
+- 新增可配置项 `preferences.replyInThreadInGroup`（默认 `true`，`getReplyInThreadInGroup`）：仅控制普通群是否自动以 `reply_in_thread` 开话题，关闭后普通群恢复平铺，话题群已有话题与 DM 不受影响；同步接入 `/config` 设置卡与 Web 控制台（`src/ui/api.ts`、`web/src/views/ConfigView.tsx`），改完即时生效。
+- `src/bot/channel.ts` 的 runAgentBatch 发送参数与 `sendForwardFetchFailedHint`、`src/commands/index.ts` 的 `commandReplyOptions` 与 `promptGroupMsgScopeIfMissing` 共用该规则，斜杠命令、设置卡与提示回复一并进话题。
+- 修复 `src/card/dispatcher.ts` 中 `makeFakeMsg` 硬编码 `chatType: 'p2p'` 导致卡片按钮命令在群聊/话题群掉出话题的回归；为普通群首轮开话题的卡片按钮（`terminalActionAuth`、`verifyBridgeToken`、`callbackRegistry`）增加仅限 `rawChatMode === 'group'` 的群级 scope 兼容（话题群仍严格隔离）。
+- 普通群首轮开话题（尚无 `threadId`）时跳过 CoT 气泡，避免 `message_cot` 掉在群根而结果卡落进话题；`ChatModeCache` 新增 `invalidateIfStale` 5 分钟冷却，避免普通群话题内追问反复击穿缓存。
 - 锚点沿用既有约定 `lastMsg.messageId`：600ms 合批时挂在批次最后一条，与该批次 `replyTo` 一致。
 
 ## TDD 证据

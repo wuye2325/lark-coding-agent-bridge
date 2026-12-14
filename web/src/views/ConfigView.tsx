@@ -85,6 +85,7 @@ export function ConfigView({ profile }: { profile: string }) {
         maxConcurrentRuns: cfg.maxConcurrentRuns,
         runIdleTimeoutMinutes: cfg.runIdleTimeoutMinutes,
         requireMentionInGroup: cfg.requireMentionInGroup,
+        replyInThreadInGroup: cfg.replyInThreadInGroup,
         larkCliIdentity: cfg.larkCliIdentity,
       });
       setCfg(next);
@@ -169,6 +170,9 @@ export function ConfigView({ profile }: { profile: string }) {
           <ToggleRow label="群里需要 @ bot（全局默认）"
             hint="关闭后群里任何消息都会触发（需 im:message.group_msg 权限）。可在下方「允许响应的群」为单个群单独设置，优先级高于此项。"
             checked={cfg.requireMentionInGroup} onChange={(v) => set("requireMentionInGroup", v)} />
+          <ToggleRow label="群聊默认话题内回复"
+            hint="开启后，普通群回复会自动挂到触发消息下开话题；关闭后普通群恢复平铺回复（话题群已有话题不受影响，私聊始终平铺）。"
+            checked={cfg.replyInThreadInGroup} onChange={(v) => set("replyInThreadInGroup", v)} />
         </CardContent>
       </Card>
 

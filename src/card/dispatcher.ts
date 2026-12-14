@@ -78,7 +78,8 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
     log.warn('cardAction', 'denied', { cmd, reason: resolvedScope.error });
     return callbackToast('无法确认卡片所属话题，请稍后重试');
   }
-  const { scope, threadId, mode } = resolvedScope;
+  const { scope, threadId, mode, rawChatMode } = resolvedScope;
+  const canFallbackToGroupScope = rawChatMode === 'group' && Boolean(threadId);
 
   const accessDecision =
     mode === 'p2p'
@@ -103,26 +104,55 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       log.warn('callback', 'denied', { scope, reason: 'invalid-registry-callback' });
       return callbackToast('卡片不可用，请重新发起');
     }
-    const expected = await registryCallbackContext(deps, scope, threadId, mode, accessDecision);
-    if (!expected) {
-      log.warn('callback', 'denied', { scope, reason: 'session-or-policy-unavailable' });
-      return callbackToast('原会话已不可用，请在当前会话重新发起');
-    }
     const { __bridge_cb: _marker, callback_id: _id, bridge_token: _token, ...data } = payload;
-    try {
-      const result = await deps.callbackRegistry.consume(payload.callback_id, expected,
-        formValue ? { ...data, form_value: formValue } : data, callbackEventId(deps.evt));
-      if (!result.ok) {
-        log.warn('callback', 'denied', { scope, action: 'agent_callback', reason: result.reason });
-        return callbackDeniedToast(result.reason);
-      }
+    const consumeData = formValue ? { ...data, form_value: formValue } : data;
+    const eventId = callbackEventId(deps.evt);
+    const tryConsume = async (
+      targetScope: string,
+      targetThreadId: string | undefined,
+      targetMode: 'p2p' | 'group' | 'topic',
+    ) => {
+      const expected = await registryCallbackContext(deps, targetScope, targetThreadId, targetMode, accessDecision);
+      if (!expected) return { status: 'no-context' as const };
+      const result = await deps.callbackRegistry!.consume(
+        payload.callback_id as string,
+        expected,
+        consumeData,
+        eventId,
+      );
+      if (!result.ok) return { status: 'denied' as const, reason: result.reason };
       // 消费落盘期间 /new 或策略命令可能已经执行，入队前再核对来源会话。
-      const current = await registryCallbackContext(deps, scope, threadId, mode, accessDecision);
+      const current = await registryCallbackContext(deps, targetScope, targetThreadId, targetMode, accessDecision);
       if (!current || Object.entries(expected).some(([key, value]) => current[key as keyof CallbackExpected] !== value)) {
+        return { status: 'context-changed' as const };
+      }
+      return { status: 'ok' as const, data: result.data };
+    };
+    try {
+      let outcome = await tryConsume(scope, threadId, mode);
+      if (
+        canFallbackToGroupScope &&
+        (outcome.status === 'no-context' ||
+          (outcome.status === 'denied' && outcome.reason === 'context-mismatch'))
+      ) {
+        const fallbackOutcome = await tryConsume(chatId, undefined, 'group');
+        if (fallbackOutcome.status === 'ok' || outcome.status === 'no-context') {
+          outcome = fallbackOutcome;
+        }
+      }
+      if (outcome.status === 'no-context') {
+        log.warn('callback', 'denied', { scope, reason: 'session-or-policy-unavailable' });
+        return callbackToast('原会话已不可用，请在当前会话重新发起');
+      }
+      if (outcome.status === 'denied') {
+        log.warn('callback', 'denied', { scope, action: 'agent_callback', reason: outcome.reason });
+        return callbackDeniedToast(outcome.reason);
+      }
+      if (outcome.status === 'context-changed') {
         log.warn('callback', 'denied', { scope, reason: 'context-changed' });
         return callbackToast('会话状态已变化，请重新发起');
       }
-      forwardToAgent(deps, result.data, undefined, scope, threadId, mode);
+      forwardToAgent(deps, outcome.data, undefined, scope, threadId, mode);
     } catch (err) {
       log.fail('callback-registry', err, { step: 'consume' });
       log.warn('callback', 'denied', { scope, reason: 'storage-unavailable' });
@@ -133,7 +163,10 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
 
   if (cmd === 'prompt.custom') {
     const token = typeof payload.terminal_action_token === 'string' ? payload.terminal_action_token : '';
-    const result = deps.terminalActionAuth?.verify(token, { chatId, scope });
+    let result = deps.terminalActionAuth?.verify(token, { chatId, scope });
+    if (!result?.ok && result?.reason === 'context-mismatch' && canFallbackToGroupScope) {
+      result = deps.terminalActionAuth?.verify(token, { chatId, scope: chatId });
+    }
     if (!result?.ok) {
       log.warn('terminal-action', 'denied', { scope, reason: result?.reason ?? 'missing-token-or-auth' });
       return callbackToast('卡片不可用，请重新打开结果卡片');
@@ -142,7 +175,10 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
   }
 
   if (cmd === 'prompt.test' || cmd === 'prompt.diff') {
-    if (isSignedBridgeCallback(payload) && !verifyBridgeToken(deps, payload, scope, cmd)) {
+    if (
+      isSignedBridgeCallback(payload) &&
+      !verifyBridgeToken(deps, payload, scope, cmd, canFallbackToGroupScope ? chatId : undefined)
+    ) {
       return;
     }
     const prompt = cmd === 'prompt.test'
@@ -152,25 +188,35 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
   }
 
   if (cmd) {
-    if (isSignedBridgeCallback(payload) && !verifyBridgeToken(deps, payload, scope, cmd)) {
-      return;
+    let matchedScope = scope;
+    if (isSignedBridgeCallback(payload)) {
+      const verified = verifyBridgeToken(
+        deps,
+        payload,
+        scope,
+        cmd,
+        canFallbackToGroupScope ? chatId : undefined,
+      );
+      if (!verified) return;
+      matchedScope = verified;
     }
-    log.info('cardAction', 'cmd', { cmd, scope });
-    const msg = makeFakeMsg(deps.evt, threadId);
+    const effectiveScope = cmd === 'stop' ? matchedScope : scope;
+    log.info('cardAction', 'cmd', { cmd, scope: effectiveScope });
+    const msg = makeFakeMsg(deps.evt, threadId, mode);
     if (cmd === 'session.new') deps.pending.cancel(scope);
 
     let sessionCatalogIdentity: CommandContext['sessionCatalogIdentity'];
     try {
       sessionCatalogIdentity = await commandSessionCatalogIdentity({
         msg,
-        scope,
+        scope: effectiveScope,
         mode,
         workspaces: deps.workspaces,
         controls: deps.controls,
         access: accessDecision,
       });
     } catch (err) {
-      log.fail('cardAction', err, { cmd, scope, step: 'session-context' });
+      log.fail('cardAction', err, { cmd, scope: effectiveScope, step: 'session-context' });
       if (cmd === 'session.new') return callbackToast('新会话失败，请稍后重试');
       return callbackToast('此卡片操作暂时失败，请稍后重试');
     }
@@ -178,7 +224,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
     const ctx: CommandContext = {
       channel: deps.channel,
       msg,
-      scope,
+      scope: effectiveScope,
       chatMode: mode,
       sessions: deps.sessions,
       sessionCatalog: deps.sessionCatalog,
@@ -228,7 +274,17 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
   // scope's pending queue so the agent resumes its session and sees the click
   // as a follow-up message, with full context of what it sent.
   if (BRIDGE_CALLBACK_MARKER in payload) {
-    if (!verifyBridgeToken(deps, payload, scope, 'agent_callback')) return;
+    if (
+      !verifyBridgeToken(
+        deps,
+        payload,
+        scope,
+        'agent_callback',
+        canFallbackToGroupScope ? chatId : undefined,
+      )
+    ) {
+      return;
+    }
     forwardToAgent(deps, payload, formValue, scope, threadId, mode);
     return;
   }
@@ -301,7 +357,7 @@ async function registryCallbackContext(
   mode: 'p2p' | 'group' | 'topic', access: AccessDecision,
 ): Promise<CallbackExpected | undefined> {
   const identity = await commandSessionCatalogIdentity({
-    msg: makeFakeMsg(deps.evt, threadId), scope, mode,
+    msg: makeFakeMsg(deps.evt, threadId, mode), scope, mode,
     workspaces: deps.workspaces, controls: deps.controls, access,
   });
   if (!identity) return undefined;
@@ -321,13 +377,18 @@ async function resolveScope(
   deps: CardDispatchDeps,
   requireReliableThread = false,
 ): Promise<
-  | { scope: string; threadId: string | undefined; mode: 'p2p' | 'group' | 'topic' }
+  | {
+      scope: string;
+      threadId: string | undefined;
+      mode: 'p2p' | 'group' | 'topic';
+      rawChatMode: 'p2p' | 'group' | 'topic';
+    }
   | { error: 'thread-lookup-failed' }
 > {
   const chatId = deps.evt.chatId;
   const mode = await deps.chatModeCache.resolve(deps.channel, chatId);
   if (mode === 'p2p') {
-    return { scope: chatId, threadId: undefined, mode };
+    return { scope: chatId, threadId: undefined, mode, rawChatMode: 'p2p' };
   }
   // 与消息管线一致：群聊以卡片消息的 thread_id 为准，chat_mode 可能仍为 group。
   let threadId: string | undefined;
@@ -347,9 +408,9 @@ async function resolveScope(
   if (!threadId) {
     // Fall back to plain chatId. Better to land in the chat's "default"
     // scope than fail the click silently.
-    return { scope: chatId, threadId: undefined, mode };
+    return { scope: chatId, threadId: undefined, mode, rawChatMode: mode };
   }
-  return { scope: `${chatId}:${threadId}`, threadId, mode: 'topic' };
+  return { scope: `${chatId}:${threadId}`, threadId, mode: 'topic', rawChatMode: mode };
 }
 
 function forwardToAgent(
@@ -394,35 +455,41 @@ function verifyBridgeToken(
   payload: Record<string, unknown>,
   scope: string,
   action: string,
-): boolean {
+  fallbackScope?: string,
+): string | undefined {
   const token = typeof payload.bridge_token === 'string' ? payload.bridge_token : '';
-  const active = deps.activeRuns.get(scope);
+  let effectiveScope = scope;
+  let active = deps.activeRuns.get(scope);
+  if (!active && fallbackScope) {
+    active = deps.activeRuns.get(fallbackScope);
+    if (active) effectiveScope = fallbackScope;
+  }
   if (!deps.callbackAuth || !token || !active) {
     log.info('cardAction', 'skip-callback-auth-missing', { scope, action });
     log.warn('callback', 'denied', { scope, action, reason: 'missing-token-or-run' });
-    return false;
+    return undefined;
   }
   const result = deps.callbackAuth.verify(token, {
     runId: active.run.runId,
-    scope,
+    scope: effectiveScope,
     chatId: deps.evt.chatId,
     operatorOpenId: deps.evt.operator.openId,
     action,
     policyFingerprint:
-      deps.callbackPolicyFingerprintForScope?.(scope) ??
+      deps.callbackPolicyFingerprintForScope?.(effectiveScope) ??
       deps.callbackPolicyFingerprint ??
       '',
   });
   if (!result.ok) {
     log.info('cardAction', 'skip-callback-auth-failed', {
-      scope,
+      scope: effectiveScope,
       action,
       reason: result.reason,
     });
-    log.warn('callback', 'denied', { scope, action, reason: result.reason });
-    return false;
+    log.warn('callback', 'denied', { scope: effectiveScope, action, reason: result.reason });
+    return undefined;
   }
-  return true;
+  return effectiveScope;
 }
 
 function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {
@@ -444,11 +511,12 @@ function composeArgs(sub: string, payload: Record<string, unknown>): string {
 function makeFakeMsg(
   evt: CardActionEvent,
   threadId: string | undefined,
+  mode: 'p2p' | 'group' | 'topic',
 ): NormalizedMessage {
   return {
     messageId: evt.messageId,
     chatId: evt.chatId,
-    chatType: 'p2p',
+    chatType: mode === 'p2p' ? 'p2p' : 'group',
     threadId,
     senderId: evt.operator.openId,
     senderName: evt.operator.name,

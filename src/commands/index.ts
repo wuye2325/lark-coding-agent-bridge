@@ -37,6 +37,7 @@ import {
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
+  getReplyInThreadInGroup,
   getRequireMentionInGroup,
   getRunIdleTimeoutMs,
   getShowToolCalls,
@@ -336,6 +337,7 @@ function commandReplyOptions(ctx: CommandContext): { replyTo: string; replyInThr
     chatMode: ctx.chatMode,
     threadId: ctx.msg.threadId,
     messageId: ctx.msg.messageId,
+    replyInThreadInGroup: getReplyInThreadInGroup(ctx.controls.cfg),
   });
 }
 
@@ -1796,6 +1798,7 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     maxConcurrentRuns: getMaxConcurrentRuns(ctx.controls.cfg),
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(ctx.controls.cfg),
+    replyInThreadInGroup: getReplyInThreadInGroup(ctx.controls.cfg),
     larkCliIdentity: ctx.controls.profileConfig.larkCli.identityPreset,
     allowedUsers: access.allowedUsers,
     allowedChats: access.allowedChats,
@@ -1912,6 +1915,12 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   if (rawRequireMention === 'yes') requireMentionInGroup = true;
   else if (rawRequireMention === 'no') requireMentionInGroup = false;
   else requireMentionInGroup = getRequireMentionInGroup(ctx.controls.cfg);
+  // Parse reply_in_thread_in_group. Empty / unexpected keeps current.
+  const rawReplyInThread = String(fv.reply_in_thread_in_group ?? '').trim();
+  let replyInThreadInGroup: boolean;
+  if (rawReplyInThread === 'yes') replyInThreadInGroup = true;
+  else if (rawReplyInThread === 'no') replyInThreadInGroup = false;
+  else replyInThreadInGroup = getReplyInThreadInGroup(ctx.controls.cfg);
   // Parse deployment mode. Empty / unexpected keeps current.
   const rawMode = String(fv.deploy_mode ?? '').trim();
   const mode: ProfileMode =
@@ -1964,6 +1973,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       maxConcurrentRuns,
       runIdleTimeoutMinutes,
       requireMentionInGroup,
+      replyInThreadInGroup,
     };
 
     let failureStep = 'config.save';
@@ -2010,6 +2020,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       maxConcurrentRuns,
       runIdleTimeoutMinutes,
       requireMentionInGroup,
+      replyInThreadInGroup,
       larkCliIdentity,
       allowedUsersCount: access.allowedUsers.length,
       allowedChatsCount: access.allowedChats.length,
@@ -2031,6 +2042,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         maxConcurrentRuns,
         runIdleTimeoutMinutes,
         requireMentionInGroup,
+        replyInThreadInGroup,
         larkCliIdentity,
         allowedUsers: access.allowedUsers,
         allowedChats: access.allowedChats,
@@ -2077,6 +2089,7 @@ async function promptGroupMsgScopeIfMissing(ctx: CommandContext): Promise<void> 
       ctx.channel,
       ctx.msg.chatId,
       groupMsgScopeGrantCard(link.url, expireMins),
+      commandReplyOptions(ctx),
     );
   } catch (err) {
     log.warn('command', 'scope-grant-card-send-failed', { err: String(err) });

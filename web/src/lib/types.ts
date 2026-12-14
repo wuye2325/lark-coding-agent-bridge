@@ -47,6 +47,7 @@ export interface ConfigView {
   maxConcurrentRuns: number;
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
+  replyInThreadInGroup: boolean;
   larkCliIdentity: LarkCliIdentity;
   meeting: MeetingConfig;
   access: {

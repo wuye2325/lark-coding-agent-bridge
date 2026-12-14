@@ -12,7 +12,7 @@ import {
   type RootConfig,
 } from '../../../src/config/profile-schema';
 import { runtimeProfileConfig } from '../../../src/config/profile-store';
-import { getMessageReplyMode, getRequireMentionInGroup, getTerminalActionsMode, secretKeyForApp } from '../../../src/config/schema';
+import { getMessageReplyMode, getReplyInThreadInGroup, getRequireMentionInGroup, getTerminalActionsMode, secretKeyForApp } from '../../../src/config/schema';
 import { SessionStore } from '../../../src/session/store';
 import { WorkspaceStore } from '../../../src/workspace/store';
 import { FakeAgentAdapter } from '../../helpers/fake-agent';
@@ -78,6 +78,30 @@ describe('profile-aware account and config commands', () => {
     );
     expect(getTerminalActionsMode(runtimeProfileConfig(autoRoot, 'claude'))).toBe('auto');
     expect(getTerminalActionsMode(h.controls.cfg)).toBe('auto');
+  });
+
+  it('/config exposes reply_in_thread_in_group defaulting to yes and applies yes/no live', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness();
+
+    await h.command('/config');
+    const form = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(form).toContain('群聊默认话题内回复');
+    expect(form).toContain('"name":"reply_in_thread_in_group","initial_option":"yes"');
+
+    await h.command('/config submit', { reply_in_thread_in_group: 'no' });
+    const offRoot = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.replyInThreadInGroup === false,
+    );
+    expect(getReplyInThreadInGroup(runtimeProfileConfig(offRoot, 'claude'))).toBe(false);
+    expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(false);
+
+    await h.command('/config submit', { reply_in_thread_in_group: 'yes' });
+    const onRoot = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.replyInThreadInGroup === true,
+    );
+    expect(getReplyInThreadInGroup(runtimeProfileConfig(onRoot, 'claude'))).toBe(true);
+    expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(true);
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {

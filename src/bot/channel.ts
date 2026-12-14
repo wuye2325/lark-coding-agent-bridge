@@ -51,6 +51,7 @@ import {
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
+  getReplyInThreadInGroup,
   getRunIdleTimeoutMs,
   getRunNoProgressTimeoutMs,
   getShowToolCalls,
@@ -332,8 +333,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         // Treat threadId as authoritative for IM messages so scope and replies
         // stay isolated per topic.
         const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (firstMsg.threadId && resolvedMode !== 'topic') {
-          chatModeCache.invalidate(firstMsg.chatId);
+        if (
+          firstMsg.threadId &&
+          resolvedMode !== 'topic' &&
+          chatModeCache.invalidateIfStale(firstMsg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
+        ) {
           logThreadModeOverride({
             chatId: firstMsg.chatId,
             resolvedMode,
@@ -699,16 +703,18 @@ function isForwardFetchFailed(msg: NormalizedMessage): boolean {
   );
 }
 
+const THREAD_MODE_REPROBE_COOLDOWN_MS = 5 * 60_000;
+
 async function sendForwardFetchFailedHint(
   channel: LarkChannel,
   chatId: string,
-  replyToMessageId: string,
+  sendOpts: { replyTo: string; replyInThread?: boolean },
 ): Promise<void> {
   const text =
     '这条合并转发的内容没能从飞书拉取到（上游超时/网络抖动，已自动重试仍失败），' +
     '所以我没收到里面的消息。麻烦稍后重新转发一次。';
   try {
-    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
+    await channel.send(chatId, { text }, sendOpts);
   } catch {
     await channel.send(chatId, { text });
   }
@@ -782,8 +788,11 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // getChatMode can lag behind the message event shape, so threadId is the
   // stronger signal for topic-scoped sessions and reply routing.
   const chatMode = threadId ? 'topic' : resolvedMode;
-  if (threadId && resolvedMode !== 'topic') {
-    chatModeCache.invalidate(msg.chatId);
+  if (
+    threadId &&
+    resolvedMode !== 'topic' &&
+    chatModeCache.invalidateIfStale(msg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
+  ) {
     logThreadModeOverride({
       chatId: msg.chatId,
       resolvedMode,
@@ -852,7 +861,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       msgId: emsg.messageId,
       chatType: emsg.chatType,
     });
-    await sendForwardFetchFailedHint(channel, emsg.chatId, emsg.messageId).catch((err) =>
+    await sendForwardFetchFailedHint(
+      channel,
+      emsg.chatId,
+      replySendOpts({
+        chatType: emsg.chatType,
+        chatMode,
+        threadId,
+        messageId: emsg.messageId,
+        replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
+      }),
+    ).catch((err) =>
       log.warn('intake', 'forward-fetch-failed-hint-failed', { err: String(err) }),
     );
     return;
@@ -1010,12 +1029,27 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // for this scope (never on the first run) and the selection actually
   // changed. `requestedModel` (the `--model` value, or undefined for default)
   // is reused below to log requested-vs-actual against the init event.
+  // Group replies thread under the triggering message — see replySendOpts.
+  // Follow-ups in a topic opened this way get their own scope and pull the
+  // thread as context, same as any topic-group conversation.
+  const sendOpts = replySendOpts({
+    chatType: firstMsg.chatType,
+    chatMode: mode,
+    threadId,
+    messageId: lastMsg.messageId,
+    replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
+  });
+  const openingNewGroupTopic = Boolean(sendOpts.replyInThread && !threadId);
+
   const agentKind = controls.profileConfig.agentKind;
   const modelPref = controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref);
   const requestedModel = resolveModelArg(agentKind, modelPref);
   const cotMessages = getCotMessages(controls.cfg);
-  const cotEnabled = cotMessages !== 'off';
+  const cotEnabled = cotMessages !== 'off' && !openingNewGroupTopic;
+  if (cotMessages !== 'off' && openingNewGroupTopic) {
+    log.info('cot', 'skip-opening-group-topic', { scope, messageId: lastMsg.messageId });
+  }
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   lastRunModelByScope.set(scope, modelSelection);
@@ -1048,15 +1082,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
   });
 
-  // Group replies thread under the triggering message — see replySendOpts.
-  // Follow-ups in a topic opened this way get their own scope and pull the
-  // thread as context, same as any topic-group conversation.
-  const sendOpts = replySendOpts({
-    chatType: firstMsg.chatType,
-    chatMode: mode,
-    threadId,
-    messageId: lastMsg.messageId,
-  });
   log.info('flush', 'reply-target', {
     scope,
     mode,

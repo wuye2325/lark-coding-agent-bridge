@@ -32,6 +32,21 @@ describe('ChatModeCache', () => {
     await expect(cache.resolve(channel as never, 'oc_chat')).resolves.toBe('topic');
     expect(channel.calls).toBe(1);
   });
+
+  it('skips invalidation within cooldown and re-probes once stale', async () => {
+    const cache = new ChatModeCache();
+    const channel = new FakeModeChannel(['group', 'topic']);
+
+    await expect(cache.resolve(channel as never, 'oc_chat')).resolves.toBe('group');
+    const now = Date.now();
+    expect(cache.invalidateIfStale('oc_chat', 60_000, now + 10_000)).toBe(false);
+    await expect(cache.resolve(channel as never, 'oc_chat')).resolves.toBe('group');
+    expect(channel.calls).toBe(1);
+
+    expect(cache.invalidateIfStale('oc_chat', 60_000, now + 61_000)).toBe(true);
+    await expect(cache.resolve(channel as never, 'oc_chat')).resolves.toBe('topic');
+    expect(channel.calls).toBe(2);
+  });
 });
 
 class FakeModeChannel {

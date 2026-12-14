@@ -23,6 +23,7 @@ export interface ConfigFormOpts {
   /** 0 means "disabled". */
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
+  replyInThreadInGroup?: boolean;
   larkCliIdentity: LarkCliIdentityPreset;
   allowedUsers: string[];
   allowedChats: string[];
@@ -312,6 +313,22 @@ export function configFormCard(opts: ConfigFormOpts): object {
             {
               tag: 'markdown',
               content:
+                '\n**群聊默认话题内回复**\n' +
+                '_是(默认):普通群里回复会自动挂到触发消息下开话题,后续追问留在同一话题_\n' +
+                '_否:普通群保持平铺回复;话题群内已有话题的回复不受影响,私聊始终平铺_',
+            },
+            {
+              tag: 'select_static',
+              name: 'reply_in_thread_in_group',
+              initial_option: opts.replyInThreadInGroup !== false ? 'yes' : 'no',
+              options: [
+                { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
+                { text: { tag: 'plain_text', content: '否' }, value: 'no' },
+              ],
+            },
+            {
+              tag: 'markdown',
+              content:
                 '\n**lark-cli 身份策略**\n' +
                 '_只允许应用身份:使用 bot/app 能力,不访问个人资源_\n' +
                 '_允许用户身份:保留应用身份,并允许已授权用户访问个人日历、邮箱、云盘等资源_' +
@@ -400,7 +417,8 @@ export function configSavedCard(opts: ConfigFormOpts): object {
             `**COT 过程消息**:\`${cotLabel}\`\n` +
             `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
             `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
-            `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n\n` +
+            `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
+            `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n\n` +
             `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
             '🔒 **访问控制**' +
             (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +

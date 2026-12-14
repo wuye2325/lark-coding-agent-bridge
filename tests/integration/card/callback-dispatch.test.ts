@@ -360,6 +360,61 @@ describe('signed card callback dispatch', () => {
     expect(h.pending.cancel('oc_group')).toEqual([]);
   });
 
+  it('卡片按钮触发的命令在话题群和普通群仍携带 replyInThread', async () => {
+    const topicHarness = await createHarness({ chatMode: 'topic' });
+    topicHarness.channel.rawThreadIds.set('om_card', 'th_topic');
+    await topicHarness.dispatch({ cmd: 'help' });
+    expect(topicHarness.channel.sent.at(-1)?.options).toMatchObject({
+      replyTo: 'om_card',
+      replyInThread: true,
+    });
+
+    const groupHarness = await createHarness({ chatMode: 'group' });
+    await groupHarness.dispatch({ cmd: 'help' });
+    expect(groupHarness.channel.sent.at(-1)?.options).toMatchObject({
+      replyTo: 'om_card',
+      replyInThread: true,
+    });
+  });
+
+  it('普通群首轮开话题的结果卡和停止按钮兼容群级 scope 签名，话题群仍严格隔离', async () => {
+    const groupHarness = await createHarness({ chatMode: 'group' });
+    groupHarness.channel.rawThreadIds.set('om_card', 'th_opened');
+
+    // 首轮结果卡由 scope=oc_group 签发，但卡片落在飞书新建话题 th_opened 内。
+    const firstTurnToken = groupHarness.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group',
+      prompt: '继续导出 Word',
+    });
+    expect(
+      await groupHarness.dispatch({ cmd: 'prompt.custom', terminal_action_token: firstTurnToken }),
+    ).toEqual({ toast: { type: 'info', content: '已发起，准备处理' } });
+    expect(groupHarness.pending.cancel('oc_group:th_opened').map((m) => m.content)).toEqual([
+      '继续导出 Word',
+    ]);
+
+    // 首轮流式卡停止按钮：activeRuns 挂在 oc_group，点击落在 th_opened 的卡片可正常停止。
+    const run = { runId: 'run-active', stopped: false, stop() { this.stopped = true; } };
+    groupHarness.activeRuns.register('oc_group', run as never);
+    const stopToken = groupHarness.token('stop', { scope: 'oc_group' });
+    await groupHarness.dispatch({ cmd: 'stop', bridge_token: stopToken });
+    expect(run.stopped).toBe(true);
+
+    // 真正的话题群绝不回退到群级 scope，保持严格隔离。
+    const topicHarness = await createHarness({ chatMode: 'topic' });
+    topicHarness.channel.rawThreadIds.set('om_card', 'th_topic');
+    const mismatchedToken = topicHarness.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group',
+      prompt: '跨话题伪造',
+    });
+    expect(
+      await topicHarness.dispatch({ cmd: 'prompt.custom', terminal_action_token: mismatchedToken }),
+    ).toEqual({ toast: { type: 'warning', content: '卡片不可用，请重新打开结果卡片' } });
+    expect(topicHarness.pending.cancel('oc_group:th_topic')).toEqual([]);
+  });
+
   it('真实 SDK 新会话先清空当前话题队列，再中断并归档当前会话，Toast 不等待文本回复', async () => {
     const h = await createHarness({ chatMode: 'topic' });
     const scope = 'oc_group:th_topic';

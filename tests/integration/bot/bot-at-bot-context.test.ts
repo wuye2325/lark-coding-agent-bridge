@@ -272,6 +272,7 @@ describe('Codex COT progress guidance', () => {
     const h = await createHarness();
     h.profileConfig.agentKind = 'codex';
     h.controls.cfg.preferences.cotMessages = 'detailed';
+    h.controls.cfg.preferences.replyInThreadInGroup = false;
     stubCotApi();
     await startTestBridge(h);
 
@@ -324,6 +325,7 @@ describe('Codex COT progress guidance', () => {
     });
     h.profileConfig.agentKind = 'codex';
     h.profileConfig.preferences.cotMessages = 'detailed';
+    h.profileConfig.preferences.replyInThreadInGroup = false;
     h.profileConfig.preferences.showToolCalls = false;
     h.profileConfig.preferences.messageReply = 'card';
     const cotEvents = stubCotApi();

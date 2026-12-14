@@ -27,6 +27,7 @@ import {
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
+  getReplyInThreadInGroup,
   getRequireMentionInGroup,
   getRunIdleTimeoutMs,
   getShowToolCalls,
@@ -62,6 +63,7 @@ export interface ConfigView {
   maxConcurrentRuns: number;
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
+  replyInThreadInGroup: boolean;
   larkCliIdentity: LarkCliIdentityPreset;
   meeting: MeetingConfig;
   access: {
@@ -91,6 +93,7 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     maxConcurrentRuns: getMaxConcurrentRuns(state.cfg),
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(state.cfg),
+    replyInThreadInGroup: getReplyInThreadInGroup(state.cfg),
     larkCliIdentity: state.profileConfig.larkCli.identityPreset,
     meeting: state.profileConfig.meeting,
     access: {
@@ -249,6 +252,10 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
     typeof fv.requireMentionInGroup === 'boolean'
       ? fv.requireMentionInGroup
       : getRequireMentionInGroup(state.cfg);
+  const replyInThreadInGroup =
+    typeof fv.replyInThreadInGroup === 'boolean'
+      ? fv.replyInThreadInGroup
+      : getReplyInThreadInGroup(state.cfg);
 
   const meeting = parseMeetingBody(fv.meeting, state.profileConfig.meeting);
 
@@ -272,6 +279,7 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       cotMessages,
       maxConcurrentRuns,
       runIdleTimeoutMinutes,
+      replyInThreadInGroup,
     },
   };
 }
