@@ -103,20 +103,17 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   const firstToolError = showToolDetails
     ? options.firstToolError ?? firstToolErrorFromState(state)
     : undefined;
-  if (state.terminal !== 'running' && firstToolError) {
-    elements.push(toolErrorPanel(firstToolError));
-  }
 
   if (state.terminal === 'interrupted') {
     elements.push(calloutBox('grey', [noteMd("<font color='grey'>**运行已被中断**</font>")]));
   } else if (state.terminal === 'idle_timeout') {
     const mins = state.idleTimeoutMinutes ?? 0;
-    elements.push(calloutBox('orange', [noteMd(`<font color='orange'>**已自动终止**</font>：${mins} 分钟无响应`)]));
+    elements.push(calloutBox('grey', [noteMd(`<font color='grey'>已自动终止：${mins} 分钟无响应</font>`)]));
   } else if (state.terminal === 'error' && state.errorMsg) {
-    const prefix = "<font color='red'>**Agent 运行失败**</font>：";
+    const prefix = "<font color='grey'>**Agent 运行失败**</font>：";
     const element = noteMd(`${prefix}${state.errorMsg}`);
     agentError = { element, prefix, body: state.errorMsg };
-    elements.push(calloutBox('red', [element]));
+    elements.push(calloutBox('grey', [element]));
   } else if (state.terminal === 'done' && elements.length === resultContentStart && writtenFiles.length === 0) {
     elements.push(noteMd('_（未返回内容）_'));
   }
@@ -124,16 +121,20 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   const hasContentAbove = elements.length > resultContentStart;
   const footerElements: object[] = [];
 
-  if (writtenFiles.length > 0) {
-    writtenFilesElement = writtenFilesPanel(writtenFiles);
-    footerElements.push(writtenFilesElement);
-  }
-
   if (state.terminal === 'running') {
     if (state.footer) footerElements.push(footerStatus(state.footer));
     footerElements.push(stopButton(options));
   } else if (state.terminal === 'done' && options.terminalActionsMode !== 'off') {
     footerElements.push(...terminalActionElements(options.terminalActions, options.signTerminalAction));
+  }
+
+  if (writtenFiles.length > 0) {
+    writtenFilesElement = writtenFilesPanel(writtenFiles);
+    footerElements.push(writtenFilesElement);
+  }
+
+  if (state.terminal !== 'running' && firstToolError) {
+    footerElements.push(toolErrorPanel(firstToolError));
   }
 
   // Agent 身份、工作区与处理时长置于卡片底部的弱化元信息行。
@@ -228,7 +229,7 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
     replaceElements(
       refs.elements,
       [refs.reasoningElement],
-      noteMd('⚠️ 载荷预算有限，已省略 1 段思考内容。'),
+      noteMd("<font color='grey'>载荷预算有限，已省略 1 段思考内容。</font>"),
     );
     current = measure();
   }
@@ -237,7 +238,7 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
     replaceElements(
       refs.elements,
       refs.toolElements,
-      noteMd(`⚠️ 工具摘要超出载荷预算，已省略 ${refs.toolCount} 项工具调用。`),
+      noteMd(`<font color='grey'>工具摘要超出载荷预算，已省略 ${refs.toolCount} 项工具调用。</font>`),
     );
     current = measure();
   }
@@ -258,7 +259,7 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
     replaceElements(
       refs.elements,
       processTexts.map(({ element }) => element),
-      noteMd(`⚠️ 载荷预算有限，已省略 ${processTexts.length} 段过程文本。`),
+      noteMd(`<font color='grey'>载荷预算有限，已省略 ${processTexts.length} 段过程文本。</font>`),
     );
     current = measure();
   }
@@ -346,7 +347,7 @@ function truncatedText(characters: string[], visibleCount: number, label: string
   const omitted = characters.length - visibleCount;
   if (omitted <= 0) return characters.join('');
   const prefix = characters.slice(0, visibleCount).join('');
-  const omissionNotice = `⚠️ ${label}因载荷预算截断，另有 ${omitted} 个字符未显示。`;
+  const omissionNotice = `<font color='grey'>${label}因载荷预算截断，另有 ${omitted} 个字符未显示。</font>`;
   return `${prefix}${prefix ? '\n\n' : ''}${omissionNotice}`;
 }
 
@@ -446,9 +447,11 @@ function writtenFilesPanel(
   ).length;
   const lines = visibleFiles.map((file) => `- ${truncateCodePoints(file, maxPathCharacters)}`);
   if (visibleFiles.length < files.length) {
-    lines.push(`⚠️ 另有 ${files.length - visibleFiles.length} 个文件未显示。`);
+    lines.push(`<font color='grey'>另有 ${files.length - visibleFiles.length} 个文件未显示。</font>`);
   }
-  if (truncatedPaths > 0) lines.push(`⚠️ ${truncatedPaths} 条路径因载荷限制已截断。`);
+  if (truncatedPaths > 0) {
+    lines.push(`<font color='grey'>${truncatedPaths} 条路径因载荷限制已截断。</font>`);
+  }
   return collapsibleSection({
     title: `**写入文件清单**（${files.length} 个文件）`,
     expanded: false,
@@ -456,13 +459,19 @@ function writtenFilesPanel(
   });
 }
 
+function plainToolLabel(tool: ToolEntry): string {
+  return toolHeaderText(tool)
+    .replace(/^[✅❌⏳]\s*/u, '')
+    .replace(/\*\*/g, '');
+}
+
 function toolErrorPanel(tool: ToolEntry): object {
   // 先脱敏再截断，避免 @→[at] 扩长后突破 500 字符上限。
   const output = truncateErrorOutput(maskEmails(tool.output ?? '未返回错误内容'));
   return collapsiblePanel({
-    title: toolHeaderText(tool),
+    title: `<font color='grey'>诊断记录 · ${plainToolLabel(tool)}</font>`,
     expanded: false,
-    border: 'red',
+    tone: 'quiet',
     body: `**错误输出**\n\`\`\`\n${output}\n\`\`\``,
   });
 }
@@ -515,23 +524,26 @@ function renderToolGroup(tools: ToolEntry[], finalized: boolean): object[] {
 }
 
 function reasoningPanel(content: string, active: boolean): object {
-  const title = active ? '🧠 **思考中**' : '🧠 **思考完成，点击查看**';
+  const title = active
+    ? "<font color='grey'>思考中…</font>"
+    : "<font color='grey'>思考过程（点击查看）</font>";
   return collapsiblePanel({
     title,
     expanded: active,
-    border: 'grey',
+    tone: 'quiet',
     body: truncate(content, REASONING_MAX),
   });
 }
 
 function toolPanel(tool: ToolEntry, expanded: boolean, finalized: boolean): object {
+  const prefix = tool.status === 'error' ? '异常 · ' : '';
   return collapsiblePanel({
-    title: toolHeaderText(tool),
+    title: `<font color='grey'>${prefix}${plainToolLabel(tool)}</font>`,
     expanded,
-    border: tool.status === 'error' ? 'red' : 'grey',
+    tone: 'quiet',
     body:
       finalized && tool.status === 'error'
-        ? '错误详情已收拢，首个工具错误见下方。'
+        ? '错误详情已收拢，首个工具错误见下方诊断记录。'
         : toolBodyMd(tool) || '_无输出_',
   });
 }
@@ -550,11 +562,12 @@ function toolPanel(tool: ToolEntry, expanded: boolean, finalized: boolean): obje
  */
 function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
   const suffix = finalized ? '（已结束）' : '';
-  const title = `☕ **${tools.length} 个工具调用${suffix}**`;
+  const title = `<font color='grey'>过程记录 · ${tools.length} 项工具调用${suffix}</font>`;
   const headerList = tools.map((t) => `- ${toolHeaderText(t)}`).join('\n');
   return collapsibleSection({
     title,
     expanded: false,
+    tone: 'quiet',
     elements: [{ tag: 'markdown', content: headerList, text_size: 'notation' }],
   });
 }
@@ -562,7 +575,7 @@ function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
 interface PanelOpts {
   title: string;
   expanded: boolean;
-  border: 'grey' | 'red';
+  tone: 'grey' | 'quiet';
   body: string;
 }
 
@@ -570,7 +583,7 @@ function collapsiblePanel(opts: PanelOpts): object {
   return collapsibleSection({
     title: opts.title,
     expanded: opts.expanded,
-    tone: opts.border,
+    tone: opts.tone,
     elements: [{ tag: 'markdown', content: opts.body, text_size: 'notation' }],
   });
 }

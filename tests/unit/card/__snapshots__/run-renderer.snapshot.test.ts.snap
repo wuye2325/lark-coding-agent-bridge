@@ -6,11 +6,6 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "- ✅ **Bash** — pwd
@@ -23,29 +18,24 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "☕ **2 个工具调用**",
+            "content": "<font color='grey'>过程记录 · 2 项工具调用</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "**File** \`/repo/a.ts\`
@@ -59,22 +49,22 @@ _运行中…_",
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "⏳ **Edit** — /repo/a.ts",
+            "content": "<font color='grey'>Edit — /repo/a.ts</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
         "tag": "hr",
@@ -126,11 +116,6 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "- ✅ **Bash** — pwd
@@ -144,22 +129,22 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "☕ **3 个工具调用（已结束）**",
+            "content": "<font color='grey'>过程记录 · 3 项工具调用（已结束）</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
         "tag": "hr",
@@ -218,11 +203,6 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "checking options",
@@ -234,22 +214,22 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "🧠 **思考中**",
+            "content": "<font color='grey'>思考中…</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
         "tag": "hr",
@@ -301,11 +281,6 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "checking options",
@@ -317,22 +292,22 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "🧠 **思考完成，点击查看**",
+            "content": "<font color='grey'>思考过程（点击查看）</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
         "content": "final answer",
@@ -382,12 +357,12 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
     "direction": "vertical",
     "elements": [
       {
-        "background_style": "red-50",
+        "background_style": "grey-50",
         "columns": [
           {
             "elements": [
               {
-                "content": "<font color='red'>**Agent 运行失败**</font>：process failed",
+                "content": "<font color='grey'>**Agent 运行失败**</font>：process failed",
                 "tag": "markdown",
                 "text_size": "notation",
               },
@@ -468,12 +443,12 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
         "tag": "markdown",
       },
       {
-        "background_style": "orange-50",
+        "background_style": "grey-50",
         "columns": [
           {
             "elements": [
               {
-                "content": "<font color='orange'>**已自动终止**</font>：15 分钟无响应",
+                "content": "<font color='grey'>已自动终止：15 分钟无响应</font>",
                 "tag": "markdown",
                 "text_size": "notation",
               },
@@ -585,11 +560,6 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "**Command**
@@ -606,22 +576,22 @@ _运行中…_",
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "⏳ **Bash** — pwd",
+            "content": "<font color='grey'>Bash — pwd</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
         "tag": "hr",
@@ -673,11 +643,6 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "grey-50",
-        "border": {
-          "color": "grey",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
             "content": "**Command**
@@ -697,22 +662,22 @@ pwd
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "✅ **Bash** — pwd",
+            "content": "<font color='grey'>Bash — pwd</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
     ],
     "padding": "12px 12px 12px 12px",
@@ -734,14 +699,9 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
     "direction": "vertical",
     "elements": [
       {
-        "background_color": "red-50",
-        "border": {
-          "color": "red",
-          "corner_radius": "6px",
-        },
         "elements": [
           {
-            "content": "错误详情已收拢，首个工具错误见下方。",
+            "content": "错误详情已收拢，首个工具错误见下方诊断记录。",
             "tag": "markdown",
             "text_size": "notation",
           },
@@ -750,29 +710,27 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "❌ **Read** — /missing.ts",
+            "content": "<font color='grey'>异常 · Read — /missing.ts</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
       {
-        "background_color": "red-50",
-        "border": {
-          "color": "red",
-          "corner_radius": "6px",
-        },
+        "tag": "hr",
+      },
+      {
         "elements": [
           {
             "content": "**错误输出**
@@ -787,22 +745,22 @@ ENOENT
         "header": {
           "icon": {
             "color": "grey",
-            "size": "16px 16px",
+            "size": "14px 14px",
             "tag": "standard_icon",
             "token": "down-small-ccm_outlined",
           },
           "icon_expanded_angle": -180,
           "icon_position": "right",
-          "padding": "4px 8px 4px 8px",
+          "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "❌ **Read** — /missing.ts",
+            "content": "<font color='grey'>诊断记录 · Read — /missing.ts</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 4px 4px 4px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "6px",
       },
     ],
     "padding": "12px 12px 12px 12px",

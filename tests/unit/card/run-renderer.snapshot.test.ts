@@ -198,15 +198,22 @@ describe('run card renderer snapshots', () => {
         elements?: Array<{
           tag?: string;
           expanded?: boolean;
+          background_color?: string;
           border?: { color?: string };
+          header?: { title?: { content?: string } };
         }>;
       };
     };
     const cardJson = JSON.stringify(card);
-    const errorPanel = card.body?.elements?.find(
-      (element) => element.tag === 'collapsible_panel' && element.border?.color === 'red',
+    const elements = card.body?.elements ?? [];
+    const hrIndex = elements.findIndex((element) => element.tag === 'hr');
+    const errorPanelIndex = elements.findIndex(
+      (element) =>
+        element.tag === 'collapsible_panel' &&
+        element.header?.title?.content?.includes('诊断记录'),
     );
-    const expandedPanels = card.body?.elements?.filter(
+    const errorPanel = errorPanelIndex >= 0 ? elements[errorPanelIndex] : undefined;
+    const expandedPanels = elements.filter(
       (element) => element.tag === 'collapsible_panel' && element.expanded === true,
     );
 
@@ -214,6 +221,11 @@ describe('run card renderer snapshots', () => {
     expect(cardJson).not.toContain('SECOND_ERROR_EVIDENCE');
     expect(errorPanel).toBeDefined();
     expect(errorPanel?.expanded).toBe(false);
+    expect(errorPanel?.background_color).toBeUndefined();
+    expect(errorPanel?.border).toBeUndefined();
+    expect(errorPanel?.header?.title?.content).not.toContain('❌');
+    expect(hrIndex).toBeGreaterThanOrEqual(0);
+    expect(errorPanelIndex).toBeGreaterThan(hrIndex);
     expect(expandedPanels).toHaveLength(0);
   });
 
@@ -754,7 +766,7 @@ describe('run card renderer snapshots', () => {
     const json = JSON.stringify(card);
     expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(14_000);
     expect(json).not.toContain('leak@example.com');
-    expect(json).toContain("<font color='red'>**Agent 运行失败**</font>：");
+    expect(json).toContain("<font color='grey'>**Agent 运行失败**</font>：");
     expect(json).toContain('Agent 错误因载荷预算截断');
   });
 

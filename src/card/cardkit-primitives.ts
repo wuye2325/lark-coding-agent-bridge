@@ -65,12 +65,12 @@ export function calloutBox(
   };
 }
 
-export function panelHeader(titleMd: string): object {
+export function panelHeader(titleMd: string, quiet = false): object {
   return {
     title: { tag: 'markdown', content: titleMd },
     vertical_align: 'center',
-    padding: '4px 8px 4px 8px',
-    icon: standardIcon('down-small-ccm_outlined', 'grey', '16px 16px'),
+    padding: quiet ? '2px 4px 2px 4px' : '4px 8px 4px 8px',
+    icon: standardIcon('down-small-ccm_outlined', 'grey', quiet ? '14px 14px' : '16px 16px'),
     icon_position: 'right',
     icon_expanded_angle: -180,
   };
@@ -79,16 +79,26 @@ export function panelHeader(titleMd: string): object {
 export function collapsibleSection(opts: {
   title: string;
   expanded: boolean;
-  tone?: 'grey' | 'red';
+  tone?: 'grey' | 'quiet';
   elements: object[];
 }): object {
   const tone = opts.tone ?? 'grey';
+  if (tone === 'quiet') {
+    return {
+      tag: 'collapsible_panel',
+      expanded: opts.expanded,
+      header: panelHeader(opts.title, true),
+      vertical_spacing: '6px',
+      padding: '4px 4px 4px 4px',
+      elements: opts.elements,
+    };
+  }
   return {
     tag: 'collapsible_panel',
     expanded: opts.expanded,
-    background_color: `${tone}-50`,
+    background_color: 'grey-50',
     header: panelHeader(opts.title),
-    border: { color: tone, corner_radius: '6px' },
+    border: { color: 'grey', corner_radius: '6px' },
     vertical_spacing: '8px',
     padding: '8px 8px 8px 8px',
     elements: opts.elements,
