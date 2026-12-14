@@ -1,4 +1,5 @@
 import { hasSharedBridgeInternalTag } from './bridge-internal-markers';
+import { standardIcon } from './cardkit-primitives';
 
 export interface TerminalAction {
   label: string;
@@ -52,18 +53,25 @@ export function terminalActionElements(
   }).slice(0, 3);
   if (actions.length === 0) return [];
 
+  const flexMode = actions.length === 2 ? 'bisect' : actions.length === 3 ? 'trisect' : 'flow';
+  const fillWidth = actions.length >= 2;
+
   return [
     {
       tag: 'column_set',
-      flex_mode: 'flow',
+      flex_mode: flexMode,
       horizontal_spacing: 'small',
-      columns: actions.map(({ label, prompt }) => ({
+      columns: actions.map(({ label, prompt }, index) => ({
         tag: 'column',
-        width: 'auto',
+        ...(fillWidth ? { width: 'weighted', weight: 1 } : { width: 'auto' }),
         elements: [{
           tag: 'button',
           text: { tag: 'plain_text', content: label },
-          type: 'default',
+          type: index === 0 ? 'primary' : 'default',
+          size: 'small',
+          width: fillWidth ? 'fill' : 'default',
+          icon: standardIcon('send_outlined', index === 0 ? 'blue' : 'grey'),
+          hover_tips: { tag: 'plain_text', content: '将在当前会话与工作区继续执行' },
           behaviors: [{
             type: 'callback',
             value: {
@@ -74,6 +82,5 @@ export function terminalActionElements(
         }],
       })),
     },
-    { tag: 'markdown', content: '💡 快捷按钮将在当前会话与工作区继续执行', text_size: 'notation' },
   ];
 }

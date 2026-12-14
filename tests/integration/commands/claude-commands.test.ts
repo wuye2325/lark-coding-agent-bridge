@@ -8,6 +8,7 @@ import { tryHandleCommand, type CommandContext, type Controls } from '../../../s
 import { createDefaultProfileConfig, type ProfileConfig } from '../../../src/config/profile-schema.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
+import * as registry from '../../../src/runtime/registry.js';
 import { createFakeAgent, type FakeAgentRun } from '../../helpers/fake-agent.js';
 import { createFakeChannel, type FakeChannel } from '../../helpers/fake-channel.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
@@ -291,11 +292,40 @@ describe('Claude slash command visible behavior', () => {
     expect(JSON.stringify(lastContent(h.channel))).toContain(commentScope);
   });
 
-  it('handles /ps and /exit help text', async () => {
+  it('handles /ps with CardKit 2.0 table card and /exit help text', async () => {
     const h = await createHarness();
-
-    await expect(h.run('/ps')).resolves.toBe(true);
-    expect(lastMarkdown(h.channel)).toMatch(/当前(有 .* 个 bot|没有 bot)/);
+    const psSpy = vi.spyOn(registry, 'readAndPrune').mockReturnValue([
+      {
+        id: 'proc-1',
+        pid: process.pid,
+        appId: 'cli_test',
+        tenant: 'feishu',
+        profileName: 'claude',
+        agentKind: 'claude',
+        configPath: '/tmp/config.json',
+        startedAt: new Date(Date.now() - 120_000).toISOString(),
+        version: '0.1.0',
+        botName: 'Test Bot',
+      },
+    ]);
+    try {
+      await expect(h.run('/ps')).resolves.toBe(true);
+      const sent = lastContent(h.channel) as {
+        card?: {
+          schema?: string;
+          config?: { width_mode?: string };
+          body?: { elements?: Array<{ tag?: string; rows?: Array<Record<string, unknown>> }> };
+        };
+      };
+      expect(sent.card?.schema).toBe('2.0');
+      expect(sent.card?.config?.width_mode).toBe('fill');
+      const table = sent.card?.body?.elements?.find((el) => el.tag === 'table');
+      expect(table?.rows).toHaveLength(1);
+      expect(table?.rows?.[0]?.id).toBe('**proc-1**（当前）');
+      expect(table?.rows?.[0]?.bot).toBe('Test Bot (cli_test)');
+    } finally {
+      psSpy.mockRestore();
+    }
 
     await expect(h.run('/exit')).resolves.toBe(true);
     expect(lastMarkdown(h.channel)).toContain('用法:`/exit <id|#>`');

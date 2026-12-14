@@ -153,12 +153,12 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
         return callbackToast('会话状态已变化，请重新发起');
       }
       forwardToAgent(deps, outcome.data, undefined, scope, threadId, mode);
+      return callbackToast('已提交，正在处理', 'success');
     } catch (err) {
       log.fail('callback-registry', err, { step: 'consume' });
       log.warn('callback', 'denied', { scope, reason: 'storage-unavailable' });
       return callbackToast('暂时无法处理此卡片，请稍后重试');
     }
-    return;
   }
 
   if (cmd === 'prompt.custom') {
@@ -226,6 +226,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       msg,
       scope: effectiveScope,
       chatMode: mode,
+      ...(canFallbackToGroupScope ? { fallbackGroupScope: chatId } : {}),
       sessions: deps.sessions,
       sessionCatalog: deps.sessionCatalog,
       sessionCatalogIdentity,

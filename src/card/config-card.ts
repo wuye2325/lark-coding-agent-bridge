@@ -2,6 +2,14 @@ import { CODEX_REASONING_LEVELS, modelLabel, reasoningLevelLabel, supportedModel
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
 import type { CotMessagesMode, MessageReplyMode } from '../config/schema';
+import {
+  calloutBox,
+  cardBody,
+  collapsibleSection,
+  formActionRow,
+  HR,
+  udIcon,
+} from './cardkit-primitives';
 
 export interface ConfigFormOpts {
   /** Profile's agent kind — decides which model catalog the picker shows. */
@@ -35,24 +43,18 @@ export interface ConfigFormOpts {
 }
 
 function collapsedAccessPanel(title: string, elements: object[]): object {
+  return collapsibleSection({ title, expanded: false, elements });
+}
+
+function bisectRow(left: object[], right: object[]): object {
   return {
-    tag: 'collapsible_panel',
-    expanded: false,
-    header: {
-      title: { tag: 'markdown', content: title },
-      vertical_align: 'center',
-      icon: {
-        tag: 'standard_icon',
-        token: 'down-small-ccm_outlined',
-        size: '16px 16px',
-      },
-      icon_position: 'follow_text',
-      icon_expanded_angle: -180,
-    },
-    border: { color: 'blue', corner_radius: '5px' },
-    vertical_spacing: '8px',
-    padding: '8px 8px 8px 8px',
-    elements,
+    tag: 'column_set',
+    flex_mode: 'bisect',
+    horizontal_spacing: 'medium',
+    columns: [
+      { tag: 'column', width: 'weighted', weight: 1, elements: left },
+      { tag: 'column', width: 'weighted', weight: 1, elements: right },
+    ],
   };
 }
 
@@ -82,14 +84,14 @@ export function configFormCard(opts: ConfigFormOpts): object {
             content:
               '_⚠️ **团队版已开启**：访问控制暂不生效 —— 任何人 @ bot 都能使用（管理命令仍限 owner/管理员）。切回个人版后以下白名单恢复生效。_',
           },
-          { tag: 'hr' },
+          HR,
         ]
       : []),
     {
       tag: 'markdown',
       content: '_控制谁能通过私聊和群聊使用 bot。**留空 = 不响应聊天消息**。云文档评论按文档权限生效。_',
     },
-    { tag: 'hr' },
+    HR,
     {
       tag: 'markdown',
       content:
@@ -97,7 +99,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
         `${atMentionLine(opts.allowedUsers)}\n\n` +
         '_加 / 删：_ `/invite user @某人`  `/remove user @某人`',
     },
-    { tag: 'hr' },
+    HR,
     {
       tag: 'markdown',
       content:
@@ -106,7 +108,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
         '_一键加全部 bot 所在的群：_ `/invite all group`\n' +
         '_加 / 删（在目标群里发）：_ `/invite group`  `/remove group`',
     },
-    { tag: 'hr' },
+    HR,
     {
       tag: 'markdown',
       content:
@@ -117,271 +119,278 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
+  const deployModeField = [
+    {
+      tag: 'markdown',
+      content:
+        '**运行模式**\n' +
+        '_个人版(默认):仅本人与白名单可用，可携带个人授权_\n' +
+        '_团队版:任何人 @ 可用，CLI 强制只用应用身份_',
+    },
+    {
+      tag: 'select_static',
+      name: 'deploy_mode',
+      initial_option: opts.mode,
+      options: [
+        { text: { tag: 'plain_text', content: '个人版(默认)' }, value: 'personal' },
+        { text: { tag: 'plain_text', content: '团队版' }, value: 'team' },
+      ],
+    },
+  ];
+
+  const larkCliIdentityField = [
+    {
+      tag: 'markdown',
+      content:
+        '**lark-cli 身份策略**\n' +
+        '_应用身份:仅 bot 能力；用户身份:允许访问个人日历/邮箱/云盘_' +
+        (teamMode ? teamOverrideNote : ''),
+    },
+    {
+      tag: 'select_static',
+      name: 'lark_cli_identity',
+      initial_option: opts.larkCliIdentity,
+      options: [
+        { text: { tag: 'plain_text', content: '只允许应用身份' }, value: 'bot-only' },
+        { text: { tag: 'plain_text', content: '允许用户身份' }, value: 'user-default' },
+      ],
+    },
+  ];
+
+  const modelField = [
+    {
+      tag: 'markdown',
+      content:
+        '**模型**\n' +
+        '_底层 agent 使用的模型；「跟随默认」由 CLI/账号决定_',
+    },
+    {
+      tag: 'select_static',
+      name: 'model',
+      initial_option: opts.model,
+      options: supportedModels(opts.agentKind).map((m) => ({
+        text: { tag: 'plain_text', content: m.label },
+        value: m.value,
+      })),
+    },
+  ];
+
+  const reasoningEffortField = [
+    {
+      tag: 'markdown',
+      content:
+        '**思考程度（reasoning effort）**\n' +
+        '_仅 Codex 生效；「跟随默认」由 codex 配置决定_',
+    },
+    {
+      tag: 'select_static',
+      name: 'reasoning_effort',
+      initial_option: opts.reasoningEffort,
+      options: CODEX_REASONING_LEVELS.map((l) => ({
+        text: { tag: 'plain_text', content: l.label },
+        value: l.value,
+      })),
+    },
+  ];
+
+  const messageReplyField = [
+    {
+      tag: 'markdown',
+      content:
+        '**消息回复方式**\n' +
+        '_纯文本:跑完一次性发出；消息卡片:流式打字机卡片_',
+    },
+    {
+      tag: 'select_static',
+      name: 'message_reply',
+      // 'card' (交互卡片) is hidden from the picker for now; existing
+      // configs with `messageReply: 'card'` still work — showConfigForm
+      // displays them as 'markdown' in the form, but submitting only
+      // overwrites if the user actually picks something.
+      initial_option: opts.messageReply === 'card' ? 'markdown' : opts.messageReply,
+      options: [
+        { text: { tag: 'plain_text', content: '纯文本' }, value: 'text' },
+        { text: { tag: 'plain_text', content: '消息卡片(默认)' }, value: 'markdown' },
+      ],
+    },
+  ];
+
+  const cotMessagesField = [
+    {
+      tag: 'markdown',
+      content:
+        '**COT 过程消息**\n' +
+        '_关闭:仅最终回复；简略:过程+工具摘要；详细:含参数输出_',
+    },
+    {
+      tag: 'select_static',
+      name: 'cot_messages',
+      initial_option: opts.cotMessages,
+      options: [
+        { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
+        { text: { tag: 'plain_text', content: '简略' }, value: 'brief' },
+        { text: { tag: 'plain_text', content: '详细' }, value: 'detailed' },
+      ],
+    },
+  ];
+
+  const showToolCallsField = [
+    {
+      tag: 'markdown',
+      content:
+        '**工具调用显示**\n' +
+        '_控制普通回复里的工具块，不影响单独的 COT 过程消息_',
+    },
+    {
+      tag: 'select_static',
+      name: 'show_tool_calls',
+      initial_option: opts.showToolCalls ? 'show' : 'hide',
+      options: [
+        { text: { tag: 'plain_text', content: '显示(默认)' }, value: 'show' },
+        { text: { tag: 'plain_text', content: '隐藏' }, value: 'hide' },
+      ],
+    },
+  ];
+
+  const terminalActionsField = [
+    {
+      tag: 'markdown',
+      content:
+        '**卡片后续动作**\n' +
+        '_自动:显示适用的后续操作；关闭:不显示后续按钮_',
+    },
+    {
+      tag: 'select_static',
+      name: 'terminal_actions',
+      initial_option: opts.terminalActionsMode ?? 'auto',
+      options: [
+        { text: { tag: 'plain_text', content: '自动' }, value: 'auto' },
+        { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
+      ],
+    },
+  ];
+
+  const maxConcurrentField = [
+    {
+      tag: 'markdown',
+      content:
+        '**并发上限**\n' +
+        '_同时运行的 agent 进程数，默认 10（1-50）_',
+    },
+    {
+      tag: 'input',
+      name: 'max_concurrent_runs',
+      default_value: String(opts.maxConcurrentRuns),
+      placeholder: { tag: 'plain_text', content: '10' },
+      input_type: 'text',
+    },
+  ];
+
+  const idleTimeoutField = [
+    {
+      tag: 'markdown',
+      content:
+        '**run 探活(分钟)**\n' +
+        '_长时间无输出自动 kill；0=关闭，范围 1-120_',
+    },
+    {
+      tag: 'input',
+      name: 'run_idle_timeout_minutes',
+      default_value: String(opts.runIdleTimeoutMinutes),
+      placeholder: { tag: 'plain_text', content: '0' },
+      input_type: 'text',
+    },
+  ];
+
+  const requireMentionField = [
+    {
+      tag: 'markdown',
+      content:
+        '**群里需要 @ bot**\n' +
+        '_是(默认):群内不 @ 不回复；私聊无需 @，@全员不响应_',
+    },
+    {
+      tag: 'select_static',
+      name: 'require_mention_in_group',
+      initial_option: opts.requireMentionInGroup ? 'yes' : 'no',
+      options: [
+        { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
+        { text: { tag: 'plain_text', content: '否' }, value: 'no' },
+      ],
+    },
+  ];
+
+  const replyInThreadField = [
+    {
+      tag: 'markdown',
+      content:
+        '**群聊默认话题内回复**\n' +
+        '_是(默认):普通群回复自动开话题；私聊始终平铺_',
+    },
+    {
+      tag: 'select_static',
+      name: 'reply_in_thread_in_group',
+      initial_option: opts.replyInThreadInGroup !== false ? 'yes' : 'no',
+      options: [
+        { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
+        { text: { tag: 'plain_text', content: '否' }, value: 'no' },
+      ],
+    },
+  ];
+
   return {
     schema: '2.0',
     config: { summary: { content: '偏好设置' } },
-    body: {
-      elements: [
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '偏好设置' },
+      subtitle: {
+        tag: 'plain_text',
+        content: '改完点提交后写入当前 profile 配置；消息和访问控制立即生效',
+      },
+      ud_icon: udIcon('setting_outlined', 'blue'),
+      text_tag_list: [
         {
-          tag: 'markdown',
-          content:
-            '⚙️ **偏好设置**\n\n' +
-            '调整 bot 的行为偏好。改完点提交后写入当前 profile 配置；消息和访问控制设置立即生效。',
-        },
-        ...(opts.consoleUrl
-          ? [
-              {
-                tag: 'markdown',
-                content:
-                  `🖥️ **Web 控制台**（本机 127.0.0.1，可管理所有 profile 的启动/停止与配置）\n` +
-                  `[${opts.consoleUrl}](${opts.consoleUrl})`,
-              },
-            ]
-          : []),
-        { tag: 'hr' },
-        {
-          tag: 'form',
-          name: 'config_form',
-          elements: [
-            {
-              tag: 'markdown',
-              content:
-                '**运行模式**\n' +
-                '_个人版(默认):Bot 是你一个人的助手,只有你和白名单用户能用,可携带你的个人授权访问文档/日历等_\n' +
-                '_团队版:Bot 是团队共用的助手,任何人 @ 即可使用(不做白名单校验);为避免他人借 Bot 动用你的个人权限,此模式下 CLI 强制只用应用(bot)身份,不使用个人授权_',
-            },
-            {
-              tag: 'select_static',
-              name: 'deploy_mode',
-              initial_option: opts.mode,
-              options: [
-                { text: { tag: 'plain_text', content: '个人版(默认)' }, value: 'personal' },
-                { text: { tag: 'plain_text', content: '团队版' }, value: 'team' },
-              ],
-            },
-            { tag: 'hr' },
-            {
-              tag: 'markdown',
-              content:
-                '**模型**\n' +
-                '_底层 agent 运行使用的模型_\n' +
-                '_「跟随默认」= 不指定,由 CLI/账号决定_',
-            },
-            {
-              tag: 'select_static',
-              name: 'model',
-              initial_option: opts.model,
-              options: supportedModels(opts.agentKind).map((m) => ({
-                text: { tag: 'plain_text', content: m.label },
-                value: m.value,
-              })),
-            },
-            ...(opts.agentKind === 'codex'
-              ? [
-                  {
-                    tag: 'markdown',
-                    content:
-                      '\n**思考程度（reasoning effort）**\n' +
-                      '_仅 Codex 生效；「跟随默认」= 不指定，由 codex 配置决定_',
-                  },
-                  {
-                    tag: 'select_static',
-                    name: 'reasoning_effort',
-                    initial_option: opts.reasoningEffort,
-                    options: CODEX_REASONING_LEVELS.map((l) => ({
-                      text: { tag: 'plain_text', content: l.label },
-                      value: l.value,
-                    })),
-                  },
-                ]
-              : []),
-            { tag: 'hr' },
-            {
-              tag: 'markdown',
-              content:
-                '**消息回复方式**\n' +
-                '_纯文本:agent 跑完一次性发出,不流式,体感最轻_\n' +
-                '_消息卡片:轻量流式 markdown 卡片,飞书原生打字机动画_',
-            },
-            {
-              tag: 'select_static',
-              name: 'message_reply',
-              // 'card' (交互卡片) is hidden from the picker for now; existing
-              // configs with `messageReply: 'card'` still work — showConfigForm
-              // displays them as 'markdown' in the form, but submitting only
-              // overwrites if the user actually picks something.
-              initial_option: opts.messageReply === 'card' ? 'markdown' : opts.messageReply,
-              options: [
-                { text: { tag: 'plain_text', content: '纯文本' }, value: 'text' },
-                { text: { tag: 'plain_text', content: '消息卡片(默认)' }, value: 'markdown' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**工具调用显示**\n' +
-                '_控制普通回复里的工具块显示，不影响单独的 COT 过程消息_\n' +
-                '_隐藏:普通回复只看 agent 最终的文字答复_',
-            },
-            {
-              tag: 'select_static',
-              name: 'show_tool_calls',
-              initial_option: opts.showToolCalls ? 'show' : 'hide',
-              options: [
-                { text: { tag: 'plain_text', content: '显示(默认)' }, value: 'show' },
-                { text: { tag: 'plain_text', content: '隐藏' }, value: 'hide' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**卡片后续动作**\n' +
-                '_自动：显示适用的后续操作；关闭：不显示后续操作按钮_',
-            },
-            {
-              tag: 'select_static',
-              name: 'terminal_actions',
-              initial_option: opts.terminalActionsMode ?? 'auto',
-              options: [
-                { text: { tag: 'plain_text', content: '自动' }, value: 'auto' },
-                { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**COT 过程消息**\n' +
-                '_关闭:只发送最终回复_\n' +
-                '_简略:展示 agent 过程文本和工具摘要_\n' +
-                '_详细:额外展示工具参数和输出摘要_',
-            },
-            {
-              tag: 'select_static',
-              name: 'cot_messages',
-              initial_option: opts.cotMessages,
-              options: [
-                { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
-                { text: { tag: 'plain_text', content: '简略' }, value: 'brief' },
-                { text: { tag: 'plain_text', content: '详细' }, value: 'detailed' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**并发上限**\n' +
-                '_全局同时运行的 agent 进程数(主要影响话题群多话题并行场景)_\n' +
-                '_默认 10,范围 1-50。超出的请求会 FIFO 排队_',
-            },
-            {
-              tag: 'input',
-              name: 'max_concurrent_runs',
-              default_value: String(opts.maxConcurrentRuns),
-              placeholder: { tag: 'plain_text', content: '10' },
-              input_type: 'text',
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**run 探活(分钟)**\n' +
-                '_agent 长时间没输出时自动 kill,防止假死_\n' +
-                '_0 = 关闭(默认),范围 1-120。可被 `/timeout` 在单个 scope 覆盖_',
-            },
-            {
-              tag: 'input',
-              name: 'run_idle_timeout_minutes',
-              default_value: String(opts.runIdleTimeoutMinutes),
-              placeholder: { tag: 'plain_text', content: '0' },
-              input_type: 'text',
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**群里需要 @ bot**\n' +
-                '_是(默认):群和话题群里,不 @ bot 的消息不会触发回复,bot 不接群里聊天_\n' +
-                '_否:任何消息都会发给 agent(0.1.21 及更早版本的行为)_\n' +
-                '_私聊永远不需要 @;`@全员` 永远不响应_',
-            },
-            {
-              tag: 'select_static',
-              name: 'require_mention_in_group',
-              initial_option: opts.requireMentionInGroup ? 'yes' : 'no',
-              options: [
-                { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
-                { text: { tag: 'plain_text', content: '否' }, value: 'no' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**群聊默认话题内回复**\n' +
-                '_是(默认):普通群里回复会自动挂到触发消息下开话题,后续追问留在同一话题_\n' +
-                '_否:普通群保持平铺回复;话题群内已有话题的回复不受影响,私聊始终平铺_',
-            },
-            {
-              tag: 'select_static',
-              name: 'reply_in_thread_in_group',
-              initial_option: opts.replyInThreadInGroup !== false ? 'yes' : 'no',
-              options: [
-                { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
-                { text: { tag: 'plain_text', content: '否' }, value: 'no' },
-              ],
-            },
-            {
-              tag: 'markdown',
-              content:
-                '\n**lark-cli 身份策略**\n' +
-                '_只允许应用身份:使用 bot/app 能力,不访问个人资源_\n' +
-                '_允许用户身份:保留应用身份,并允许已授权用户访问个人日历、邮箱、云盘等资源_' +
-                (teamMode ? teamOverrideNote : ''),
-            },
-            {
-              tag: 'select_static',
-              name: 'lark_cli_identity',
-              initial_option: opts.larkCliIdentity,
-              options: [
-                { text: { tag: 'plain_text', content: '只允许应用身份' }, value: 'bot-only' },
-                { text: { tag: 'plain_text', content: '允许用户身份' }, value: 'user-default' },
-              ],
-            },
-            { tag: 'hr' },
-            collapsedAccessPanel('🔒 **访问控制**（点击展开）', accessElements),
-            {
-              tag: 'column_set',
-              flex_mode: 'flow',
-              horizontal_spacing: 'small',
-              columns: [
-                {
-                  tag: 'column',
-                  width: 'auto',
-                  elements: [
-                    {
-                      tag: 'button',
-                      name: 'submit_btn',
-                      text: { tag: 'plain_text', content: '提交' },
-                      type: 'primary',
-                      form_action_type: 'submit',
-                      behaviors: [{ type: 'callback', value: { cmd: 'config.submit' } }],
-                    },
-                  ],
-                },
-                {
-                  tag: 'column',
-                  width: 'auto',
-                  elements: [
-                    {
-                      tag: 'button',
-                      name: 'cancel_btn',
-                      text: { tag: 'plain_text', content: '取消' },
-                      behaviors: [{ type: 'callback', value: { cmd: 'config.cancel' } }],
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
+          tag: 'text_tag',
+          text: { tag: 'plain_text', content: teamMode ? '团队版' : '个人版' },
+          color: teamMode ? 'orange' : 'blue',
         },
       ],
     },
+    body: cardBody([
+      ...(opts.consoleUrl
+        ? [
+            calloutBox('grey', [
+              {
+                tag: 'markdown',
+                content:
+                  `**Web 控制台**（本机 127.0.0.1，可管理所有 profile 的启动/停止与配置）\n` +
+                  `[${opts.consoleUrl}](${opts.consoleUrl})`,
+              },
+            ]),
+          ]
+        : []),
+      {
+        tag: 'form',
+        name: 'config_form',
+        elements: [
+          bisectRow(deployModeField, larkCliIdentityField),
+          HR,
+          ...(opts.agentKind === 'codex'
+            ? [bisectRow(modelField, reasoningEffortField)]
+            : modelField),
+          HR,
+          bisectRow(messageReplyField, cotMessagesField),
+          bisectRow(showToolCallsField, terminalActionsField),
+          HR,
+          bisectRow(maxConcurrentField, idleTimeoutField),
+          bisectRow(requireMentionField, replyInThreadField),
+          HR,
+          collapsedAccessPanel('**访问控制**（点击展开）', accessElements),
+          formActionRow('config.submit', 'config.cancel'),
+        ],
+      },
+    ]),
   };
 }
 
@@ -402,34 +411,36 @@ export function configSavedCard(opts: ConfigFormOpts): object {
   return {
     schema: '2.0',
     config: { summary: { content: '偏好已保存' } },
-    body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content:
-            '✅ **偏好已保存**\n\n' +
-            `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
-            `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n` +
-            effortLine +
-            `**消息回复方式**:${replyLabel}\n` +
-            `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
-            `**卡片后续动作**:\`${(opts.terminalActionsMode ?? 'auto') === 'auto' ? '自动' : '关闭'}\`\n` +
-            `**COT 过程消息**:\`${cotLabel}\`\n` +
-            `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
-            `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
-            `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
-            `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n\n` +
-            `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
-            '🔒 **访问控制**' +
-            (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +
-            '\n' +
-            `**允许私聊的用户**:${summarize(opts.allowedUsers)}\n` +
-            `**允许响应的群**:${summarize(opts.allowedChats)}\n` +
-            `**管理员**:${summarize(opts.admins)}\n\n` +
-            '下条消息开始生效。',
-        },
-      ],
+    header: {
+      template: 'green',
+      title: { tag: 'plain_text', content: '偏好已保存' },
+      ud_icon: udIcon('done_outlined', 'green'),
     },
+    body: cardBody([
+      {
+        tag: 'markdown',
+        content:
+          `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
+          `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n` +
+          effortLine +
+          `**消息回复方式**:${replyLabel}\n` +
+          `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
+          `**卡片后续动作**:\`${(opts.terminalActionsMode ?? 'auto') === 'auto' ? '自动' : '关闭'}\`\n` +
+          `**COT 过程消息**:\`${cotLabel}\`\n` +
+          `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
+          `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
+          `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
+          `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n\n` +
+          `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
+          '**访问控制**' +
+          (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +
+          '\n' +
+          `**允许私聊的用户**:${summarize(opts.allowedUsers)}\n` +
+          `**允许响应的群**:${summarize(opts.allowedChats)}\n` +
+          `**管理员**:${summarize(opts.admins)}\n\n` +
+          "<font color='grey'>下条消息开始生效。</font>",
+      },
+    ]),
   };
 }
 
@@ -448,22 +459,24 @@ export function groupMsgScopeGrantCard(url: string, expireMins: number): object 
   return {
     schema: '2.0',
     config: { summary: { content: '需要补授权' } },
-    body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content:
-            '⚠️ **「群里不需要 @ bot」还差一个权限**\n\n' +
-            '你已开启「不 @ bot 也回复」，但当前应用没有 **获取群组中所有消息**（`im:message.group_msg`）权限。' +
-            '没有它，飞书不会把群里非 @ 的消息推给 bot，所以这个设置暂时不生效。\n\n' +
-            `**点下面的链接补授权**（约 ${expireMins} 分钟内有效）：\n` +
-            `[🔗 点此一键授权](${url})\n\n` +
-            '_扫码/点击后会进入确认页，新权限已预填好，确认即可。授权成功后，群里新消息开始自动生效，无需重启。_\n' +
-            `_若链接打不开，可复制：_\n\`${url}\`\n\n` +
-            '_授权后若群里仍收不到非 @ 消息，发 `/reconnect` 重连一次即可。_',
-        },
-      ],
+    header: {
+      template: 'orange',
+      title: { tag: 'plain_text', content: '「群里不需要 @ bot」还差一个权限' },
+      ud_icon: udIcon('warning_outlined', 'orange'),
     },
+    body: cardBody([
+      {
+        tag: 'markdown',
+        content:
+          '你已开启「不 @ bot 也回复」，但当前应用没有 **获取群组中所有消息**（`im:message.group_msg`）权限。' +
+          '没有它，飞书不会把群里非 @ 的消息推给 bot，所以这个设置暂时不生效。\n\n' +
+          `**点下面的链接补授权**（约 ${expireMins} 分钟内有效）：\n` +
+          `[点此一键授权](${url})\n\n` +
+          '_扫码/点击后会进入确认页，新权限已预填好，确认即可。授权成功后，群里新消息开始自动生效，无需重启。_\n' +
+          `_若链接打不开，可复制：_\n\`${url}\`\n\n` +
+          '_授权后若群里仍收不到非 @ 消息，发 `/reconnect` 重连一次即可。_',
+      },
+    ]),
   };
 }
 
@@ -472,17 +485,19 @@ export function groupMsgScopeGrantedCard(): object {
   return {
     schema: '2.0',
     config: { summary: { content: '授权成功' } },
-    body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content:
-            '✅ **授权成功**\n\n' +
-            '`im:message.group_msg` 权限已生效，群里非 @ bot 的消息从现在开始会触发回复。\n\n' +
-            '_若仍未生效，发 `/reconnect` 重连一次。_',
-        },
-      ],
+    header: {
+      template: 'green',
+      title: { tag: 'plain_text', content: '授权成功' },
+      ud_icon: udIcon('done_outlined', 'green'),
     },
+    body: cardBody([
+      {
+        tag: 'markdown',
+        content:
+          '`im:message.group_msg` 权限已生效，群里非 @ bot 的消息从现在开始会触发回复。\n\n' +
+          '_若仍未生效，发 `/reconnect` 重连一次。_',
+      },
+    ]),
   };
 }
 
@@ -490,9 +505,12 @@ export function configCancelledCard(): object {
   return {
     schema: '2.0',
     config: { summary: { content: '已取消' } },
-    body: {
-      elements: [{ tag: 'markdown', content: '已取消,未做任何修改。' }],
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: '已取消' },
+      ud_icon: udIcon('stop_outlined', 'grey'),
     },
+    body: cardBody([{ tag: 'markdown', content: '已取消，未做任何修改。' }]),
   };
 }
 
@@ -500,8 +518,11 @@ export function configFailedCard(reason: string): object {
   return {
     schema: '2.0',
     config: { summary: { content: '保存失败' } },
-    body: {
-      elements: [{ tag: 'markdown', content: `保存失败：${reason}` }],
+    header: {
+      template: 'red',
+      title: { tag: 'plain_text', content: '保存失败' },
+      ud_icon: udIcon('warning_outlined', 'red'),
     },
+    body: cardBody([calloutBox('red', [{ tag: 'markdown', content: `保存失败：${reason}` }])]),
   };
 }

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { configFormCard, configSavedCard, type ConfigFormOpts } from '../../../src/card/config-card';
+import {
+  configCancelledCard,
+  configFailedCard,
+  configFormCard,
+  configSavedCard,
+  groupMsgScopeGrantCard,
+  groupMsgScopeGrantedCard,
+  type ConfigFormOpts,
+} from '../../../src/card/config-card';
 
 const base: ConfigFormOpts = {
   agentKind: 'claude',
@@ -67,5 +75,61 @@ describe('configFormCard replyInThreadInGroup picker', () => {
     expect(JSON.stringify(configSavedCard({ ...base, replyInThreadInGroup: false }))).toContain(
       '**群聊默认话题内回复**:`否`',
     );
+  });
+});
+
+describe('configFormCard CardKit 2.0 layout and status cards', () => {
+  it('renders 2.0 header, bisect rows, grey-50 access panel, and primary_filled submit button', () => {
+    const card = configFormCard(base) as Record<string, unknown>;
+    expect(card.schema).toBe('2.0');
+    expect(card.header).toMatchObject({
+      template: 'blue',
+      ud_icon: { token: 'setting_outlined', style: { color: 'blue' } },
+    });
+    expect(card.body).toMatchObject({ vertical_spacing: '12px' });
+    const json = JSON.stringify(card);
+    expect(json).toContain('"flex_mode":"bisect"');
+    expect(json).toContain('"background_color":"grey-50"');
+    expect(json).toContain('"icon_position":"right"');
+    expect(json).toContain('"type":"primary_filled"');
+    expect(json).toContain('"token":"check_outlined"');
+    for (const field of [
+      'deploy_mode',
+      'lark_cli_identity',
+      'model',
+      'message_reply',
+      'cot_messages',
+      'show_tool_calls',
+      'terminal_actions',
+      'max_concurrent_runs',
+      'run_idle_timeout_minutes',
+      'require_mention_in_group',
+      'reply_in_thread_in_group',
+    ]) {
+      expect(json).toContain(`"name":"${field}"`);
+    }
+  });
+
+  it('renders 2.0 headers on saved, cancelled, failed, and scope grant cards', () => {
+    expect((configSavedCard(base) as { header?: unknown }).header).toMatchObject({
+      template: 'green',
+      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+    });
+    expect((configCancelledCard() as { header?: unknown }).header).toMatchObject({
+      template: 'grey',
+      ud_icon: { token: 'stop_outlined', style: { color: 'grey' } },
+    });
+    expect((configFailedCard('disk full') as { header?: unknown }).header).toMatchObject({
+      template: 'red',
+      ud_icon: { token: 'warning_outlined', style: { color: 'red' } },
+    });
+    expect((groupMsgScopeGrantCard('https://example.com/auth', 10) as { header?: unknown }).header).toMatchObject({
+      template: 'orange',
+      ud_icon: { token: 'warning_outlined', style: { color: 'orange' } },
+    });
+    expect((groupMsgScopeGrantedCard() as { header?: unknown }).header).toMatchObject({
+      template: 'green',
+      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+    });
   });
 });

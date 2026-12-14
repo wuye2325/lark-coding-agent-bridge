@@ -102,7 +102,7 @@ describe('run card renderer snapshots', () => {
     expect(card.header?.subtitle).toBeUndefined();
     expect(card.body?.elements?.at(-1)).toMatchObject({
       tag: 'markdown',
-      content: '🤖 Codex · 📁 lark-coding-agent-bridge · ⏱ 处理时长 1 分 02 秒',
+      content: "<font color='grey'>Codex · lark-coding-agent-bridge · 处理时长 1 分 02 秒</font>",
       text_size: 'notation',
     });
     expect(card.header?.template).toBe('red');
@@ -129,7 +129,7 @@ describe('run card renderer snapshots', () => {
     expect(card.header?.title?.content).toBe('审查付款条款');
     expect(card.body?.elements?.at(-1)).toMatchObject({
       tag: 'markdown',
-      content: '🤖 Claude Code · 📁 明珠合同',
+      content: "<font color='grey'>Claude Code · 明珠合同</font>",
     });
   });
 
@@ -173,11 +173,11 @@ describe('run card renderer snapshots', () => {
       };
     };
     const manifest = card.body?.elements?.find((element) =>
-      element.header?.title?.content?.includes('📝 写入文件清单'),
+      element.header?.title?.content?.includes('写入文件清单'),
     );
     const manifestJson = JSON.stringify(manifest);
 
-    expect(manifest?.header?.title?.content).toBe('📝 写入文件清单（2 个文件）');
+    expect(manifest?.header?.title?.content).toBe('**写入文件清单**（2 个文件）');
     expect(manifestJson.match(/src\/shared\.ts/g)).toHaveLength(1);
     expect(manifestJson).toContain('notebooks/analysis.ipynb');
     expect(manifestJson).not.toContain('notebooks/scratch.ipynb');
@@ -325,10 +325,7 @@ describe('run card renderer snapshots', () => {
         };
       };
       const cardJson = JSON.stringify(card);
-      const actionColumnSet = card.body?.elements?.find((element) => element.tag === 'column_set');
-      const actionCommands = actionColumnSet?.columns?.flatMap((column) =>
-        column.elements?.flatMap((element) => element.behaviors?.map((behavior) => behavior.value?.cmd) ?? []) ?? [],
-      );
+      const actionCommands = terminalActionButtonValues(card).map((value) => value.cmd);
 
       expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(15_000);
       expect(cardJson).toContain(answer.truncated ? answer.content.slice(0, 80) : answer.content);
@@ -336,7 +333,7 @@ describe('run card renderer snapshots', () => {
       expect(cardJson).toContain('工具错误');
       expect(cardJson).toContain('Agent 错误因载荷预算截断');
       if (answer.truncated) expect(cardJson).toContain('正文因载荷预算截断');
-      expect(actionCommands).toBeUndefined();
+      expect(actionCommands).toEqual([]);
     }
   });
 
@@ -401,7 +398,7 @@ describe('run card renderer snapshots', () => {
     expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('已完成');
     expect(cardJson).toContain('PRIMARY_ANSWER');
     expect(cardJson).toContain('KEY_ERROR_EVIDENCE');
-    expect(cardJson).toContain('📝 写入文件清单（50 个文件）');
+    expect(cardJson).toContain('**写入文件清单**（50 个文件）');
     expect(cardJson).toContain('另有');
     expect(actionCommands).toEqual(['prompt.custom', 'prompt.custom', 'prompt.custom']);
     expect(terminalActionButtonValues(card).map((value) => auth.verify(String(value.terminal_action_token), {
@@ -445,7 +442,7 @@ describe('run card renderer snapshots', () => {
     expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(15_000);
     expect(card.header?.template).toBe('wathet');
     expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('运行中');
-    expect(stopButton?.text?.content).toBe('⏹ 终止');
+    expect(stopButton?.text?.content).toBe('终止');
     expect(stopButton?.behaviors?.[0]?.value).toEqual({
       cmd: 'stop',
       __bridge_cb: true,
@@ -474,7 +471,7 @@ describe('run card renderer snapshots', () => {
     expect(card.header?.subtitle?.content).toBe('正在调用工具');
     expect(card.body?.elements?.at(-1)).toMatchObject({
       tag: 'markdown',
-      content: '🤖 Codex · 📁 bridge',
+      content: "<font color='grey'>Codex · bridge</font>",
     });
     expect(card.header?.text_tag_list?.[0]).toMatchObject({
       text: { content: '运行中' },
@@ -636,7 +633,7 @@ describe('run card renderer snapshots', () => {
           const text = JSON.stringify(card);
           expect(text).not.toContain('运行单测');
           expect(text).not.toContain('查看 Diff');
-          expect(text).not.toContain('快捷按钮将在');
+          expect(text).not.toContain('将在当前会话与工作区继续执行');
         }
       }
     } finally {
@@ -652,7 +649,113 @@ describe('run card renderer snapshots', () => {
     });
 
     expect(terminalActionButtonValues(card)).toEqual([]);
-    expect(JSON.stringify(card)).not.toContain('快捷按钮将在');
+    expect(JSON.stringify(card)).not.toContain('将在当前会话与工作区继续执行');
+  });
+
+  it('renders header ud_icon across all 5 states and adds written-files neutral tag on terminal cards', () => {
+    const cases: Array<{ state: RunState; token: string; color: string }> = [
+      { state: initialState, token: 'refresh_outlined', color: 'blue' },
+      { state: stateFrom([{ type: 'done', terminationReason: 'normal' }]), token: 'done_outlined', color: 'green' },
+      { state: stateFrom([{ type: 'error', message: 'boom', terminationReason: 'failed' }]), token: 'warning_outlined', color: 'red' },
+      { state: markIdleTimeout(initialState, 5), token: 'time_outlined', color: 'orange' },
+      { state: markInterrupted(initialState), token: 'stop_outlined', color: 'grey' },
+    ];
+    for (const { state, token, color } of cases) {
+      const card = renderCard(state, {
+        agentName: '🤖 Claude Code',
+        workspaceName: 'demo',
+        writtenFiles: ['a.ts', 'b.ts'],
+      }) as {
+        header?: {
+          ud_icon?: { token?: string; style?: { color?: string } };
+          text_tag_list?: Array<{ text?: { content?: string }; color?: string }>;
+        };
+      };
+      expect(card.header?.ud_icon).toEqual({ token, style: { color } });
+      if (state.terminal === 'running') {
+        expect(card.header?.text_tag_list).toHaveLength(1);
+      } else {
+        expect(card.header?.text_tag_list?.[1]).toEqual({
+          tag: 'text_tag',
+          text: { tag: 'plain_text', content: '2 个文件' },
+          color: 'neutral',
+        });
+      }
+    }
+  });
+
+  it('renders terminal actions with flow/bisect/trisect, small primary/default buttons, send_outlined, and hover_tips', () => {
+    const make = (count: number) =>
+      renderCard(stateFrom([{ type: 'done', terminationReason: 'normal' }]), {
+        terminalActions: {
+          actions: Array.from({ length: count }, (_, i) => ({
+            label: `动作${i + 1}`,
+            prompt: `执行任务 ${i + 1}`,
+          })),
+        },
+        signTerminalAction: (prompt) => `sig:${prompt}`,
+      }) as {
+        body?: {
+          elements?: Array<{
+            tag?: string;
+            flex_mode?: string;
+            columns?: Array<{
+              width?: string;
+              weight?: number;
+              elements?: Array<{
+                tag?: string;
+                type?: string;
+                size?: string;
+                width?: string;
+                icon?: { tag?: string; token?: string; color?: string };
+                hover_tips?: { tag?: string; content?: string };
+              }>;
+            }>;
+          }>;
+        };
+      };
+
+    const one = make(1).body?.elements?.find((el) => el.tag === 'column_set');
+    expect(one?.flex_mode).toBe('flow');
+    expect(one?.columns?.[0]?.width).toBe('auto');
+    expect(one?.columns?.[0]?.elements?.[0]).toMatchObject({
+      type: 'primary',
+      size: 'small',
+      width: 'default',
+      icon: { tag: 'standard_icon', token: 'send_outlined', color: 'blue' },
+      hover_tips: { tag: 'plain_text', content: '将在当前会话与工作区继续执行' },
+    });
+
+    const two = make(2).body?.elements?.find((el) => el.tag === 'column_set');
+    expect(two?.flex_mode).toBe('bisect');
+    expect(two?.columns?.[0]?.elements?.[0]).toMatchObject({ type: 'primary', width: 'fill', size: 'small' });
+    expect(two?.columns?.[1]?.elements?.[0]).toMatchObject({
+      type: 'default',
+      width: 'fill',
+      size: 'small',
+      icon: { tag: 'standard_icon', token: 'send_outlined', color: 'grey' },
+    });
+
+    const three = make(3).body?.elements?.find((el) => el.tag === 'column_set');
+    expect(three?.flex_mode).toBe('trisect');
+    expect(three?.columns).toHaveLength(3);
+  });
+
+  it('masks emails in error callout and preserves intact <font> prefix under tight payload budget', () => {
+    const state: RunState = {
+      blocks: [{ kind: 'text', content: `答复 ${'内容'.repeat(6_000)}`, streaming: false }],
+      finalText: `答复 ${'内容'.repeat(6_000)}`,
+      reasoning: { content: '', active: false },
+      footer: null,
+      terminal: 'error',
+      errorMsg: `leak@example.com ${'错误详情'.repeat(1_000)}`,
+    };
+    const card = renderCard(state, { agentName: '🤖 Codex', workspaceName: 'demo' });
+    const json = JSON.stringify(card);
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(14_000);
+    expect(json).not.toContain('leak@example.com');
+    expect(json).toContain("<font color='red'>**Agent 运行失败**</font>：");
+    expect(json).toContain('Agent 错误因载荷预算截断');
   });
 
   it('运行中仍只展示签名终止动作', () => {

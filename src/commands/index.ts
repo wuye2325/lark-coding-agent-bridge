@@ -29,8 +29,15 @@ import {
 } from '../card/config-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
-import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
-import { helpCard, resumeCard, statusCard, workspacesCard } from '../card/templates';
+import { forgetManagedCard, isManaged, sendManagedCard, updateManagedCard } from '../card/managed';
+import {
+  helpCard,
+  psCard,
+  resumeAppliedCard,
+  resumeCard,
+  statusCard,
+  workspacesCard,
+} from '../card/templates';
 import type { AppConfig, AppPreferences, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -137,6 +144,8 @@ export interface CommandContext {
   /** Resolved chat mode for `msg.chatId`. Used by /status to surface the
    * scope semantic to the user (`topic` shows "话题独立 session"). */
   chatMode: 'p2p' | 'group' | 'topic';
+  /** Ordinary group root scope when a card sent via replyInThread is clicked inside its thread. */
+  fallbackGroupScope?: string;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   sessionCatalogIdentity?: SessionCatalogIdentity;
@@ -473,7 +482,7 @@ async function handleWsList(ctx: CommandContext): Promise<void> {
     currentCwd,
     named,
   );
-  await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+  await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
 }
 
 async function handleWsSave(name: string, ctx: CommandContext): Promise<void> {
@@ -495,7 +504,8 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, '用法：`/ws use <name>`');
     return;
   }
-  const cwd = getWorkspaceAlias(ctx, name);
+  const aliasScope = resolveWorkspaceAliasScope(ctx, name);
+  const cwd = getWorkspaceAlias(ctx, name, aliasScope);
   if (!cwd) {
     await reply(ctx, `未找到工作目录别名：\`${name}\``);
     return;
@@ -508,6 +518,7 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
   ctx.activeRuns.interrupt(ctx.scope);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
   ctx.sessions.clear(ctx.scope);
+  await refreshWsCardInPlace(ctx, workspace.cwdRealpath, aliasScope);
   await reply(ctx, `✓ 已切换到 \`${name}\` (${workspace.cwdRealpath})\n（session 已重置）`);
 }
 
@@ -516,11 +527,25 @@ async function handleWsRemove(name: string, ctx: CommandContext): Promise<void> 
     await reply(ctx, '用法：`/ws remove <name>`');
     return;
   }
-  if (!removeWorkspaceAlias(ctx, name)) {
+  const aliasScope = resolveWorkspaceAliasScope(ctx, name);
+  if (!removeWorkspaceAlias(ctx, name, aliasScope)) {
     await reply(ctx, `未找到工作目录别名：\`${name}\``);
     return;
   }
+  await refreshWsCardInPlace(ctx, effectiveWorkspaceCwd(ctx), aliasScope);
   await reply(ctx, `✓ 已删除工作目录别名：\`${name}\``);
+}
+
+async function refreshWsCardInPlace(
+  ctx: CommandContext,
+  currentCwd: string | undefined,
+  displayScope: string,
+): Promise<void> {
+  if (!ctx.fromCardAction || !isManaged(ctx.msg.messageId)) return;
+  const refreshed = workspacesCard(currentCwd, listScopedWorkspacesFor(ctx, displayScope));
+  await updateManagedCard(ctx.channel, ctx.msg.messageId, refreshed).catch((err) => {
+    log.warn('command', 'ws-card-update-failed', { err: String(err) });
+  });
 }
 
 async function handleDoc(args: string, ctx: CommandContext): Promise<void> {
@@ -530,29 +555,48 @@ async function handleDoc(args: string, ctx: CommandContext): Promise<void> {
 
 const WORKSPACE_NAME_SEPARATOR = '\u001f';
 
-function scopedWorkspaceName(ctx: CommandContext, name: string): string {
+function scopedWorkspaceNameFor(ctx: CommandContext, scope: string, name: string): string {
   return [
     ctx.controls.profile,
     ctx.controls.botOwnerId ?? 'owner-unknown',
-    ctx.scope,
+    scope,
     name,
   ].join(WORKSPACE_NAME_SEPARATOR);
 }
 
-function workspaceAliasKeys(ctx: CommandContext, name: string): string[] {
-  return [scopedWorkspaceName(ctx, name), name];
+function scopedWorkspaceName(ctx: CommandContext, name: string): string {
+  return scopedWorkspaceNameFor(ctx, ctx.scope, name);
 }
 
-function getWorkspaceAlias(ctx: CommandContext, name: string): string | undefined {
-  for (const key of workspaceAliasKeys(ctx, name)) {
+function resolveWorkspaceAliasScope(ctx: CommandContext, name: string): string {
+  if (ctx.workspaces.getNamed(scopedWorkspaceNameFor(ctx, ctx.scope, name))) return ctx.scope;
+  if (ctx.fallbackGroupScope) {
+    if (ctx.workspaces.getNamed(scopedWorkspaceNameFor(ctx, ctx.fallbackGroupScope, name))) {
+      return ctx.fallbackGroupScope;
+    }
+    const currentScopedCount = Object.keys(listScopedWorkspacesFor(ctx, ctx.scope, false)).length;
+    const fallbackScopedCount = Object.keys(listScopedWorkspacesFor(ctx, ctx.fallbackGroupScope, false)).length;
+    if (currentScopedCount === 0 && fallbackScopedCount > 0) {
+      return ctx.fallbackGroupScope;
+    }
+  }
+  return ctx.scope;
+}
+
+function workspaceAliasKeys(ctx: CommandContext, name: string, scope = ctx.scope): string[] {
+  return [scopedWorkspaceNameFor(ctx, scope, name), name];
+}
+
+function getWorkspaceAlias(ctx: CommandContext, name: string, scope = ctx.scope): string | undefined {
+  for (const key of workspaceAliasKeys(ctx, name, scope)) {
     const cwd = ctx.workspaces.getNamed(key);
     if (cwd) return cwd;
   }
   return undefined;
 }
 
-function removeWorkspaceAlias(ctx: CommandContext, name: string): boolean {
-  const scopedKey = scopedWorkspaceName(ctx, name);
+function removeWorkspaceAlias(ctx: CommandContext, name: string, scope = ctx.scope): boolean {
+  const scopedKey = scopedWorkspaceNameFor(ctx, scope, name);
   if (ctx.workspaces.removeNamed(scopedKey)) return true;
   return ctx.workspaces.removeNamed(name);
 }
@@ -561,8 +605,12 @@ function isLegacyWorkspaceAlias(key: string): boolean {
   return key !== '' && !key.includes(WORKSPACE_NAME_SEPARATOR);
 }
 
-function listScopedWorkspaces(ctx: CommandContext): Record<string, string> {
-  const prefix = scopedWorkspaceName(ctx, '');
+function listScopedWorkspacesFor(
+  ctx: CommandContext,
+  scope: string,
+  includeLegacy = true,
+): Record<string, string> {
+  const prefix = scopedWorkspaceNameFor(ctx, scope, '');
   const named = ctx.workspaces.listNamed();
   const scoped: Record<string, string> = {};
   for (const [key, cwd] of Object.entries(named)) {
@@ -570,10 +618,16 @@ function listScopedWorkspaces(ctx: CommandContext): Record<string, string> {
     const displayName = key.slice(prefix.length);
     if (displayName) scoped[displayName] = cwd;
   }
-  for (const [key, cwd] of Object.entries(named)) {
-    if (isLegacyWorkspaceAlias(key) && scoped[key] === undefined) scoped[key] = cwd;
+  if (includeLegacy) {
+    for (const [key, cwd] of Object.entries(named)) {
+      if (isLegacyWorkspaceAlias(key) && scoped[key] === undefined) scoped[key] = cwd;
+    }
   }
   return scoped;
+}
+
+function listScopedWorkspaces(ctx: CommandContext): Record<string, string> {
+  return listScopedWorkspacesFor(ctx, ctx.scope);
 }
 
 async function handleResume(args: string, ctx: CommandContext): Promise<void> {
@@ -619,7 +673,7 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
         };
       });
       const card = resumeCard(cwd, entries);
-      await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+      await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
       return;
     }
     if (entry?.threadId && identity) {
@@ -649,7 +703,21 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
     current: s.sessionId === currentSession?.sessionId,
   }));
   const card = resumeCard(cwd, entries);
-  await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+  if (entries.length === 0) {
+    await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+  } else {
+    await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
+  }
+}
+
+async function refreshResumeCardInPlace(ctx: CommandContext, cwd: string): Promise<void> {
+  if (!ctx.fromCardAction || !isManaged(ctx.msg.messageId)) return;
+  try {
+    await updateManagedCard(ctx.channel, ctx.msg.messageId, resumeAppliedCard(cwd));
+    forgetManagedCard(ctx.msg.messageId);
+  } catch (err) {
+    log.warn('command', 'resume-card-update-failed', { err: String(err) });
+  }
 }
 
 async function applyResume(sessionId: string, ctx: CommandContext): Promise<void> {
@@ -676,6 +744,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
         });
         ctx.sessions.set(ctx.scope, resolved.sessionId!, ctx.sessionCatalogIdentity.cwdRealpath);
       }
+      await refreshResumeCardInPlace(ctx, ctx.sessionCatalogIdentity.cwdRealpath);
       await reply(ctx, RESUME_APPLIED_REPLY);
       return;
     }
@@ -692,6 +761,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     if (ctx.sessionCatalogIdentity.agentId === 'claude') {
       ctx.sessions.set(ctx.scope, sessionId, ctx.sessionCatalogIdentity.cwdRealpath);
     }
+    await refreshResumeCardInPlace(ctx, ctx.sessionCatalogIdentity.cwdRealpath);
     await reply(ctx, RESUME_APPLIED_REPLY);
     return;
   }
@@ -708,6 +778,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
   }
   ctx.activeRuns.interrupt(ctx.scope);
   ctx.sessions.set(ctx.scope, sessionId, cwd);
+  await refreshResumeCardInPlace(ctx, cwd);
   await reply(ctx, RESUME_APPLIED_REPLY);
 }
 
@@ -1005,24 +1076,15 @@ async function handlePs(_args: string, ctx: CommandContext): Promise<void> {
     return;
   }
 
-  const rows: string[] = [
-    '| # | ID | Bot | 启动 |',
-    '|---|---|---|---|',
-  ];
-  for (const [idx, e] of live.entries()) {
-    const ago = formatAgo(Date.now() - new Date(e.startedAt).getTime());
-    const me = e.id === ctx.controls.processId ? ' ← 当前正在回复' : '';
-    const bot = e.botName ? `${e.botName} (\`${e.appId}\`)` : `\`${e.appId}\``;
-    rows.push(`| ${idx + 1} | \`${e.id}\`${me} | ${bot} | ${ago} |`);
-  }
-  const body = [
-    `🧭 **当前有 ${live.length} 个 bot 在运行**`,
-    '',
-    rows.join('\n'),
-    '',
-    '用 `/exit <id|#>` 关掉某一个;`/exit ' + ctx.controls.processId + '` 关掉正在回复你的这个 bot。',
-  ].join('\n');
-  await reply(ctx, body);
+  const entries = live.map((e, idx) => ({
+    index: idx + 1,
+    id: e.id,
+    bot: e.botName ? `${e.botName} (${e.appId})` : e.appId,
+    startedAgo: formatAgo(Date.now() - new Date(e.startedAt).getTime()),
+    current: e.id === ctx.controls.processId,
+  }));
+  const card = psCard(entries, ctx.controls.processId);
+  await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }
 
 async function handleExit(args: string, ctx: CommandContext): Promise<void> {

@@ -187,7 +187,7 @@ describe('markdown stream startup failures', () => {
       }),
     );
     const sentCards = JSON.stringify(h.channel.sent.map((entry) => entry.content));
-    expect(sentCards).toContain('agent 失败');
+    expect(sentCards).toContain('Agent 运行失败');
     expect(sentCards).toContain('codex exited with code 1');
   });
 
@@ -204,7 +204,7 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_second', 'second'));
     await waitFor(() => h.agent.runOptions.length === 2, 1000);
 
-    expect(JSON.stringify(h.channel.sent.map((entry) => entry.content))).toContain('agent 失败');
+    expect(JSON.stringify(h.channel.sent.map((entry) => entry.content))).toContain('Agent 运行失败');
 
     reaction.resolve({ data: { reaction_id: 'reaction_1' } });
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
@@ -633,8 +633,8 @@ describe('CoT 与最终结果卡片联动', () => {
     } }).card;
     const cardJson = JSON.stringify(card);
     expect(card?.header?.title?.content).toBe('整理 合同付款条款');
-    expect(card?.body?.elements?.at(-1)?.content).toContain('🤖 Codex · 📁 ');
-    expect(card?.body?.elements?.at(-1)?.content).toContain('⏱ 处理时长');
+    expect(card?.body?.elements?.at(-1)?.content).toContain('Codex · ');
+    expect(card?.body?.elements?.at(-1)?.content).toContain('处理时长');
     expect(cardJson).toContain('主题卡片的最终答复');
     expect(cardJson).not.toMatch(/隐藏的过程文字|hidden topic command|hidden topic output/);
     expect(cotUrls.some((url) => url.includes('/open-apis/im/v1/message_cot'))).toBe(true);
@@ -702,7 +702,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(cards.slice(0, runningCardCount).every((card) => title(card) === '第一轮输入主题')).toBe(true);
     expect(cards.slice(runningCardCount).every((card) => title(card) === 'Agent 声明的最终主题')).toBe(true);
     expect(title(cards.at(-1))).toBe('Agent 声明的最终主题');
-    expect(JSON.stringify(cards.at(-1))).toContain('🤖 Codex · 📁 ');
+    expect(JSON.stringify(cards.at(-1))).toContain('Codex · ');
   });
 
   it('实际 channel run 在 markdown+隐藏工具+简略 CoT 下发出已签名动作，并遵守零动作与关闭偏好', async () => {
@@ -834,7 +834,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(resultJson).not.toMatch(/Bash|hidden command|hidden output/);
     expect(result?.header?.title?.content).toBe('检查合同付款条款');
     expect(result?.body?.elements?.at(-1)?.content).toContain(
-      `${agentKind === 'claude' ? '🤖 Claude Code' : '🤖 Codex'} · 📁 `,
+      `${agentKind === 'claude' ? 'Claude Code' : 'Codex'} · `,
     );
     expect(result?.body?.elements?.at(-1)?.content).toContain('处理时长');
     expect(result?.header?.text_tag_list?.[0]).toMatchObject({
@@ -1014,7 +1014,7 @@ describe('CoT 与最终结果卡片联动', () => {
 
     const resultJson = lastCard(h.channel);
     expect(resultJson).toContain('清单入口最终答复');
-    expect(resultJson).toContain('📝 写入文件清单（2 个文件）');
+    expect(resultJson).toContain('**写入文件清单**（2 个文件）');
     expect(resultJson).toContain('src/写入文件.ts');
     expect(resultJson).toContain('analysis/book.ipynb');
     expect(resultJson).not.toContain('工具调用：');
@@ -1078,7 +1078,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(Buffer.byteLength(resultJson, 'utf8')).toBeLessThan(15_000);
     expect(resultJson).toContain('FINAL_ANSWER_START');
     expect(resultJson).not.toContain('次工具错误');
-    expect(resultJson).toContain('📝 写入文件清单（20 个文件）');
+    expect(resultJson).toContain('**写入文件清单**（20 个文件）');
     expect(resultJson).toContain('另有');
     expect(resultJson).not.toMatch(/HIDDEN_BUDGET_ERROR|@example\.com/);
     expect(resultJson).toContain('[at]example.com');

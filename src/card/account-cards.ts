@@ -1,4 +1,5 @@
 import type { TenantBrand } from '../config/schema';
+import { calloutBox, cardBody, formActionRow, HR, standardIcon, udIcon } from './cardkit-primitives';
 
 function maskAppId(id: string): string {
   if (id.length < 12) return id;
@@ -15,27 +16,32 @@ export function accountCurrentCard(info: CurrentInfo): object {
   return {
     schema: '2.0',
     config: { summary: { content: '当前应用' } },
-    body: {
-      elements: [
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '当前应用' },
+      ud_icon: udIcon('setting_outlined', 'blue'),
+    },
+    body: cardBody([
+      calloutBox('grey', [
         {
           tag: 'markdown',
           content: [
-            '📋 **当前应用**',
-            '',
             `**App ID**: \`${maskAppId(info.appId)}\``,
             `**Bot 名**: ${info.botName ?? '(未知)'}`,
             `**Tenant**: ${info.tenant}`,
           ].join('\n'),
         },
-        { tag: 'hr' },
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: '更换凭据' },
-          type: 'primary',
-          behaviors: [{ type: 'callback', value: { cmd: 'account.change' } }],
-        },
-      ],
-    },
+      ]),
+      HR,
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '更换凭据' },
+        type: 'primary',
+        size: 'small',
+        icon: standardIcon('edit_outlined', 'blue'),
+        behaviors: [{ type: 'callback', value: { cmd: 'account.change' } }],
+      },
+    ]),
   };
 }
 
@@ -49,10 +55,14 @@ export function accountFormCard(opts: FormCardOpts = {}): object {
   const { initialTenant = 'feishu', prefillAppId, errorMessage } = opts;
   const bodyElements: object[] = [];
   if (errorMessage) {
-    bodyElements.push({
-      tag: 'markdown',
-      content: `❌ **校验失败**：${errorMessage}`,
-    });
+    bodyElements.push(
+      calloutBox('red', [
+        {
+          tag: 'markdown',
+          content: `<font color='red'>**校验失败**</font>：${errorMessage}`,
+        },
+      ]),
+    );
   }
   bodyElements.push({
     tag: 'form',
@@ -85,46 +95,19 @@ export function accountFormCard(opts: FormCardOpts = {}): object {
           { text: { tag: 'plain_text', content: 'Lark (海外)' }, value: 'lark' },
         ],
       },
-      {
-        tag: 'column_set',
-        flex_mode: 'flow',
-        horizontal_spacing: 'small',
-        columns: [
-          {
-            tag: 'column',
-            width: 'auto',
-            elements: [
-              {
-                tag: 'button',
-                name: 'submit_btn',
-                text: { tag: 'plain_text', content: '提交' },
-                type: 'primary',
-                form_action_type: 'submit',
-                behaviors: [{ type: 'callback', value: { cmd: 'account.submit' } }],
-              },
-            ],
-          },
-          {
-            tag: 'column',
-            width: 'auto',
-            elements: [
-              {
-                tag: 'button',
-                name: 'cancel_btn',
-                text: { tag: 'plain_text', content: '取消' },
-                behaviors: [{ type: 'callback', value: { cmd: 'account.cancel' } }],
-              },
-            ],
-          },
-        ],
-      },
+      formActionRow('account.submit', 'account.cancel'),
     ],
   });
 
   return {
     schema: '2.0',
     config: { summary: { content: '更换凭据' } },
-    body: { elements: bodyElements },
+    header: {
+      template: 'blue',
+      title: { tag: 'plain_text', content: '更换凭据' },
+      ud_icon: udIcon('edit_outlined', 'blue'),
+    },
+    body: cardBody(bodyElements),
   };
 }
 
@@ -132,7 +115,12 @@ export function accountValidatingCard(): object {
   return {
     schema: '2.0',
     config: { summary: { content: '正在校验...' } },
-    body: { elements: [{ tag: 'markdown', content: '⏳ **正在校验凭据...**' }] },
+    header: {
+      template: 'wathet',
+      title: { tag: 'plain_text', content: '正在校验凭据' },
+      ud_icon: udIcon('refresh_outlined', 'blue'),
+    },
+    body: cardBody([{ tag: 'markdown', content: '请稍候，正在校验 App ID 与 App Secret...' }]),
   };
 }
 
@@ -140,25 +128,31 @@ export function accountSuccessCard(info: CurrentInfo): object {
   return {
     schema: '2.0',
     config: { summary: { content: '已保存' } },
-    body: {
-      elements: [
+    header: {
+      template: 'green',
+      title: { tag: 'plain_text', content: '凭据已保存' },
+      ud_icon: udIcon('done_outlined', 'green'),
+    },
+    body: cardBody([
+      calloutBox('grey', [
         {
           tag: 'markdown',
           content: [
-            '✅ **凭据已保存**',
-            '',
             `**App ID**: \`${maskAppId(info.appId)}\``,
             info.botName ? `**Bot 名**: ${info.botName}` : '',
             `**Tenant**: ${info.tenant}`,
-            '',
-            '正在用新凭据重连 WebSocket...',
-            '⚠️ 如果新 bot 不在此群，后续消息将由新 bot 接管，老 bot 不会再回复。',
           ]
             .filter(Boolean)
             .join('\n'),
         },
-      ],
-    },
+      ]),
+      {
+        tag: 'markdown',
+        content:
+          '正在用新凭据重连 WebSocket...\n' +
+          "<font color='orange'>如果新 bot 不在此群，后续消息将由新 bot 接管，老 bot 不会再回复。</font>",
+      },
+    ]),
   };
 }
 
@@ -166,14 +160,18 @@ export function accountFailureCard(reason: string): object {
   return {
     schema: '2.0',
     config: { summary: { content: '校验失败' } },
-    body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content: `❌ **校验失败**\n\n\`${reason}\`\n\n请检查 App ID 和 Secret 是否正确，重发 \`/account change\` 重试。`,
-        },
-      ],
+    header: {
+      template: 'red',
+      title: { tag: 'plain_text', content: '校验失败' },
+      ud_icon: udIcon('warning_outlined', 'red'),
     },
+    body: cardBody([
+      calloutBox('red', [{ tag: 'markdown', content: `\`${reason}\`` }]),
+      {
+        tag: 'markdown',
+        content: '请检查 App ID 和 Secret 是否正确，重发 `/account change` 重试。',
+      },
+    ]),
   };
 }
 
@@ -181,6 +179,11 @@ export function accountCancelledCard(): object {
   return {
     schema: '2.0',
     config: { summary: { content: '已取消' } },
-    body: { elements: [{ tag: 'markdown', content: '已取消，未做任何修改。' }] },
+    header: {
+      template: 'grey',
+      title: { tag: 'plain_text', content: '已取消' },
+      ud_icon: udIcon('stop_outlined', 'grey'),
+    },
+    body: cardBody([{ tag: 'markdown', content: '已取消，未做任何修改。' }]),
   };
 }

@@ -1,3 +1,12 @@
+import {
+  calloutBox,
+  cardBody,
+  collapsibleSection,
+  HR,
+  standardIcon,
+  udIcon,
+  type CardIconToken,
+} from './cardkit-primitives';
 import { deepMaskEmails, maskEmails } from './mask-email';
 import { terminalActionElements } from './terminal-actions';
 import type { TerminalActionDeclaration } from './terminal-actions';
@@ -50,7 +59,7 @@ interface CardBudgetRefs {
   reasoningElement?: object;
   writtenFilesElement?: object;
   writtenFiles?: string[];
-  agentErrorElement?: MarkdownElement;
+  agentError?: { element: MarkdownElement; prefix: string; body: string };
 }
 
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
@@ -59,7 +68,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   const textElements: Array<{ element: MarkdownElement; content: string }> = [];
   let reasoningElement: object | undefined;
   let writtenFilesElement: object | undefined;
-  let agentErrorElement: MarkdownElement | undefined;
+  let agentError: { element: MarkdownElement; prefix: string; body: string } | undefined;
   let toolCount = 0;
   const showRunMetadata =
     options.agentName !== undefined ||
@@ -90,10 +99,6 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   }
 
   const writtenFiles = options.writtenFiles ?? writtenFilesFromState(state);
-  if (writtenFiles.length > 0) {
-    writtenFilesElement = writtenFilesPanel(writtenFiles);
-    elements.push(writtenFilesElement);
-  }
 
   const showToolDetails = options.showToolDetails !== false;
   const firstToolError = showToolDetails
@@ -104,38 +109,53 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   }
 
   if (state.terminal === 'interrupted') {
-    elements.push(noteMd('_⏹ 已被中断_'));
+    elements.push(calloutBox('grey', [noteMd("<font color='grey'>**运行已被中断**</font>")]));
   } else if (state.terminal === 'idle_timeout') {
     const mins = state.idleTimeoutMinutes ?? 0;
-    elements.push(noteMd(`_⏱ ${mins} 分钟无响应,已自动终止_`));
+    elements.push(calloutBox('orange', [noteMd(`<font color='orange'>**已自动终止**</font>：${mins} 分钟无响应`)]));
   } else if (state.terminal === 'error' && state.errorMsg) {
-    agentErrorElement = noteMd(`⚠️ agent 失败：${state.errorMsg}`);
-    elements.push(agentErrorElement);
-  } else if (state.terminal === 'done' && elements.length === resultContentStart) {
+    const prefix = "<font color='red'>**Agent 运行失败**</font>：";
+    const element = noteMd(`${prefix}${state.errorMsg}`);
+    agentError = { element, prefix, body: state.errorMsg };
+    elements.push(calloutBox('red', [element]));
+  } else if (state.terminal === 'done' && elements.length === resultContentStart && writtenFiles.length === 0) {
     elements.push(noteMd('_（未返回内容）_'));
   }
 
+  const hasContentAbove = elements.length > resultContentStart;
+  const footerElements: object[] = [];
+
+  if (writtenFiles.length > 0) {
+    writtenFilesElement = writtenFilesPanel(writtenFiles);
+    footerElements.push(writtenFilesElement);
+  }
+
   if (state.terminal === 'running') {
-    if (state.footer) elements.push(footerStatus(state.footer));
-    elements.push(stopButton(options));
+    if (state.footer) footerElements.push(footerStatus(state.footer));
+    footerElements.push(stopButton(options));
   } else if (state.terminal === 'done' && options.terminalActionsMode !== 'off') {
-    elements.push(...terminalActionElements(options.terminalActions, options.signTerminalAction));
+    footerElements.push(...terminalActionElements(options.terminalActions, options.signTerminalAction));
   }
 
   // Agent 身份、工作区与处理时长置于卡片底部的弱化元信息行。
   const metaElement = runMetaElement(state, options);
-  if (metaElement) elements.push(metaElement);
+  if (metaElement) footerElements.push(metaElement);
+
+  if (hasContentAbove && footerElements.length > 0) {
+    elements.push(HR);
+  }
+  elements.push(...footerElements);
 
   // Mask raw emails across every text field so the Feishu tenant audit doesn't
   // reject the (streamed) card with a 400 EMAIL_ADDRESS — see mask-email.ts.
   const card = {
     schema: '2.0',
-    ...(showRunMetadata ? { header: runHeader(state, options) } : {}),
+    ...(showRunMetadata ? { header: runHeader(state, options, writtenFiles.length) } : {}),
     config: {
       streaming_mode: state.terminal === 'running',
       summary: { content: summaryText(state) },
     },
-    body: { elements },
+    body: cardBody(elements),
   };
   const answerElement = findAnswerElement(textElements, state.finalText);
   return fitCardPayload(card, {
@@ -146,7 +166,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     answerElement,
     ...(reasoningElement ? { reasoningElement } : {}),
     ...(writtenFilesElement && writtenFiles.length > 0 ? { writtenFilesElement, writtenFiles } : {}),
-    ...(agentErrorElement ? { agentErrorElement } : {}),
+    ...(agentError ? { agentError } : {}),
   });
 }
 
@@ -244,8 +264,14 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
     current = measure();
   }
 
-  if (current.bytes >= CARD_BUDGET_BYTES && refs.agentErrorElement) {
-    fitMarkdownContent(card, refs.agentErrorElement, refs.agentErrorElement.content, 'Agent 错误');
+  if (current.bytes >= CARD_BUDGET_BYTES && refs.agentError) {
+    fitMarkdownContent(
+      card,
+      refs.agentError.element,
+      refs.agentError.body,
+      'Agent 错误',
+      refs.agentError.prefix,
+    );
     current = measure();
   }
 
@@ -298,6 +324,7 @@ function fitMarkdownContent<T extends { body: { elements: object[] }; header?: u
   element: MarkdownElement,
   original: string,
   label: string,
+  prefix = '',
 ): void {
   const characters = Array.from(original);
   let low = 0;
@@ -305,7 +332,7 @@ function fitMarkdownContent<T extends { body: { elements: object[] }; header?: u
   let best = -1;
   while (low <= high) {
     const visibleCount = Math.floor((low + high) / 2);
-    element.content = truncatedText(characters, visibleCount, label);
+    element.content = `${prefix}${truncatedText(characters, visibleCount, label)}`;
     if (cardByteLength(deepMaskEmails(card)) < CARD_BUDGET_BYTES) {
       best = visibleCount;
       low = visibleCount + 1;
@@ -313,7 +340,7 @@ function fitMarkdownContent<T extends { body: { elements: object[] }; header?: u
       high = visibleCount - 1;
     }
   }
-  element.content = truncatedText(characters, Math.max(0, best), label);
+  element.content = `${prefix}${truncatedText(characters, Math.max(0, best), label)}`;
 }
 
 function truncatedText(characters: string[], visibleCount: number, label: string): string {
@@ -338,51 +365,69 @@ function compactHeader<T extends { header?: unknown }>(card: T): void {
   }
 }
 
-function runHeader(state: RunState, options: RunCardRenderOptions): object {
+function runHeader(state: RunState, options: RunCardRenderOptions, writtenFileCount: number): object {
   const status = runStatus(state);
   const subtitle = state.terminal === 'running' ? runningStage(state) : '';
+  const tags: object[] = [
+    {
+      tag: 'text_tag',
+      text: { tag: 'plain_text', content: status.label },
+      color: status.color,
+    },
+  ];
+  if (state.terminal !== 'running' && writtenFileCount > 0) {
+    tags.push({
+      tag: 'text_tag',
+      text: { tag: 'plain_text', content: `${writtenFileCount} 个文件` },
+      color: 'neutral',
+    });
+  }
 
   return {
     template: status.template,
     title: { tag: 'plain_text', content: options.runTopic || options.workspaceName || '任务' },
     ...(subtitle ? { subtitle: { tag: 'plain_text', content: subtitle } } : {}),
-    text_tag_list: [
-      {
-        tag: 'text_tag',
-        text: { tag: 'plain_text', content: status.label },
-        color: status.color,
-      },
-    ],
+    ud_icon: udIcon(status.iconToken, status.iconColor),
+    text_tag_list: tags,
   };
 }
 
-function runStatus(state: RunState): { label: string; color: string; template: string } {
+function runStatus(state: RunState): {
+  label: string;
+  color: string;
+  template: string;
+  iconToken: CardIconToken;
+  iconColor: string;
+} {
   if (state.terminal === 'interrupted') {
-    return { label: '已中断', color: 'neutral', template: 'grey' };
+    return { label: '已中断', color: 'neutral', template: 'grey', iconToken: 'stop_outlined', iconColor: 'grey' };
   }
   if (state.terminal === 'idle_timeout') {
-    return { label: '已超时', color: 'orange', template: 'orange' };
+    return { label: '已超时', color: 'orange', template: 'orange', iconToken: 'time_outlined', iconColor: 'orange' };
   }
   if (state.terminal === 'error') {
-    return { label: '运行失败', color: 'red', template: 'red' };
+    return { label: '运行失败', color: 'red', template: 'red', iconToken: 'warning_outlined', iconColor: 'red' };
   }
-  if (state.terminal === 'done') return { label: '已完成', color: 'green', template: 'green' };
-  return { label: '运行中', color: 'wathet', template: 'wathet' };
+  if (state.terminal === 'done') {
+    return { label: '已完成', color: 'green', template: 'green', iconToken: 'done_outlined', iconColor: 'green' };
+  }
+  return { label: '运行中', color: 'wathet', template: 'wathet', iconToken: 'refresh_outlined', iconColor: 'blue' };
 }
 
 function runMetaElement(
   state: RunState,
   options: RunCardRenderOptions,
 ): MarkdownElement | undefined {
+  const cleanAgentName = options.agentName?.replace(/^🤖\s*/u, '').trim() ?? '';
   const parts = [
-    options.agentName ?? '',
-    options.workspaceName ? `📁 ${options.workspaceName}` : '',
+    cleanAgentName,
+    options.workspaceName ?? '',
   ];
   if (state.terminal !== 'running' && options.durationMs !== undefined) {
-    parts.push(`⏱ 处理时长 ${formatDuration(options.durationMs)}`);
+    parts.push(`处理时长 ${formatDuration(options.durationMs)}`);
   }
   const content = parts.filter(Boolean).join(' · ');
-  return content ? noteMd(content) : undefined;
+  return content ? noteMd(`<font color='grey'>${content}</font>`) : undefined;
 }
 
 function runningStage(state: RunState): string {
@@ -405,15 +450,11 @@ function writtenFilesPanel(
     lines.push(`⚠️ 另有 ${files.length - visibleFiles.length} 个文件未显示。`);
   }
   if (truncatedPaths > 0) lines.push(`⚠️ ${truncatedPaths} 条路径因载荷限制已截断。`);
-  return {
-    tag: 'collapsible_panel',
+  return collapsibleSection({
+    title: `**写入文件清单**（${files.length} 个文件）`,
     expanded: false,
-    header: panelHeader(`📝 写入文件清单（${files.length} 个文件）`),
-    border: { color: 'blue', corner_radius: '5px' },
-    vertical_spacing: '8px',
-    padding: '8px 8px 8px 8px',
     elements: [{ tag: 'markdown', content: lines.join('\n'), text_size: 'notation' }],
-  };
+  });
 }
 
 function toolErrorPanel(tool: ToolEntry): object {
@@ -512,44 +553,27 @@ function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
   const suffix = finalized ? '（已结束）' : '';
   const title = `☕ **${tools.length} 个工具调用${suffix}**`;
   const headerList = tools.map((t) => `- ${toolHeaderText(t)}`).join('\n');
-  return {
-    tag: 'collapsible_panel',
+  return collapsibleSection({
+    title,
     expanded: false,
-    header: panelHeader(title),
-    border: { color: 'blue', corner_radius: '5px' },
-    vertical_spacing: '8px',
-    padding: '8px 8px 8px 8px',
     elements: [{ tag: 'markdown', content: headerList, text_size: 'notation' }],
-  };
+  });
 }
 
 interface PanelOpts {
   title: string;
   expanded: boolean;
-  border: 'grey' | 'red' | 'blue';
+  border: 'grey' | 'red';
   body: string;
 }
 
 function collapsiblePanel(opts: PanelOpts): object {
-  return {
-    tag: 'collapsible_panel',
+  return collapsibleSection({
+    title: opts.title,
     expanded: opts.expanded,
-    header: panelHeader(opts.title),
-    border: { color: opts.border, corner_radius: '5px' },
-    vertical_spacing: '8px',
-    padding: '8px 8px 8px 8px',
+    tone: opts.border,
     elements: [{ tag: 'markdown', content: opts.body, text_size: 'notation' }],
-  };
-}
-
-function panelHeader(titleMd: string): object {
-  return {
-    title: { tag: 'markdown', content: titleMd },
-    vertical_align: 'center',
-    icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
-    icon_position: 'follow_text',
-    icon_expanded_angle: -180,
-  };
+  });
 }
 
 function markdown(content: string): MarkdownElement {
@@ -568,8 +592,10 @@ function stopButton(options: RunCardRenderOptions): object {
   }
   return {
     tag: 'button',
-    text: { tag: 'plain_text', content: '⏹ 终止' },
+    text: { tag: 'plain_text', content: '终止' },
     type: 'danger',
+    size: 'small',
+    icon: standardIcon('stop_outlined', 'red'),
     behaviors: [{ type: 'callback', value }],
   };
 }

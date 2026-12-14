@@ -12,12 +12,13 @@ import { CallbackNonceStore } from '../../../src/card/callback-store.js';
 import { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
 import { TerminalActionAuth } from '../../../src/card/terminal-action-auth.js';
 import { handleCardAction } from '../../../src/card/dispatcher.js';
-import type { Controls } from '../../../src/commands/index.js';
+import { isManaged } from '../../../src/card/managed.js';
+import { tryHandleCommand, type Controls } from '../../../src/commands/index.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
-import { canUseGroup } from '../../../src/policy/access.js';
+import { canUseDm, canUseGroup } from '../../../src/policy/access.js';
 import { FakeAgentAdapter, type FakeAgentRun } from '../../helpers/fake-agent.js';
 import { createFakeChannel, type FakeChannel } from '../../helpers/fake-channel.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
@@ -45,7 +46,9 @@ describe('signed card callback dispatch', () => {
     await h.registry.bind(token, registration.id, 'om_card');
     await h.registry.endRun(token);
 
-    await h.dispatch({ __bridge_cb: true, callback_id: registration.id, choice: 'a' });
+    expect(await h.dispatch({ __bridge_cb: true, callback_id: registration.id, choice: 'a' })).toEqual({
+      toast: { type: 'success', content: '已提交，正在处理' },
+    });
 
     const queued = h.pending.cancel('oc_group');
     expect(queued.map((msg) => msg.content)).toEqual([
@@ -375,6 +378,134 @@ describe('signed card callback dispatch', () => {
       replyTo: 'om_card',
       replyInThread: true,
     });
+  });
+
+  it('普通群 replyInThread 下 /ws 卡片按钮可命中群级别名并原地更新卡片，不清空群内别名', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    h.controls.profileConfig.access.admins.push('ou_operator');
+    const dirA = join(h.tmp.root, 'ws-a');
+    const dirB = join(h.tmp.root, 'ws-b');
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    const realA = await realpath(dirA);
+    const realB = await realpath(dirB);
+    h.controls.profileConfig.workspaces.default = realA;
+    h.workspaces.setCwd('oc_group', realA);
+
+    const runSlash = (text: string) =>
+      tryHandleCommand({
+        channel: h.channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
+        msg: {
+          messageId: 'om_root',
+          chatId: 'oc_group',
+          chatType: 'group',
+          senderId: 'ou_operator',
+          senderName: 'op',
+          content: text,
+          rawContentType: 'text',
+          resources: [],
+          mentions: [],
+          mentionAll: false,
+          mentionedBot: true,
+          createTime: Date.now(),
+        },
+        scope: 'oc_group',
+        chatMode: 'group',
+        sessions: h.sessions,
+        sessionCatalog: h.sessionCatalog,
+        workspaces: h.workspaces,
+        agent: h.agent,
+        activeRuns: h.activeRuns,
+        controls: h.controls,
+      });
+
+    await expect(runSlash('/ws save alpha')).resolves.toBe(true);
+    h.workspaces.setCwd('oc_group', realB);
+    await expect(runSlash('/ws save beta')).resolves.toBe(true);
+    const beforeWsCount = h.channel.sent.length;
+    await expect(runSlash('/ws')).resolves.toBe(true);
+    expect(h.channel.sent.length).toBe(beforeWsCount + 1);
+
+    // sendManagedCard created the 3rd fake message (om_fake_3); simulate Feishu placing it in thread th_ws
+    const cardMsgId = `om_fake_${h.channel.sent.length}`;
+    expect(isManaged(cardMsgId)).toBe(true);
+    h.channel.rawThreadIds.set(cardMsgId, 'th_ws');
+
+    await h.dispatch({ cmd: 'ws.use', name: 'alpha' }, undefined, { messageId: cardMsgId });
+    const useUpdate = h.channel.rawClient.requests.filter((r) => r.method === 'cardkit.v1.card.update');
+    expect(useUpdate).toHaveLength(1);
+    const afterUseJson = JSON.stringify(useUpdate[0]?.params);
+    expect(afterUseJson).toContain('alpha');
+    expect(afterUseJson).toContain('beta');
+
+    await h.dispatch({ cmd: 'ws.remove', name: 'beta' }, undefined, { messageId: cardMsgId });
+    const removeUpdate = h.channel.rawClient.requests.filter((r) => r.method === 'cardkit.v1.card.update');
+    expect(removeUpdate).toHaveLength(2);
+    const afterRemoveJson = JSON.stringify(removeUpdate[1]?.params);
+    expect(afterRemoveJson).toContain('alpha');
+    expect(afterRemoveJson).not.toContain('beta');
+  });
+
+  it('p2p 下 /resume 点击按钮原地替换为 resumeAppliedCard 并释放 managed 映射，空列表不注册 managed', async () => {
+    const h = await createHarness({ chatMode: 'p2p' });
+    h.controls.profileConfig.access.allowedUsers.push('ou_operator');
+    const ws = await realpath(h.tmp.workspace);
+    h.controls.profileConfig.workspaces.default = ws;
+
+    const resumeMsg = {
+      messageId: 'om_resume_cmd',
+      chatId: 'oc_group',
+      chatType: 'p2p' as const,
+      senderId: 'ou_operator',
+      senderName: 'op',
+      content: '/resume',
+      rawContentType: 'text' as const,
+      resources: [],
+      mentions: [],
+      mentionAll: false,
+      mentionedBot: false,
+      createTime: Date.now(),
+    };
+    const identity = await commandSessionCatalogIdentity({
+      msg: resumeMsg,
+      scope: 'oc_group',
+      mode: 'p2p',
+      workspaces: h.workspaces,
+      controls: h.controls,
+      access: canUseDm(h.controls.profileConfig, h.controls, 'ou_operator'),
+    });
+
+    const runResume = (sessions: Array<{ sessionId: string; preview: string; mtime: number; lineCount: number }>) =>
+      tryHandleCommand({
+        channel: h.channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
+        msg: resumeMsg,
+        scope: 'oc_group',
+        chatMode: 'p2p',
+        sessions: h.sessions,
+        sessionCatalog: h.sessionCatalog,
+        sessionCatalogIdentity: identity,
+        workspaces: h.workspaces,
+        agent: h.agent,
+        activeRuns: h.activeRuns,
+        controls: h.controls,
+        claudeHistoryProvider: async () => sessions,
+      });
+
+    await expect(runResume([])).resolves.toBe(true);
+    expect(isManaged(`om_fake_${h.channel.sent.length}`)).toBe(false);
+
+    await expect(runResume([{ sessionId: 'sess-prev-1234', preview: 'Old task', mtime: Date.now(), lineCount: 4 }])).resolves.toBe(true);
+    const managedMsgId = `om_fake_${h.channel.sent.length}`;
+    expect(isManaged(managedMsgId)).toBe(true);
+    const resumeCardJson = JSON.stringify(h.channel.sent.at(-1)?.content);
+    const nonceMatch = resumeCardJson.match(/"cmd":"resume\.use","arg":"([^"]+)"/);
+    expect(nonceMatch?.[1]).toBeTruthy();
+
+    await h.dispatch({ cmd: 'resume.use', arg: nonceMatch![1] }, undefined, { messageId: managedMsgId });
+    const updates = h.channel.rawClient.requests.filter((r) => r.method === 'cardkit.v1.card.update');
+    expect(updates).toHaveLength(1);
+    expect(JSON.stringify(updates[0]?.params)).toContain('会话已恢复');
+    expect(isManaged(managedMsgId)).toBe(false);
   });
 
   it('普通群首轮开话题的结果卡和停止按钮兼容群级 scope 签名，话题群仍严格隔离', async () => {
