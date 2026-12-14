@@ -1,5 +1,5 @@
 import type { TenantBrand } from '../config/schema';
-import { calloutBox, cardBody, formActionRow, HR, standardIcon, udIcon } from './cardkit-primitives';
+import { calloutBox, cardBody, formActionRow, HR, standardIcon } from './cardkit-primitives';
 
 function maskAppId(id: string): string {
   if (id.length < 12) return id;
@@ -19,7 +19,7 @@ export function accountCurrentCard(info: CurrentInfo): object {
     header: {
       template: 'blue',
       title: { tag: 'plain_text', content: '当前应用' },
-      ud_icon: udIcon('setting_outlined', 'blue'),
+      icon: standardIcon('setting_outlined', 'blue'),
     },
     body: cardBody([
       calloutBox('grey', [
@@ -105,7 +105,7 @@ export function accountFormCard(opts: FormCardOpts = {}): object {
     header: {
       template: 'blue',
       title: { tag: 'plain_text', content: '更换凭据' },
-      ud_icon: udIcon('edit_outlined', 'blue'),
+      icon: standardIcon('edit_outlined', 'blue'),
     },
     body: cardBody(bodyElements),
   };
@@ -118,7 +118,7 @@ export function accountValidatingCard(): object {
     header: {
       template: 'wathet',
       title: { tag: 'plain_text', content: '正在校验凭据' },
-      ud_icon: udIcon('refresh_outlined', 'blue'),
+      icon: standardIcon('refresh_outlined', 'blue'),
     },
     body: cardBody([{ tag: 'markdown', content: '请稍候，正在校验 App ID 与 App Secret...' }]),
   };
@@ -131,7 +131,7 @@ export function accountSuccessCard(info: CurrentInfo): object {
     header: {
       template: 'green',
       title: { tag: 'plain_text', content: '凭据已保存' },
-      ud_icon: udIcon('done_outlined', 'green'),
+      icon: standardIcon('done_outlined', 'green'),
     },
     body: cardBody([
       calloutBox('grey', [
@@ -163,7 +163,7 @@ export function accountFailureCard(reason: string): object {
     header: {
       template: 'red',
       title: { tag: 'plain_text', content: '校验失败' },
-      ud_icon: udIcon('warning_outlined', 'red'),
+      icon: standardIcon('warning_outlined', 'red'),
     },
     body: cardBody([
       calloutBox('red', [{ tag: 'markdown', content: `\`${reason}\`` }]),
@@ -182,7 +182,7 @@ export function accountCancelledCard(): object {
     header: {
       template: 'grey',
       title: { tag: 'plain_text', content: '已取消' },
-      ud_icon: udIcon('stop_outlined', 'grey'),
+      icon: standardIcon('stop_outlined', 'grey'),
     },
     body: cardBody([{ tag: 'markdown', content: '已取消，未做任何修改。' }]),
   };

@@ -4,7 +4,6 @@ import {
   collapsibleSection,
   HR,
   standardIcon,
-  udIcon,
   type CardIconToken,
 } from './cardkit-primitives';
 import { deepMaskEmails, maskEmails } from './mask-email';
@@ -387,7 +386,7 @@ function runHeader(state: RunState, options: RunCardRenderOptions, writtenFileCo
     template: status.template,
     title: { tag: 'plain_text', content: options.runTopic || options.workspaceName || '任务' },
     ...(subtitle ? { subtitle: { tag: 'plain_text', content: subtitle } } : {}),
-    ud_icon: udIcon(status.iconToken, status.iconColor),
+    icon: standardIcon(status.iconToken, status.iconColor),
     text_tag_list: tags,
   };
 }

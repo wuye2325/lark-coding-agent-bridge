@@ -29,7 +29,7 @@ describe('CardKit 2.0 command card templates', () => {
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
       template: 'blue',
-      ud_icon: { token: 'list-check_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'list-check_outlined', color: 'blue' },
     });
     expect(card.body).toMatchObject({ vertical_spacing: '12px' });
     const json = JSON.stringify(card);
@@ -48,7 +48,7 @@ describe('CardKit 2.0 command card templates', () => {
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
       template: 'blue',
-      ud_icon: { token: 'folder_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'folder_outlined', color: 'blue' },
     });
     const json = JSON.stringify(card);
     expect(json).toContain('"disabled":true');
@@ -66,7 +66,7 @@ describe('CardKit 2.0 command card templates', () => {
 
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
-      ud_icon: { token: 'chat-history_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'chat-history_outlined', color: 'blue' },
     });
     const json = JSON.stringify(card);
     expect(json).toContain('"disabled":true');
@@ -77,7 +77,7 @@ describe('CardKit 2.0 command card templates', () => {
     expect(applied.schema).toBe('2.0');
     expect(applied.header).toMatchObject({
       template: 'green',
-      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+      icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
     });
   });
 

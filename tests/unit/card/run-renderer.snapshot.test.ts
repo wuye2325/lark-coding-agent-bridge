@@ -652,7 +652,7 @@ describe('run card renderer snapshots', () => {
     expect(JSON.stringify(card)).not.toContain('将在当前会话与工作区继续执行');
   });
 
-  it('renders header ud_icon across all 5 states and adds written-files neutral tag on terminal cards', () => {
+  it('renders header icon across all 5 states and adds written-files neutral tag on terminal cards', () => {
     const cases: Array<{ state: RunState; token: string; color: string }> = [
       { state: initialState, token: 'refresh_outlined', color: 'blue' },
       { state: stateFrom([{ type: 'done', terminationReason: 'normal' }]), token: 'done_outlined', color: 'green' },
@@ -667,11 +667,11 @@ describe('run card renderer snapshots', () => {
         writtenFiles: ['a.ts', 'b.ts'],
       }) as {
         header?: {
-          ud_icon?: { token?: string; style?: { color?: string } };
+          icon?: { tag?: string; token?: string; color?: string };
           text_tag_list?: Array<{ text?: { content?: string }; color?: string }>;
         };
       };
-      expect(card.header?.ud_icon).toEqual({ token, style: { color } });
+      expect(card.header?.icon).toEqual({ tag: 'standard_icon', token, color });
       if (state.terminal === 'running') {
         expect(card.header?.text_tag_list).toHaveLength(1);
       } else {

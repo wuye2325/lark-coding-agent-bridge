@@ -84,7 +84,7 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
       template: 'blue',
-      ud_icon: { token: 'setting_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'setting_outlined', color: 'blue' },
     });
     expect(card.body).toMatchObject({ vertical_spacing: '12px' });
     const json = JSON.stringify(card);
@@ -113,23 +113,23 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
   it('renders 2.0 headers on saved, cancelled, failed, and scope grant cards', () => {
     expect((configSavedCard(base) as { header?: unknown }).header).toMatchObject({
       template: 'green',
-      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+      icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
     });
     expect((configCancelledCard() as { header?: unknown }).header).toMatchObject({
       template: 'grey',
-      ud_icon: { token: 'stop_outlined', style: { color: 'grey' } },
+      icon: { tag: 'standard_icon', token: 'stop_outlined', color: 'grey' },
     });
     expect((configFailedCard('disk full') as { header?: unknown }).header).toMatchObject({
       template: 'red',
-      ud_icon: { token: 'warning_outlined', style: { color: 'red' } },
+      icon: { tag: 'standard_icon', token: 'warning_outlined', color: 'red' },
     });
     expect((groupMsgScopeGrantCard('https://example.com/auth', 10) as { header?: unknown }).header).toMatchObject({
       template: 'orange',
-      ud_icon: { token: 'warning_outlined', style: { color: 'orange' } },
+      icon: { tag: 'standard_icon', token: 'warning_outlined', color: 'orange' },
     });
     expect((groupMsgScopeGrantedCard() as { header?: unknown }).header).toMatchObject({
       template: 'green',
-      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+      icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
     });
   });
 });

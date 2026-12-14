@@ -4,7 +4,6 @@ import {
   collapsibleSection,
   HR,
   standardIcon,
-  udIcon,
   type CardIconToken,
 } from './cardkit-primitives';
 
@@ -85,7 +84,7 @@ function shell2(opts: Shell2Opts, elements: object[]): object {
       template,
       title: { tag: 'plain_text', content: opts.title },
       ...(opts.subtitle ? { subtitle: { tag: 'plain_text', content: opts.subtitle } } : {}),
-      ud_icon: udIcon(opts.iconToken, opts.iconColor ?? template),
+      icon: standardIcon(opts.iconToken, opts.iconColor ?? template),
       ...(opts.tags && opts.tags.length > 0
         ? {
             text_tag_list: opts.tags.map((t) => ({

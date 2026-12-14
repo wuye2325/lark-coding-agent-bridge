@@ -19,7 +19,7 @@ describe('CardKit 2.0 account cards', () => {
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
       template: 'blue',
-      ud_icon: { token: 'setting_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'setting_outlined', color: 'blue' },
     });
     const json = JSON.stringify(card);
     expect(json).toContain('cli_a1b2c3d4e****h8');
@@ -33,7 +33,7 @@ describe('CardKit 2.0 account cards', () => {
     expect(clean.schema).toBe('2.0');
     expect(clean.header).toMatchObject({
       template: 'blue',
-      ud_icon: { token: 'edit_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'edit_outlined', color: 'blue' },
     });
     expect(JSON.stringify(clean)).toContain('"type":"primary_filled"');
     expect(JSON.stringify(clean)).toContain('"cmd":"account.submit"');
@@ -48,23 +48,23 @@ describe('CardKit 2.0 account cards', () => {
   it('renders validating, success, failure, and cancelled cards with semantic 2.0 headers', () => {
     expect((accountValidatingCard() as { header?: unknown }).header).toMatchObject({
       template: 'wathet',
-      ud_icon: { token: 'refresh_outlined', style: { color: 'blue' } },
+      icon: { tag: 'standard_icon', token: 'refresh_outlined', color: 'blue' },
     });
     const ok = accountSuccessCard({ appId: 'cli_a1b2c3d4e5f6g7h8', botName: 'NewBot', tenant: 'feishu' }) as {
       header?: unknown;
     };
     expect(ok.header).toMatchObject({
       template: 'green',
-      ud_icon: { token: 'done_outlined', style: { color: 'green' } },
+      icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
     });
     expect(JSON.stringify(ok)).toContain('NewBot');
     expect((accountFailureCard('bad credentials') as { header?: unknown }).header).toMatchObject({
       template: 'red',
-      ud_icon: { token: 'warning_outlined', style: { color: 'red' } },
+      icon: { tag: 'standard_icon', token: 'warning_outlined', color: 'red' },
     });
     expect((accountCancelledCard() as { header?: unknown }).header).toMatchObject({
       template: 'grey',
-      ud_icon: { token: 'stop_outlined', style: { color: 'grey' } },
+      icon: { tag: 'standard_icon', token: 'stop_outlined', color: 'grey' },
     });
   });
 });

@@ -31,13 +31,6 @@ export function standardIcon(
   };
 }
 
-export function udIcon(token: CardIconToken, color?: string): object {
-  return {
-    token,
-    ...(color ? { style: { color } } : {}),
-  };
-}
-
 export function cardBody(elements: object[]): {
   direction: 'vertical';
   vertical_spacing: string;

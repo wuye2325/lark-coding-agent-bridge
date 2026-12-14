@@ -8,7 +8,7 @@ import {
   collapsibleSection,
   formActionRow,
   HR,
-  udIcon,
+  standardIcon,
 } from './cardkit-primitives';
 
 export interface ConfigFormOpts {
@@ -348,7 +348,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
         tag: 'plain_text',
         content: '改完点提交后写入当前 profile 配置；消息和访问控制立即生效',
       },
-      ud_icon: udIcon('setting_outlined', 'blue'),
+      icon: standardIcon('setting_outlined', 'blue'),
       text_tag_list: [
         {
           tag: 'text_tag',
@@ -414,7 +414,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
     header: {
       template: 'green',
       title: { tag: 'plain_text', content: '偏好已保存' },
-      ud_icon: udIcon('done_outlined', 'green'),
+      icon: standardIcon('done_outlined', 'green'),
     },
     body: cardBody([
       {
@@ -462,7 +462,7 @@ export function groupMsgScopeGrantCard(url: string, expireMins: number): object 
     header: {
       template: 'orange',
       title: { tag: 'plain_text', content: '「群里不需要 @ bot」还差一个权限' },
-      ud_icon: udIcon('warning_outlined', 'orange'),
+      icon: standardIcon('warning_outlined', 'orange'),
     },
     body: cardBody([
       {
@@ -488,7 +488,7 @@ export function groupMsgScopeGrantedCard(): object {
     header: {
       template: 'green',
       title: { tag: 'plain_text', content: '授权成功' },
-      ud_icon: udIcon('done_outlined', 'green'),
+      icon: standardIcon('done_outlined', 'green'),
     },
     body: cardBody([
       {
@@ -508,7 +508,7 @@ export function configCancelledCard(): object {
     header: {
       template: 'grey',
       title: { tag: 'plain_text', content: '已取消' },
-      ud_icon: udIcon('stop_outlined', 'grey'),
+      icon: standardIcon('stop_outlined', 'grey'),
     },
     body: cardBody([{ tag: 'markdown', content: '已取消，未做任何修改。' }]),
   };
@@ -521,7 +521,7 @@ export function configFailedCard(reason: string): object {
     header: {
       template: 'red',
       title: { tag: 'plain_text', content: '保存失败' },
-      ud_icon: udIcon('warning_outlined', 'red'),
+      icon: standardIcon('warning_outlined', 'red'),
     },
     body: cardBody([calloutBox('red', [{ tag: 'markdown', content: `保存失败：${reason}` }])]),
   };
