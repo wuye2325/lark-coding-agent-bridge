@@ -83,6 +83,7 @@ import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { extractRunTopic, stripAttachmentRefs } from './run-topic';
+import { replySendOpts } from './reply-send-opts';
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
@@ -1047,13 +1048,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
   });
 
-  // For topic groups: thread the reply so it lands in the same topic as the
-  // user's message. Otherwise the SDK posts at top level and the user's
-  // topic discussion breaks visually.
-  const sendOpts = {
-    replyTo: lastMsg.messageId,
-    ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
-  };
+  // Group replies thread under the triggering message — see replySendOpts.
+  // Follow-ups in a topic opened this way get their own scope and pull the
+  // thread as context, same as any topic-group conversation.
+  const sendOpts = replySendOpts({
+    chatType: firstMsg.chatType,
+    chatMode: mode,
+    threadId,
+    messageId: lastMsg.messageId,
+  });
   log.info('flush', 'reply-target', {
     scope,
     mode,

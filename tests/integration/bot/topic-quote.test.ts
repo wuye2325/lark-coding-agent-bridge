@@ -458,6 +458,63 @@ describe('topic message quote handling', () => {
     );
   });
 
+  it('opens a topic for a regular-group root message so the reply threads under it', async () => {
+    // A flat group message starts its own topic: the reply goes in-thread so
+    // the request and its follow-ups stay together instead of scrolling flat.
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '好的' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_group_root',
+        rootId: 'om_group_root',
+        parentId: 'om_group_root',
+        content: '@Bridge 看一下这条',
+      }),
+    );
+    await waitFor(() => h.channel.streams.length === 1);
+
+    expect(h.channel.streams[0]?.options).toMatchObject({
+      replyTo: 'om_group_root',
+      replyInThread: true,
+    });
+  });
+
+  it('keeps DM replies flat when chat-mode resolution falls back to group', async () => {
+    // getChatMode failures resolve to 'group'; a DM must still get a plain
+    // reply, since there is no topic to anchor a thread on.
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [
+        { type: 'text', delta: '好的' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_dm',
+        rootId: 'om_dm',
+        parentId: 'om_dm',
+        chatType: 'p2p',
+        chatId: 'oc_dm',
+        content: '你好',
+      }),
+    );
+    await waitFor(() => h.channel.streams.length === 1);
+
+    expect(h.channel.streams[0]?.options).not.toMatchObject({ replyInThread: true });
+  });
+
   it('keeps non-root reply quotes in topic chats', async () => {
     const h = await createHarness({
       quotedMessages: {
@@ -716,6 +773,8 @@ function message(input: {
   parentId: string;
   threadId?: string;
   content: string;
+  chatType?: 'group' | 'p2p';
+  chatId?: string;
   rawContentType?: string;
   mentionedBot?: boolean;
   mentions?: Array<{ key: string; openId: string; name: string; isBot: boolean }>;
@@ -723,8 +782,8 @@ function message(input: {
   const mentionedBot = input.mentionedBot ?? true;
   return {
     messageId: input.messageId,
-    chatId: 'oc_topic_chat',
-    chatType: 'group',
+    chatId: input.chatId ?? 'oc_topic_chat',
+    chatType: input.chatType ?? 'group',
     senderId: 'ou_user',
     senderName: 'User',
     content: input.content,

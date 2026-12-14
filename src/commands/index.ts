@@ -87,6 +87,7 @@ import { validateAppCredentials } from '../utils/feishu-auth';
 import type { WorkspaceStore } from '../workspace/store';
 import { createBoundChat, defaultChatName } from '../bot/group';
 import { fetchKnownChats, type KnownChat } from '../bot/lark-info';
+import { replySendOpts } from '../bot/reply-send-opts';
 import { describeMeetingError, type MeetingManager } from '../meeting/manager';
 import { isMeetingNo } from '../meeting/api';
 import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
@@ -330,10 +331,12 @@ async function reply(ctx: CommandContext, markdown: string): Promise<void> {
 }
 
 function commandReplyOptions(ctx: CommandContext): { replyTo: string; replyInThread?: true } {
-  return {
-    replyTo: ctx.msg.messageId,
-    ...(ctx.chatMode === 'topic' && ctx.msg.threadId ? { replyInThread: true as const } : {}),
-  };
+  return replySendOpts({
+    chatType: ctx.msg.chatType,
+    chatMode: ctx.chatMode,
+    threadId: ctx.msg.threadId,
+    messageId: ctx.msg.messageId,
+  });
 }
 
 function isMessageAuditReject(err: unknown): boolean {

@@ -1,0 +1,32 @@
+# 群聊回复进话题实现验证
+
+对应需求（用户原话）：默认在话题中回复用户；群根消息被 @ 时基于该消息创建话题并在话题内回复；本来在话题内就直接在该话题回复。工作区规则落在 `/Users/zhigao/zhigao-fde/AGENTS.md` §六「默认话题内回复」，本仓只负责运行时落点。
+
+## 改动
+
+- 新增 `src/bot/reply-send-opts.ts` 的 `replySendOpts`：群聊回复带 `replyInThread: true`，以触发消息为锚点；topic 群留在原话题；DM 平铺；topic 群事件丢失 threadId 时仍平铺（既有行为，避免回复落进新话题）。
+- `src/bot/channel.ts` 的 runAgentBatch 发送参数、`src/commands/index.ts` 的 `commandReplyOptions` 共用该规则，斜杠命令与设置卡回复一并进话题，不再各自拼装。
+- 锚点沿用既有约定 `lastMsg.messageId`：600ms 合批时挂在批次最后一条，与该批次 `replyTo` 一致。
+
+## TDD 证据
+
+1. 集成测试先红：普通群根消息回复断言 `{ replyTo, replyInThread: true }`，失败为 `expected { replyTo: 'om_group_root' } to match object { replyTo: 'om_group_root', …(1) }`；补 `replyInThread` 后转绿。
+2. 提取 `replySendOpts` 后补 4 条单元测试（普通群、topic 群、topic 群丢 threadId、DM 在 chat mode 回退 group 时平铺），全绿；集成用例 16 条通过。
+3. 全量 `pnpm test`：953 通过、2 失败（`secrets-profile`、`preflight`，改动前基线同样失败，属 bridge 环境变量预置的既有问题）；`pnpm typecheck`、`git diff --check` 通过。
+
+## 已覆盖行为
+
+- 普通群平铺消息：回复挂到该消息下，由飞书在该消息处开话题；同一请求的追问留在同一话题。
+- topic 群：回复留在原话题，不另开。
+- DM：即使 chat-mode 查询失败回退为 `group`，仍平铺（用 `chatType` 挡住）。
+- 斜杠命令与设置卡回复：与运行时回复同一落点规则。
+
+## 已知边界（未在本次改动中处理）
+
+- 普通群首轮运行仍用群级 session（scope=`chatId`）；话题建立后追问走话题级 session，靠 `fetchTopicContext` 拉线程上文兜底。同一群多个根消息的首轮与现状平铺群一致，共用一个群级 session。
+- topic 群事件回填不到 threadId 时保持平铺；既有测试锁定该降级。
+- 非根消息（引用回复等平铺消息）也会在其自身下开话题；需求只点名群根消息，本次按「默认在话题中回复」统一处理。
+
+## 待现场复核
+
+本轮未部署（部署需 `scripts/deploy-local.sh` 重启本机机器人，会中断当前会话），也未发真实飞书消息。部署后需在普通群实测：根消息 @ 机器人后，回复是否落在新话题内、追问是否进入同一话题、群根是否不再出现平铺回复。
