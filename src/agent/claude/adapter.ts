@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -150,7 +151,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
+      events: createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId),
       destroy() {
         child.kill('SIGKILL');
         child.stdout.destroy();
@@ -203,6 +204,7 @@ function createEventStream(
   child: ClaudeChild,
   stderrChunks: Buffer[],
   getError: () => Error | null,
+  resumeId?: string,
 ): AsyncIterable<AgentEvent> {
   // 同步消费并缓存输出，避免迟来的消费者错过 line、close 或 exit。
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -240,6 +242,22 @@ function createEventStream(
   });
   return {
     async *[Symbol.asyncIterator]() {
+      // A failed --resume can still emit a result. Consumers stop at the first
+      // terminal event, so check stderr before yielding it as a successful run.
+      let initialized = false;
+      async function missingResumeError(): Promise<AgentEvent | undefined> {
+        if (!resumeId || initialized) return;
+        // The two pipes can drain in either order. Never block indefinitely on
+        // a subprocess that keeps stderr open after the result.
+        if (!child.stderr.closed) {
+          await once(child.stderr, 'close', { signal: AbortSignal.timeout(250) }).catch(() => {});
+        }
+        const message = `No conversation found with session ID: ${resumeId}`;
+        const stderrLines = Buffer.concat(stderrChunks).toString('utf8').split('\n');
+        if (!stderrLines.some((line) => line.trim() === message)) return;
+        return { type: 'error', terminationReason: 'failed', missingSessionId: resumeId, message };
+      }
+
       let index = 0;
       try {
         while (!closed || index < lines.length) {
@@ -261,11 +279,21 @@ function createEventStream(
             continue;
           }
           for (const event of translateEvent(parsed)) {
+            if (event.type === 'system') initialized = true;
+            if ((event.type === 'done' || event.type === 'error') && resumeId && !initialized) {
+              yield (await missingResumeError()) ?? event;
+              return;
+            }
             yield event;
             if (event.type === 'done' || event.type === 'error') return;
           }
         }
         await exited;
+        const resumeError = await missingResumeError();
+        if (resumeError) {
+          yield resumeError;
+          return;
+        }
         const error = getError();
         const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
         yield {

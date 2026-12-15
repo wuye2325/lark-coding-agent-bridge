@@ -1963,9 +1963,9 @@ async function processAgentStream(
       }
       armOrPauseIdle();
 
-      if (evt.type === 'system') {
+      if (evt.type === 'system' || (evt.type === 'error' && evt.missingSessionId)) {
         recordSession(evt);
-        continue;
+        if (evt.type === 'system') continue;
       }
       if (evt.type === 'usage') {
         const { costUsd, inputTokens, outputTokens } = evt;
