@@ -249,6 +249,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // switch can inject a one-time "model changed" note into the next (resumed)
   // prompt. In-memory only: on restart the first run re-seeds silently.
   const lastRunModelByScope = new Map<string, string>();
+  const openingGroupThreads = new Map<string, OpeningGroupThread>();
   const cotClient = new CotClient({
     tenant: cfg.accounts.app.tenant,
     appId: cfg.accounts.app.id,
@@ -358,6 +359,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           terminalActionAuth,
           activePolicyFingerprints,
           lastRunModelByScope,
+          openingGroupThreads,
+          pending,
           scope,
           mode,
         });
@@ -391,6 +394,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           controls,
           chatModeCache,
           logThreadModeOverride,
+          openingGroupThreads,
           executor,
           pool,
         }),
@@ -720,6 +724,18 @@ async function sendForwardFetchFailedHint(
   }
 }
 
+interface OpeningGroupThread {
+  anchorMessageIds: Set<string>;
+  linkedChildScopes: Set<string>;
+}
+
+function matchesOpeningGroupThread(
+  entry: OpeningGroupThread | undefined,
+  msg: NormalizedMessage,
+): boolean {
+  return Boolean(entry && (!msg.rootId || entry.anchorMessageIds.has(msg.rootId)));
+}
+
 interface IntakeDeps {
   channel: LarkChannel;
   agent: AgentAdapter;
@@ -732,6 +748,7 @@ interface IntakeDeps {
   controls: Controls;
   chatModeCache: ChatModeCache;
   logThreadModeOverride: LogThreadModeOverride;
+  openingGroupThreads: Map<string, OpeningGroupThread>;
   executor: RunExecutor;
   pool: ProcessPool;
 }
@@ -755,6 +772,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     controls,
     chatModeCache,
     logThreadModeOverride,
+    openingGroupThreads,
     executor,
     pool,
   } = deps;
@@ -877,11 +895,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  const canFallbackToGroupScope = resolvedMode === 'group' && Boolean(threadId);
+  const openingEntry = canFallbackToGroupScope ? openingGroupThreads.get(msg.chatId) : undefined;
+  const matchesOpening = matchesOpeningGroupThread(openingEntry, emsg);
+
   const commandContext: Parameters<typeof tryHandleCommand>[0] = {
     channel,
     msg: emsg,
     scope,
     chatMode,
+    ...(canFallbackToGroupScope ? { fallbackGroupScope: msg.chatId } : {}),
+    ...(matchesOpening ? { fallbackActiveGroupScope: msg.chatId } : {}),
     sessions,
     workspaces,
     agent,
@@ -907,6 +931,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
   if (await tryHandleUnsupportedCodexSlashCommand(commandContext)) return;
 
+  if (matchesOpening && openingEntry) {
+    openingEntry.linkedChildScopes.add(scope);
+    pending.block(scope);
+  }
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
@@ -925,6 +953,8 @@ interface RunBatchDeps {
   terminalActionAuth: TerminalActionAuth;
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
+  openingGroupThreads: Map<string, OpeningGroupThread>;
+  pending: PendingQueue;
   scope: string;
   mode: ChatMode;
   emptyResumeRetryAttempted?: boolean;
@@ -945,6 +975,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     terminalActionAuth,
     activePolicyFingerprints,
     lastRunModelByScope,
+    openingGroupThreads,
+    pending,
     scope,
     mode,
   } = deps;
@@ -1040,7 +1072,27 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
   });
   const openingNewGroupTopic = Boolean(sendOpts.replyInThread && !threadId);
+  const ownsOpeningEntry = openingNewGroupTopic && !openingGroupThreads.has(chatId);
+  const openingEntry: OpeningGroupThread | undefined = ownsOpeningEntry
+    ? {
+        anchorMessageIds: new Set(batch.map((m) => m.messageId)),
+        linkedChildScopes: new Set<string>(),
+      }
+    : undefined;
+  if (openingEntry) {
+    openingGroupThreads.set(chatId, openingEntry);
+  }
+  const releaseOpeningEntry = (): void => {
+    if (!openingEntry) return;
+    if (openingGroupThreads.get(chatId) === openingEntry) {
+      openingGroupThreads.delete(chatId);
+    }
+    for (const childScope of openingEntry.linkedChildScopes) {
+      pending.unblock(childScope);
+    }
+  };
 
+  try {
   const agentKind = controls.profileConfig.agentKind;
   const modelPref = controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref);
@@ -1543,6 +1595,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     activePolicyFingerprints.delete(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
+  }
+  } finally {
+    releaseOpeningEntry();
   }
 }
 
@@ -2134,8 +2189,6 @@ export function buildPrompt(
 
   const slashCommand = resolveSlashCommand({
     batch,
-    attachments,
-    quotes,
     agentKind,
     senderType,
     userPart,
@@ -2146,6 +2199,8 @@ export function buildPrompt(
       context,
       instructions,
       topicContext: topicContext.map(toPromptTopicMessage),
+      quotedMessages: quotes.map(toPromptQuote),
+      attachments: attachments.map(toPromptAttachment),
     });
   }
 
@@ -2168,8 +2223,6 @@ const SLASH_COMMAND_RE = /^\/[A-Za-z0-9][\w:-]*(?:\s|$)/;
 
 function resolveSlashCommand(input: {
   batch: NormalizedMessage[];
-  attachments: LocalAttachment[];
-  quotes: QuotedContext[];
   agentKind?: AgentKind;
   senderType: 'user' | 'bot' | undefined;
   userPart: string;
@@ -2184,11 +2237,8 @@ function resolveSlashCommand(input: {
   // than NormalizedMessage.senderIsBot (which only matches the literal `bot`).
   if (input.senderType === 'bot') return undefined;
   if (first.rawContentType === 'interactive') return undefined;
-  // 合并消息、引用和附件仍需结构化 prompt；话题历史则随系统提示携带。
+  // 合并消息仍需结构化 prompt；话题历史、引用和附件则随系统提示携带。
   if (input.batch.length !== 1) return undefined;
-  if (input.attachments.length > 0 || input.quotes.length > 0) {
-    return undefined;
-  }
   const command = input.userPart.trim();
   return SLASH_COMMAND_RE.test(command) ? command : undefined;
 }

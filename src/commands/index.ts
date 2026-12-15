@@ -144,8 +144,10 @@ export interface CommandContext {
   /** Resolved chat mode for `msg.chatId`. Used by /status to surface the
    * scope semantic to the user (`topic` shows "话题独立 session"). */
   chatMode: 'p2p' | 'group' | 'topic';
-  /** Ordinary group root scope when a card sent via replyInThread is clicked inside its thread. */
+  /** Ordinary group root scope when a card or message inside an opened thread falls back to group-level settings. */
   fallbackGroupScope?: string;
+  /** Ordinary group root scope when this opened thread belongs to an in-flight group-root run. */
+  fallbackActiveGroupScope?: string;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   sessionCatalogIdentity?: SessionCatalogIdentity;
@@ -236,7 +238,7 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   const trimmed = ctx.msg.content.trim();
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
-  const cmd = parts[0] ?? '';
+  const cmd = (parts[0] ?? '').toLowerCase();
   const args = parts.slice(1).join(' ');
   const h = handlers[cmd];
   if (!h) return false;
@@ -256,6 +258,7 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   } catch (err) {
     log.fail('command', err, { cmd });
     reportMetric('command_fail', 1, { step: 'dispatch' });
+    await reply(ctx, `⚠️ 执行 \`${cmd}\` 失败，请稍后重试或查看日志。`);
   }
   return true;
 }
@@ -272,12 +275,12 @@ export async function tryHandleUnsupportedCodexSlashCommand(
   if (senderType === 'app' || senderType === 'bot') return false;
   const trimmed = ctx.msg.content.trim();
   if (!CODEX_SLASH_COMMAND_RE.test(trimmed)) return false;
-  const cmd = trimmed.split(/\s+/)[0] ?? '';
-  if (handlers[cmd]) return false;
+  const rawCmd = trimmed.split(/\s+/)[0] ?? '';
+  if (handlers[rawCmd.toLowerCase()]) return false;
 
   await reply(
     ctx,
-    `未知的 Codex / Bridge 命令：\`${cmd}\`。\n\n` +
+    `未知的 Codex / Bridge 命令：\`${rawCmd}\`。\n\n` +
       'Bridge 命令请用 `/help` 查看。若要调用 Codex 技能，请把前缀改成 `$` 后重发（如 `$retro`）；' +
       '也可在 Codex 交互终端使用 `/skills` 选择技能。',
   );
@@ -290,10 +293,11 @@ export async function runCommandHandler(
   args: string,
   ctx: CommandContext,
 ): Promise<boolean> {
-  const h = handlers[`/${name}`];
+  const normalized = name.toLowerCase();
+  const h = handlers[`/${normalized}`];
   if (!h) return false;
   if (
-    isAdminCommand(name) &&
+    isAdminCommand(normalized) &&
     !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok
   ) {
     log.info('command', 'admin-deny', {
@@ -381,9 +385,24 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
   await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
 }
 
+/** 中断当前 scope 的运行；普通群首轮开话题场景下按需回退到群根 scope。 */
+function interruptEffectiveRun(ctx: CommandContext): {
+  interrupted: boolean;
+  scope: string;
+  usedFallback: boolean;
+} {
+  if (ctx.activeRuns.interrupt(ctx.scope)) {
+    return { interrupted: true, scope: ctx.scope, usedFallback: false };
+  }
+  if (ctx.fallbackActiveGroupScope && ctx.activeRuns.interrupt(ctx.fallbackActiveGroupScope)) {
+    return { interrupted: true, scope: ctx.fallbackActiveGroupScope, usedFallback: true };
+  }
+  return { interrupted: false, scope: ctx.scope, usedFallback: false };
+}
+
 /** 中断并清理当前 scope 的 Agent 会话；卡片动作复用此步骤但自行管理 pending 与反馈。 */
 export function resetCurrentSession(ctx: CommandContext): boolean {
-  const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
+  const result = interruptEffectiveRun(ctx);
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     ctx.sessionCatalog.archiveActive({
       ...ctx.sessionCatalogIdentity,
@@ -391,7 +410,10 @@ export function resetCurrentSession(ctx: CommandContext): boolean {
     });
   }
   ctx.sessions.clear(ctx.scope);
-  return wasRunning;
+  if (result.usedFallback && ctx.fallbackActiveGroupScope) {
+    ctx.sessions.clear(ctx.fallbackActiveGroupScope);
+  }
+  return result.interrupted;
 }
 
 async function handleNewChat(rawName: string, ctx: CommandContext): Promise<void> {
@@ -449,7 +471,7 @@ async function handleCd(args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, workspace.userVisible);
     return;
   }
-  ctx.activeRuns.interrupt(ctx.scope);
+  interruptEffectiveRun(ctx);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
   ctx.sessions.clear(ctx.scope);
   await reply(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
@@ -476,7 +498,11 @@ async function handleWs(args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function handleWsList(ctx: CommandContext): Promise<void> {
-  const named = listScopedWorkspaces(ctx);
+  const ownScoped = listScopedWorkspacesFor(ctx, ctx.scope, false);
+  const named =
+    Object.keys(ownScoped).length === 0 && ctx.fallbackGroupScope
+      ? listScopedWorkspacesFor(ctx, ctx.fallbackGroupScope)
+      : listScopedWorkspaces(ctx);
   const currentCwd = effectiveWorkspaceCwd(ctx);
   const card = workspacesCard(
     currentCwd,
@@ -515,7 +541,7 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, workspace.userVisible);
     return;
   }
-  ctx.activeRuns.interrupt(ctx.scope);
+  interruptEffectiveRun(ctx);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
   ctx.sessions.clear(ctx.scope);
   await refreshWsCardInPlace(ctx, workspace.cwdRealpath, aliasScope);
@@ -866,7 +892,11 @@ async function listCodexResumeHistory(
 }
 
 function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
-  return ctx.workspaces.cwdFor(ctx.scope) ?? ctx.controls.profileConfig.workspaces.default;
+  return (
+    ctx.workspaces.cwdFor(ctx.scope) ??
+    (ctx.fallbackGroupScope ? ctx.workspaces.cwdFor(ctx.fallbackGroupScope) : undefined) ??
+    ctx.controls.profileConfig.workspaces.default
+  );
 }
 
 function selectedResumeCwd(ctx: CommandContext): string | undefined {
@@ -940,7 +970,10 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     agentName: ctx.agent.displayName,
     runtimeAccess: runtimeAccessStatus(ctx.controls.profileConfig),
     larkCliStatus: await larkCliStatus(ctx),
-    activeRun: Boolean(ctx.activeRuns.get(ctx.scope)),
+    activeRun: Boolean(
+      ctx.activeRuns.get(ctx.scope) ||
+        (ctx.fallbackActiveGroupScope && ctx.activeRuns.get(ctx.fallbackActiveGroupScope)),
+    ),
     activeScopes: ctx.activeRuns.scopes().filter((scope) => !scope.startsWith('comment:')),
     activeCommentScopes: ctx.activeRuns.scopes().filter((scope) => scope.startsWith('comment:')),
     queue: ctx.processPool?.snapshot(),
@@ -966,8 +999,11 @@ async function handleStop(args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, '❌ 指定 scope 停止任务仅管理员可用。');
     return;
   }
-  const scope = targetScope || ctx.scope;
-  const ok = ctx.activeRuns.interrupt(scope);
+  const result = targetScope
+    ? { interrupted: ctx.activeRuns.interrupt(targetScope), scope: targetScope }
+    : interruptEffectiveRun(ctx);
+  const scope = result.scope;
+  const ok = result.interrupted;
   log.info('command', 'stop', {
     scope,
     targeted: Boolean(targetScope),
@@ -980,9 +1016,12 @@ async function handleStop(args: string, ctx: CommandContext): Promise<void> {
         ? `已请求停止 \`${scope}\`。`
         : `未找到正在运行的任务：\`${scope}\`。`,
     );
+    return;
   }
-  // No reply for the current IM scope: if there was a run, its in-flight
-  // render loop will mark the card as interrupted and re-render.
+  if (!ctx.fromCardAction) {
+    await reply(ctx, ok ? '⏹ 已请求停止当前任务。' : '当前没有正在执行的任务。');
+  }
+  // Card action clicks update the in-flight card directly without extra chat replies.
 }
 
 async function handleTimeout(args: string, ctx: CommandContext): Promise<void> {
@@ -1004,7 +1043,11 @@ async function handleTimeout(args: string, ctx: CommandContext): Promise<void> {
 
   // /timeout — show effective value + source
   if (!value) {
-    const scopeMinutes = ctx.sessions.getIdleTimeoutMinutes(scope);
+    const scopeMinutes =
+      ctx.sessions.getIdleTimeoutMinutes(scope) ??
+      (!parsed.targeted && ctx.fallbackGroupScope
+        ? ctx.sessions.getIdleTimeoutMinutes(ctx.fallbackGroupScope)
+        : undefined);
     const usage =
       '\n\n用法:\n- `/timeout 15` 当前 session 设 15 分钟\n- `/timeout off` 当前 session 关闭探活\n- `/timeout default` 清除 session 覆盖,回退全局\n- `/timeout comment:<scopeHash> 15` 管理员设置 comment scope\n\n_注:`/new` 会清掉当前 session 的覆盖,回到全局_';
     const scopeLabel = parsed.targeted ? ` (${scope})` : '';

@@ -34,7 +34,8 @@ function quote(): QuotedContext {
 }
 
 const attachment = {
-  path: '/tmp/file.txt',
+  absPath: '/tmp/file.txt',
+  kind: 'file',
   requiredness: 'optional',
   decision: 'accepted',
 } as LocalAttachment;
@@ -118,10 +119,67 @@ describe('buildPrompt slash command passthrough', () => {
     expect(buildPrompt([], [])).toEqual({ mode: 'text', prompt: '' });
   });
 
+  it('passes slash commands with quotes through and moves quoted_messages to the system prompt', () => {
+    const bundle = buildPrompt(
+      [message({ content: '/procurement-review 审这个文件' })],
+      [],
+      [quote()],
+      [],
+      BOT,
+      undefined,
+      'claude',
+    );
+
+    expect(bundle.mode).toBe('slash-command');
+    expect(bundle.prompt).toBe('/procurement-review 审这个文件');
+    expect(bundle.appendSystemPrompt).toContain('<quoted_messages>');
+    expect(bundle.appendSystemPrompt).toContain('被引用的内容');
+  });
+
+  it('passes slash commands with attachments through and strips file refs from the command', () => {
+    const bundle = buildPrompt(
+      [
+        message({
+          content: '/procurement-review 审这个文件\n<file key="file_v3_1" name="a.docx"/>',
+          resources: [{ type: 'file', fileKey: 'file_v3_1', fileName: 'a.docx' }],
+        }),
+      ],
+      [attachment],
+      [],
+      [],
+      BOT,
+      undefined,
+      'claude',
+    );
+
+    expect(bundle.mode).toBe('slash-command');
+    expect(bundle.prompt).toBe('/procurement-review 审这个文件');
+    expect(bundle.appendSystemPrompt).toContain('<attachments>');
+    expect(bundle.appendSystemPrompt).toContain('/tmp/file.txt');
+  });
+
+  it('keeps attachment-only messages without slash text on the structured prompt path', () => {
+    const bundle = buildPrompt(
+      [
+        message({
+          content: '<file key="file_v3_1" name="a.docx"/>',
+          resources: [{ type: 'file', fileKey: 'file_v3_1', fileName: 'a.docx' }],
+        }),
+      ],
+      [attachment],
+      [],
+      [],
+      BOT,
+      undefined,
+      'claude',
+    );
+
+    expect(bundle.mode).toBe('text');
+    expect(bundle.appendSystemPrompt).toBeUndefined();
+  });
+
   it.each([
     ['merged batch', (history: QuotedContext[]) => buildPrompt([message(), message()], [], [], history, BOT, undefined, 'claude')],
-    ['quote', (history: QuotedContext[]) => buildPrompt([message()], [], [quote()], history, BOT, undefined, 'claude')],
-    ['attachment', (history: QuotedContext[]) => buildPrompt([message()], [attachment], [], history, BOT, undefined, 'claude')],
     [
       'active interactive card',
       (history: QuotedContext[]) => buildPrompt([message({ rawContentType: 'interactive' })], [], [], history, BOT, undefined, 'claude'),

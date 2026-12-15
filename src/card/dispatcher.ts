@@ -227,6 +227,9 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       scope: effectiveScope,
       chatMode: mode,
       ...(canFallbackToGroupScope ? { fallbackGroupScope: chatId } : {}),
+      ...(canFallbackToGroupScope && matchedScope === chatId && deps.activeRuns.get(chatId)
+        ? { fallbackActiveGroupScope: chatId }
+        : {}),
       sessions: deps.sessions,
       sessionCatalog: deps.sessionCatalog,
       sessionCatalogIdentity,

@@ -639,6 +639,214 @@ describe('topic message quote handling', () => {
       expect.objectContaining({ cardContentType: 'user_card_content' }),
     );
   });
+
+  it('interrupts an in-flight regular-group root run when /stop is sent inside its opened thread, without affecting unrelated threads', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    let resolveStop!: () => void;
+    let stopped = false;
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) => ({
+      runId: opts.runId,
+      events: (async function* () {
+        yield { type: 'system', sessionId: 'sess_root' } as const;
+        await new Promise<void>((r) => { resolveStop = r; });
+        yield { type: 'error', message: 'interrupted', terminationReason: 'interrupted' } as const;
+      })(),
+      async stop() {
+        stopped = true;
+        resolveStop();
+      },
+      destroy() {},
+      async waitForExit() { return true; },
+    }));
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_group_root_1',
+        rootId: 'om_group_root_1',
+        parentId: 'om_group_root_1',
+        content: '开始长任务',
+      }),
+    );
+    await waitFor(() => Boolean(resolveStop));
+
+    // Unrelated thread must NOT stop om_group_root_1's run.
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_stop_other',
+        rootId: 'om_other_root',
+        parentId: 'om_other_root',
+        threadId: 'omt_other',
+        content: '/stop',
+      }),
+    );
+    expect(stopped).toBe(false);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('当前没有正在执行的任务');
+
+    // /status inside the opened thread sees the active group-root run.
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_status_in_thread',
+        rootId: 'om_group_root_1',
+        parentId: 'om_group_root_1',
+        threadId: 'omt_opened_1',
+        content: '/status',
+      }),
+    );
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('运行中');
+
+    // /stop inside the opened thread interrupts the group-root run.
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_stop_in_thread',
+        rootId: 'om_group_root_1',
+        parentId: 'om_group_root_1',
+        threadId: 'omt_opened_1',
+        content: '/stop',
+      }),
+    );
+    expect(stopped).toBe(true);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('已请求停止当前任务');
+  });
+
+  it('queues regular-group in-thread follow-ups until the opening root run finishes instead of running concurrently', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    let finishFirst!: () => void;
+    let startedRuns = 0;
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) => {
+      startedRuns += 1;
+      const runIndex = startedRuns;
+      return {
+        runId: opts.runId,
+        events: (async function* () {
+          if (runIndex === 1) {
+            yield { type: 'system', sessionId: 'sess_1' } as const;
+            await new Promise<void>((r) => { finishFirst = r; });
+          }
+          yield { type: 'text', delta: `answer-${runIndex}` } as const;
+          yield { type: 'done', terminationReason: 'normal' } as const;
+        })(),
+        async stop() { finishFirst?.(); },
+        destroy() {},
+        async waitForExit() { return true; },
+      };
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_root_serial',
+        rootId: 'om_root_serial',
+        parentId: 'om_root_serial',
+        content: '第一轮任务',
+      }),
+    );
+    await waitFor(() => startedRuns === 1);
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_followup_serial',
+        rootId: 'om_root_serial',
+        parentId: 'om_root_serial',
+        threadId: 'omt_serial',
+        content: '追问一句',
+      }),
+    );
+    // Wait past the 600ms debounce window — second run must NOT start while first is active.
+    await new Promise((r) => setTimeout(r, 800));
+    expect(startedRuns).toBe(1);
+
+    finishFirst();
+    await waitFor(() => startedRuns === 2, 2500);
+    expect(startedRuns).toBe(2);
+  });
+
+  it('supports /new and /ws fallback to group-root scope inside a regular-group opened thread', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    h.controls.profileConfig.access.admins = ['ou_user'];
+    let resolveStop: (() => void) | undefined;
+    let stopped = false;
+    let runCount = 0;
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) => {
+      runCount += 1;
+      return {
+        runId: opts.runId,
+        events: (async function* () {
+          yield { type: 'system', sessionId: `sess_root_new_${runCount}` } as const;
+          await new Promise<void>((r) => { resolveStop = r; });
+          yield { type: 'error', message: 'interrupted', terminationReason: 'interrupted' } as const;
+        })(),
+        async stop() {
+          stopped = true;
+          resolveStop?.();
+        },
+        destroy() {},
+        async waitForExit() { return true; },
+      };
+    });
+
+    await startTestBridge(h);
+
+    // Save a workspace alias at group root.
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_ws_save',
+        rootId: 'om_ws_save',
+        parentId: 'om_ws_save',
+        content: '/ws save main-repo',
+      }),
+    );
+
+    // Start a root run, then verify /ws list and /new inside its opened thread.
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_root_for_new',
+        rootId: 'om_root_for_new',
+        parentId: 'om_root_for_new',
+        content: '长任务',
+      }),
+    );
+    await waitFor(() => Boolean(resolveStop));
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_ws_in_thread',
+        rootId: 'om_root_for_new',
+        parentId: 'om_root_for_new',
+        threadId: 'omt_for_new',
+        content: '/ws use main-repo',
+      }),
+    );
+    expect(stopped).toBe(true);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('已切换到 `main-repo`');
+
+    // Start another root run and verify /new inside its opened thread interrupts it.
+    stopped = false;
+    resolveStop = undefined;
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_root_for_new_2',
+        rootId: 'om_root_for_new_2',
+        parentId: 'om_root_for_new_2',
+        content: '长任务2',
+      }),
+    );
+    await waitFor(() => runCount === 2 && Boolean(resolveStop));
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_new_in_thread',
+        rootId: 'om_root_for_new_2',
+        parentId: 'om_root_for_new_2',
+        threadId: 'omt_for_new_2',
+        content: '/new',
+      }),
+    );
+    expect(stopped).toBe(true);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('已中断当前任务并开始新会话');
+  });
 });
 
 describe('merge_forward fetch failure', () => {

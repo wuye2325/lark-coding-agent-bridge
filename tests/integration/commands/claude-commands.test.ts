@@ -22,7 +22,7 @@ interface Harness {
   agent: ReturnType<typeof createFakeAgent>;
   controls: Controls;
   cleanup(): Promise<void>;
-  run(content: string): Promise<boolean>;
+  run(content: string, ctxOverrides?: Partial<CommandContext>): Promise<boolean>;
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -255,15 +255,50 @@ describe('Claude slash command visible behavior', () => {
     expect(lastMarkdown(h.channel)).toContain('用法:`/timeout <1-120>`');
   });
 
-  it('handles /stop without sending a new reply', async () => {
+  it('handles /stop with explicit feedback for text commands and stays quiet for card actions', async () => {
     const h = await createHarness();
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
     h.activeRuns.register('chat-1', activeRun);
 
     await expect(h.run('/stop')).resolves.toBe(true);
-
-    expect(h.channel.sent).toEqual([]);
     expect(activeRun.stopped).toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('已请求停止当前任务');
+
+    await expect(h.run('/stop')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('当前没有正在执行的任务');
+
+    const sentBeforeCard = h.channel.sent.length;
+    const cardRun = h.agent.run({ runId: 'run-card', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register('chat-1', cardRun);
+    await expect(h.run('/stop', { fromCardAction: true })).resolves.toBe(true);
+    expect(cardRun.stopped).toBe(true);
+    expect(h.channel.sent.length).toBe(sentBeforeCard);
+  });
+
+  it('dispatches built-in commands case-insensitively and replies on handler errors', async () => {
+    const h = await createHarness();
+    const activeRun = h.agent.run({ runId: 'run-upper', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register('chat-1', activeRun);
+
+    await expect(h.run('/Stop')).resolves.toBe(true);
+    expect(activeRun.stopped).toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('已请求停止当前任务');
+
+    await expect(h.run('/NEW')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('已开始新会话');
+
+    const originalSend = h.channel.send.bind(h.channel);
+    let failOnce = true;
+    h.channel.send = async (chatId, content, options) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('card json rejected');
+      }
+      return originalSend(chatId, content, options);
+    };
+
+    await expect(h.run('/status')).resolves.toBe(true);
+    expect(lastMarkdown(h.channel)).toContain('执行 `/status` 失败');
   });
 
   it('lets admins stop and configure comment scopes explicitly', async () => {
@@ -363,7 +398,7 @@ async function createHarness(): Promise<Harness> {
     processId: 'proc-1',
   } satisfies Controls;
 
-  const run = (content: string): Promise<boolean> =>
+  const run = (content: string, ctxOverrides: Partial<CommandContext> = {}): Promise<boolean> =>
     tryHandleCommand({
       channel: channel as unknown as CommandContext['channel'],
       msg: message(content),
@@ -374,6 +409,7 @@ async function createHarness(): Promise<Harness> {
       agent,
       activeRuns,
       controls,
+      ...ctxOverrides,
     });
 
   const cleanup = async (): Promise<void> => {
