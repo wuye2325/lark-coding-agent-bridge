@@ -70,14 +70,14 @@ describe('profile-aware account and config commands', () => {
       candidate.profiles.claude?.preferences.terminalActions === 'off',
     );
     expect(getTerminalActionsMode(runtimeProfileConfig(offRoot, 'claude'))).toBe('off');
-    expect(getTerminalActionsMode(h.controls.cfg)).toBe('off');
+    await vi.waitFor(() => expect(getTerminalActionsMode(h.controls.cfg)).toBe('off'));
 
     await h.command('/config submit', { terminal_actions: 'auto' });
     const autoRoot = await waitForRoot(h.rootDir, (candidate) =>
       candidate.profiles.claude?.preferences.terminalActions === 'auto',
     );
     expect(getTerminalActionsMode(runtimeProfileConfig(autoRoot, 'claude'))).toBe('auto');
-    expect(getTerminalActionsMode(h.controls.cfg)).toBe('auto');
+    await vi.waitFor(() => expect(getTerminalActionsMode(h.controls.cfg)).toBe('auto'));
   });
 
   it('/config exposes reply_in_thread_in_group defaulting to yes and applies yes/no live', async () => {
@@ -94,14 +94,14 @@ describe('profile-aware account and config commands', () => {
       candidate.profiles.claude?.preferences.replyInThreadInGroup === false,
     );
     expect(getReplyInThreadInGroup(runtimeProfileConfig(offRoot, 'claude'))).toBe(false);
-    expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(false);
+    await vi.waitFor(() => expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(false));
 
     await h.command('/config submit', { reply_in_thread_in_group: 'yes' });
     const onRoot = await waitForRoot(h.rootDir, (candidate) =>
       candidate.profiles.claude?.preferences.replyInThreadInGroup === true,
     );
     expect(getReplyInThreadInGroup(runtimeProfileConfig(onRoot, 'claude'))).toBe(true);
-    expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(true);
+    await vi.waitFor(() => expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(true));
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {
