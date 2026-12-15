@@ -24,6 +24,7 @@ import {
   type MutableProfileState,
 } from '../config/config-ops';
 import {
+  getBusyMessageMode,
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
@@ -32,6 +33,7 @@ import {
   getRunIdleTimeoutMs,
   getShowToolCalls,
   type AppPreferences,
+  type BusyMessageMode,
   type CotMessagesMode,
   type MessageReplyMode,
 } from '../config/schema';
@@ -65,6 +67,7 @@ export interface ConfigView {
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
   replyInThreadInGroup: boolean;
+  busyMessageMode: BusyMessageMode;
   larkCliIdentity: LarkCliIdentityPreset;
   meeting: MeetingConfig;
   access: {
@@ -96,6 +99,7 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(state.cfg),
     replyInThreadInGroup: getReplyInThreadInGroup(state.cfg),
+    busyMessageMode: getBusyMessageMode(state.cfg),
     larkCliIdentity: state.profileConfig.larkCli.identityPreset,
     meeting: state.profileConfig.meeting,
     access: {
@@ -259,6 +263,10 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
     typeof fv.replyInThreadInGroup === 'boolean'
       ? fv.replyInThreadInGroup
       : getReplyInThreadInGroup(state.cfg);
+  const busyMessageMode: BusyMessageMode =
+    fv.busyMessageMode === 'steer' || fv.busyMessageMode === 'queue'
+      ? fv.busyMessageMode
+      : getBusyMessageMode(state.cfg);
 
   const meeting = parseMeetingBody(fv.meeting, state.profileConfig.meeting);
 
@@ -283,6 +291,7 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       maxConcurrentRuns,
       runIdleTimeoutMinutes,
       replyInThreadInGroup,
+      busyMessageMode,
     },
   };
 }

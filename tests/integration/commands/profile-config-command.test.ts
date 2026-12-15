@@ -104,6 +104,30 @@ describe('profile-aware account and config commands', () => {
     await vi.waitFor(() => expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(true));
   });
 
+  it('/config exposes busy_message_mode defaulting to queue and applies steer/queue live', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness();
+
+    await h.command('/config');
+    const form = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(form).toContain('运行中收到新消息');
+    expect(form).toContain('"name":"busy_message_mode","initial_option":"queue"');
+
+    await h.command('/config submit', { busy_message_mode: 'steer' });
+    const steerRoot = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.busyMessageMode === 'steer',
+    );
+    expect(steerRoot.profiles.claude?.preferences.busyMessageMode).toBe('steer');
+    await vi.waitFor(() => expect(h.controls.cfg.preferences?.busyMessageMode).toBe('steer'));
+
+    await h.command('/config submit', { busy_message_mode: 'queue' });
+    const queueRoot = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.busyMessageMode === 'queue',
+    );
+    expect(queueRoot.profiles.claude?.preferences.busyMessageMode).toBe('queue');
+    await vi.waitFor(() => expect(h.controls.cfg.preferences?.busyMessageMode).toBe('queue'));
+  });
+
   it('saves /config submit into the active v2 profile without flattening root config', async () => {
     vi.useFakeTimers();
     const h = await createHarness();

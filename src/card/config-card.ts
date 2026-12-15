@@ -7,7 +7,7 @@ import {
 } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
-import type { CotMessagesMode, MessageReplyMode } from '../config/schema';
+import type { BusyMessageMode, CotMessagesMode, MessageReplyMode } from '../config/schema';
 import {
   calloutBox,
   cardBody,
@@ -39,6 +39,7 @@ export interface ConfigFormOpts {
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
   replyInThreadInGroup?: boolean;
+  busyMessageMode?: BusyMessageMode;
   larkCliIdentity: LarkCliIdentityPreset;
   allowedUsers: string[];
   allowedChats: string[];
@@ -348,6 +349,26 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
+  const busyMessageModeField = [
+    {
+      tag: 'markdown',
+      content:
+        '**运行中收到新消息**\n' +
+        (opts.agentKind === 'claude'
+          ? '_排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮_'
+          : '_当前仅 Claude 支持实时插话，Codex 固定排队等待_'),
+    },
+    {
+      tag: 'select_static',
+      name: 'busy_message_mode',
+      initial_option: opts.busyMessageMode === 'steer' ? 'steer' : 'queue',
+      options: [
+        { text: { tag: 'plain_text', content: '排队等待(默认)' }, value: 'queue' },
+        { text: { tag: 'plain_text', content: '实时插话（steer）' }, value: 'steer' },
+      ],
+    },
+  ];
+
   return {
     schema: '2.0',
     config: { summary: { content: '偏好设置' } },
@@ -393,6 +414,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
           HR,
           bisectRow(maxConcurrentField, idleTimeoutField),
           bisectRow(requireMentionField, replyInThreadField),
+          ...busyMessageModeField,
           HR,
           collapsedAccessPanel('**访问控制**（点击展开）', accessElements),
           formActionRow('config.submit', 'config.cancel'),
@@ -435,7 +457,8 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
           `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
           `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
-          `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n\n` +
+          `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n` +
+          `**运行中收到新消息**:\`${opts.busyMessageMode === 'steer' ? '实时插话（steer）' : '排队等待'}\`\n\n` +
           `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
           '**访问控制**' +
           (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +

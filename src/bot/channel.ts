@@ -49,6 +49,7 @@ import {
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
+  getBusyMessageMode,
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
@@ -964,7 +965,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // scope and the adapter supports steer(), inject non-slash follow-up
   // messages directly into the running turn. Any failure or rejection falls
   // through to the pending queue so no message is ever lost.
-  const activeRun = !matchesOpening && !emsg.content.trim().startsWith('/')
+  const steerEnabled = getBusyMessageMode(controls.cfg) === 'steer';
+  const activeRun = steerEnabled && !matchesOpening && !emsg.content.trim().startsWith('/')
     ? activeRuns.get(scope)
     : undefined;
   if (activeRun && !activeRun.interrupted && activeRun.run.steer) {

@@ -69,6 +69,9 @@ export interface SecretsConfig {
 export type MessageReplyMode = 'card' | 'markdown' | 'text';
 export type CotMessagesMode = 'off' | 'brief' | 'detailed';
 
+/** How to handle follow-up messages arriving while a run is active on the same scope. */
+export type BusyMessageMode = 'queue' | 'steer';
+
 /**
  * Access control settings. Empty lists are fail-closed in the v2 policy:
  * no DM senders, no group chats, and only the runtime owner can administer
@@ -160,6 +163,12 @@ export interface AppPreferences {
    * always stay in-thread, and DMs always stay flat.
    */
   replyInThreadInGroup?: boolean;
+  /**
+   * How to handle follow-up messages arriving while a run is active on the
+   * same scope. `'queue'` (default) waits for the current turn to finish;
+   * `'steer'` injects them into the running turn when supported (Claude Code).
+   */
+  busyMessageMode?: BusyMessageMode;
   /** Access control — user/chat allowlists + admin gating. See AppAccess. */
   access?: AppAccess;
   /**
@@ -282,6 +291,14 @@ export function getRequireMentionInGroup(cfg: AppConfig): boolean {
  */
 export function getReplyInThreadInGroup(cfg?: Pick<AppConfig, 'preferences'>): boolean {
   return cfg?.preferences?.replyInThreadInGroup !== false;
+}
+
+/**
+ * Resolve how follow-up messages are handled while a run is active on the same
+ * scope. Default `'queue'` — opt into `'steer'` via `/config` when desired.
+ */
+export function getBusyMessageMode(cfg?: Pick<AppConfig, 'preferences'>): BusyMessageMode {
+  return cfg?.preferences?.busyMessageMode === 'steer' ? 'steer' : 'queue';
 }
 
 /**

@@ -94,6 +94,21 @@ describe('configFormCard replyInThreadInGroup picker', () => {
   });
 });
 
+describe('configFormCard busyMessageMode picker', () => {
+  it('defaults to queue and reflects steer when enabled', () => {
+    const defaultForm = JSON.stringify(configFormCard(base));
+    expect(defaultForm).toContain('"name":"busy_message_mode","initial_option":"queue"');
+
+    const steerForm = JSON.stringify(configFormCard({ ...base, busyMessageMode: 'steer' }));
+    expect(steerForm).toContain('"name":"busy_message_mode","initial_option":"steer"');
+
+    expect(JSON.stringify(configSavedCard(base))).toContain('**运行中收到新消息**:`排队等待`');
+    expect(JSON.stringify(configSavedCard({ ...base, busyMessageMode: 'steer' }))).toContain(
+      '**运行中收到新消息**:`实时插话（steer）`',
+    );
+  });
+});
+
 describe('configFormCard CardKit 2.0 layout and status cards', () => {
   it('renders 2.0 header, bisect rows, grey-50 access panel, and primary_filled submit button', () => {
     const card = configFormCard(base) as Record<string, unknown>;
@@ -121,6 +136,7 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
       'run_idle_timeout_minutes',
       'require_mention_in_group',
       'reply_in_thread_in_group',
+      'busy_message_mode',
     ]) {
       expect(json).toContain(`"name":"${field}"`);
     }

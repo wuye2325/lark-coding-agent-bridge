@@ -39,9 +39,10 @@ import {
   statusCard,
   workspacesCard,
 } from '../card/templates';
-import type { AppConfig, AppPreferences, MessageReplyMode, TenantBrand } from '../config/schema';
+import type { AppConfig, AppPreferences, BusyMessageMode, MessageReplyMode, TenantBrand } from '../config/schema';
 import {
   getAgentStopGraceMs,
+  getBusyMessageMode,
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
@@ -1909,6 +1910,7 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(ctx.controls.cfg),
     replyInThreadInGroup: getReplyInThreadInGroup(ctx.controls.cfg),
+    busyMessageMode: getBusyMessageMode(ctx.controls.cfg),
     larkCliIdentity: ctx.controls.profileConfig.larkCli.identityPreset,
     allowedUsers: access.allowedUsers,
     allowedChats: access.allowedChats,
@@ -2031,6 +2033,12 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   if (rawReplyInThread === 'yes') replyInThreadInGroup = true;
   else if (rawReplyInThread === 'no') replyInThreadInGroup = false;
   else replyInThreadInGroup = getReplyInThreadInGroup(ctx.controls.cfg);
+  // Parse busy_message_mode. Empty / unexpected keeps current.
+  const rawBusyMode = String(fv.busy_message_mode ?? '').trim();
+  const busyMessageMode: BusyMessageMode =
+    rawBusyMode === 'steer' || rawBusyMode === 'queue'
+      ? rawBusyMode
+      : getBusyMessageMode(ctx.controls.cfg);
   // Parse deployment mode. Empty / unexpected keeps current.
   const rawMode = String(fv.deploy_mode ?? '').trim();
   const mode: ProfileMode =
@@ -2084,6 +2092,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       runIdleTimeoutMinutes,
       requireMentionInGroup,
       replyInThreadInGroup,
+      busyMessageMode,
     };
 
     let failureStep = 'config.save';
@@ -2131,6 +2140,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       runIdleTimeoutMinutes,
       requireMentionInGroup,
       replyInThreadInGroup,
+      busyMessageMode,
       larkCliIdentity,
       allowedUsersCount: access.allowedUsers.length,
       allowedChatsCount: access.allowedChats.length,
@@ -2154,6 +2164,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         runIdleTimeoutMinutes,
         requireMentionInGroup,
         replyInThreadInGroup,
+        busyMessageMode,
         larkCliIdentity,
         allowedUsers: access.allowedUsers,
         allowedChats: access.allowedChats,
