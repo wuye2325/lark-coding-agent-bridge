@@ -65,6 +65,8 @@ import {
   toPromptAttachment,
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { resolveWorkingDirectory } from '../policy/workspace';
+import { batchInstructions, landAttachmentBatch, renderAttachmentNotice, type LandedBatch } from '../media/batch';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -1026,6 +1028,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   }
 
+  // Dropped attachments are never silent. Empty when everything was accepted.
+  const attachmentNotice = renderAttachmentNotice(attachments);
+  if (attachmentNotice) log.info('attachment', 'notice', { text: attachmentNotice });
+
   // Collect any reply-quote targets in the batch. Dedup so the same target
   // quoted by multiple messages in one batch only fetches once. Filter out
   // ids that are themselves in the batch — those are already in the prompt.
@@ -1123,6 +1129,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   lastRunModelByScope.set(scope, modelSelection);
+  let attachmentBatch: LandedBatch | undefined;
+  try {
+    const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
+    const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
+    if (ws?.ok) {
+      attachmentBatch = await landAttachmentBatch(attachments, ws.cwdRealpath, controls.profileConfig.attachments);
+      if (attachmentBatch) {
+        log.info('attachment', 'batch-landed', {
+          dir: attachmentBatch.dir,
+          count: attachmentBatch.count,
+          linked: attachmentBatch.items.filter((i) => i.linked).length,
+        });
+      }
+    }
+  } catch (err) {
+    log.warn('attachment', 'batch-failed', { err: String(err) });
+    attachmentBatch = undefined;
+  }
+
   const extraInstructions = [
     ...(modelSwitched
       ? [
@@ -1130,6 +1155,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
             '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
         ]
       : []),
+    ...(attachmentBatch ? batchInstructions(attachmentBatch) : []),
     ...(agentKind === 'codex' ? [CODEX_REPLY_ROUTING_INSTRUCTION] : []),
     ...(agentKind === 'codex' && cotEnabled ? [CODEX_COT_PROGRESS_INSTRUCTION] : []),
   ];
