@@ -165,7 +165,7 @@ export class ClaudeAdapter implements AgentAdapter {
     return {
       runId: opts.runId,
       events: endStdinOnTerminal(
-        createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId),
+        createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId, state),
         child.stdin,
         state,
       ),
@@ -230,6 +230,7 @@ function createEventStream(
   stderrChunks: Buffer[],
   getError: () => Error | null,
   resumeId?: string,
+  state?: { finished: boolean },
 ): AsyncIterable<AgentEvent> {
   // 同步消费并缓存输出，避免迟来的消费者错过 line、close 或 exit。
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -246,16 +247,25 @@ function createEventStream(
     wake?.();
   };
   rl.on('line', (line) => {
+    if (state && isTerminalRawLine(line)) {
+      state.finished = true;
+      if (child.stdin.writable) child.stdin.end();
+    }
     lines.push(line);
     wake?.();
   });
-  rl.once('close', finish);
+  rl.once('close', () => {
+    if (state) state.finished = true;
+    finish();
+  });
   child.once('error', () => {
+    if (state) state.finished = true;
     resolveExit();
     rl.close();
     finish();
   });
   child.once('exit', () => {
+    if (state) state.finished = true;
     resolveExit();
     // 允许管道排空，但后代进程持有写端不能无限阻塞本轮。
     exitTimer = setTimeout(() => {
@@ -336,6 +346,17 @@ function createEventStream(
       }
     },
   };
+}
+
+function isTerminalRawLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('"result"')) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { type?: unknown };
+    return Boolean(parsed && typeof parsed === 'object' && parsed.type === 'result');
+  } catch {
+    return false;
+  }
 }
 
 function writeUserMessage(stdin: Writable, text: string): boolean {

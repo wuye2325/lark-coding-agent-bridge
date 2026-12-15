@@ -94,4 +94,42 @@ describe('ClaudeAdapter native steer', () => {
     await run.stop();
     expect(run.steer?.('after stop')).toBe(false);
   });
+
+  it('rejects steer as soon as result line arrives on stdout, before events are consumed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-steer-race-'));
+    cleanup.push(dir);
+    const binary = join(dir, 'fake-claude-result.mjs');
+    await writeFile(
+      binary,
+      [
+        '#!/usr/bin/env node',
+        'import { createInterface } from "node:readline";',
+        'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.once("line", () => {',
+        '  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-race" }));',
+        '  console.log(JSON.stringify({ type: "result", subtype: "success", result: "fast-done", session_id: "sess-race" }));',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(binary, 0o755);
+
+    const run = new ClaudeAdapter({ binary }).run({
+      runId: 'run-race',
+      prompt: 'first prompt',
+      cwd: dir,
+    });
+
+    // Do NOT iterate run.events yet — wait for fake claude to emit result and exit
+    // (stdin is ended eagerly when the result line lands on stdout).
+    expect(await run.waitForExit(2000)).toBe(true);
+    expect(run.steer?.('late steer before consumer iterates')).toBe(false);
+
+    const collected: AgentEvent[] = [];
+    for await (const evt of run.events) {
+      collected.push(evt);
+    }
+    expect(collected.map((e) => e.type)).toEqual(['system', 'final_text', 'done']);
+  });
 });

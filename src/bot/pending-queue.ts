@@ -66,6 +66,11 @@ export class PendingQueue {
     return this.blocked.has(scope);
   }
 
+  has(scope: string): boolean {
+    const entry = this.map.get(scope);
+    return Boolean(entry && entry.messages.length > 0);
+  }
+
   /** Pause the debounce timer; pushed messages keep accumulating. */
   block(scope: string): void {
     if (this.blocked.has(scope)) return;
