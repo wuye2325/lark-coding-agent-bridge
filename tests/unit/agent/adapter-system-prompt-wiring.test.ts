@@ -55,7 +55,7 @@ describe('ClaudeAdapter system prompt wiring', () => {
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
     // The prompt goes via stdin, never argv (cmd.exe would mangle it on Windows).
-    expect(await readAll(child.stdin)).toBe('hi');
+    expect(await readFirstUserMessageText(child.stdin)).toBe('hi');
     expect(systemPromptFileContent()).toBe(
       buildBridgeSystemPrompt({ openId: 'ou_bot_self', name: 'Bridge' }),
     );
@@ -68,7 +68,7 @@ describe('ClaudeAdapter system prompt wiring', () => {
 
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
-    expect(await readAll(child.stdin)).toBe('hi');
+    expect(await readFirstUserMessageText(child.stdin)).toBe('hi');
     expect(systemPromptFileContent()).toBe(buildBridgeSystemPrompt(undefined));
   });
 
@@ -114,6 +114,28 @@ describe('CodexAdapter system prompt wiring', () => {
     expect(stdin).toBe(prefixBridgeSystemPrompt('hi', undefined));
   });
 });
+
+async function readFirstUserMessageText(stream: PassThrough): Promise<string> {
+  const firstLine = await new Promise<string>((resolve) => {
+    let buf = '';
+    const onData = (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        stream.off('data', onData);
+        resolve(buf.slice(0, nl));
+      }
+    };
+    stream.on('data', onData);
+  });
+  const parsed = JSON.parse(firstLine) as {
+    type?: string;
+    message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
+  };
+  expect(parsed.type).toBe('user');
+  expect(parsed.message?.role).toBe('user');
+  return parsed.message?.content?.[0]?.text ?? '';
+}
 
 async function readAll(stream: PassThrough): Promise<string> {
   const chunks: Buffer[] = [];

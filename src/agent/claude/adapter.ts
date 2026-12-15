@@ -78,8 +78,14 @@ export class ClaudeAdapter implements AgentAdapter {
       + (opts.appendSystemPrompt ? `\n\n${opts.appendSystemPrompt}` : '');
     const systemPromptFile = writeSystemPromptFile(systemPrompt);
 
+    // `--input-format stream-json` keeps the stdin pipe open for the whole
+    // turn. While the turn is running, another user message written to stdin
+    // is injected into it natively — Claude Code's real-time steering. We close
+    // stdin when the turn's terminal event arrives so the process exits cleanly.
     const args = [
       '-p',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -142,7 +148,7 @@ export class ClaudeAdapter implements AgentAdapter {
     child.stdin.on('error', (err) => {
       log.warn('agent', 'stdin-error', { message: err.message });
     });
-    child.stdin.end(opts.prompt, 'utf8');
+    writeUserMessage(child.stdin, opts.prompt);
 
     // Default 5s if caller didn't specify — claude often has live
     // subprocesses (lark-cli waiting for OAuth, long Bash, etc.) and the
@@ -151,16 +157,33 @@ export class ClaudeAdapter implements AgentAdapter {
     // a value derived from preferences.
     const stopGraceMs = opts.stopGraceMs ?? 5000;
 
+    // Set as soon as the turn's terminal event is produced (before it is
+    // handed to the consumer) or stop/destroy is called, so steering into
+    // the teardown window reports false instead of writing into a dead pipe.
+    const state = { finished: false };
+
     return {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId),
+      events: endStdinOnTerminal(
+        createEventStream(child, stderrChunks, () => runtimeError, opts.sessionId),
+        child.stdin,
+        state,
+      ),
+      steer(prompt: string): boolean {
+        if (state.finished) return false;
+        if (child.exitCode !== null || child.signalCode !== null) return false;
+        return writeUserMessage(child.stdin, prompt);
+      },
       destroy() {
+        state.finished = true;
         child.kill('SIGKILL');
         child.stdout.destroy();
         child.stderr.destroy();
         child.stdin.destroy();
       },
       async stop() {
+        state.finished = true;
+        if (child.stdin.writable) child.stdin.end();
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
         child.kill('SIGTERM');
@@ -313,6 +336,42 @@ function createEventStream(
       }
     },
   };
+}
+
+function writeUserMessage(stdin: Writable, text: string): boolean {
+  if (!stdin.writable) return false;
+  const message = {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+  };
+  try {
+    stdin.write(`${JSON.stringify(message)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function* endStdinOnTerminal(
+  events: AsyncIterable<AgentEvent>,
+  stdin: Writable,
+  state: { finished: boolean },
+): AsyncGenerator<AgentEvent> {
+  try {
+    for await (const event of events) {
+      if (event.type === 'done' || event.type === 'error') {
+        state.finished = true;
+        if (stdin.writable) stdin.end();
+        yield event;
+        return;
+      }
+      yield event;
+    }
+  } finally {
+    state.finished = true;
+    if (stdin.writable) stdin.end();
+  }
 }
 
 /**

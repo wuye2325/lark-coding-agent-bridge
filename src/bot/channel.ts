@@ -89,7 +89,7 @@ import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quo
 import { extractRunTopic, stripAttachmentRefs } from './run-topic';
 import { replySendOpts } from './reply-send-opts';
 import { lookupMessageThreadId } from './thread-id';
-import { addWorkingReaction, removeReaction } from './reaction';
+import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -418,6 +418,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           openingGroupThreads,
           executor,
           pool,
+          media,
         }),
       ).catch((err) => log.fail('intake', err));
     },
@@ -772,6 +773,7 @@ interface IntakeDeps {
   openingGroupThreads: Map<string, OpeningGroupThread>;
   executor: RunExecutor;
   pool: ProcessPool;
+  media: MediaCache;
 }
 
 type LogThreadModeOverride = (input: {
@@ -796,6 +798,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     openingGroupThreads,
     executor,
     pool,
+    media,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
@@ -956,6 +959,72 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     openingEntry.linkedChildScopes.add(scope);
     pending.block(scope);
   }
+
+  // Native real-time steering: when a run is already active on this exact
+  // scope and the adapter supports steer(), inject non-slash follow-up
+  // messages directly into the running turn. Any failure or rejection falls
+  // through to the pending queue so no message is ever lost.
+  const activeRun = !matchesOpening && !emsg.content.trim().startsWith('/')
+    ? activeRuns.get(scope)
+    : undefined;
+  if (activeRun && !activeRun.interrupted && activeRun.run.steer) {
+    try {
+      const steerResourceItems = emsg.resources.map((r) => ({
+        messageId: emsg.messageId,
+        resource: r,
+      }));
+      const steerAttachments = await media.resolve(steerResourceItems, {
+        ...controls.profileConfig.attachments,
+        cacheMaxBytes: undefined,
+      });
+      const quotes: QuotedContext[] = [];
+      const quoteTarget = replyQuoteTargetForMessage(emsg, chatMode);
+      if (quoteTarget) {
+        const quoted = await fetchQuotedContext(channel, quoteTarget);
+        if (quoted) {
+          quotes.push(quoted);
+          log.info('quote', 'fetched', {
+            messageId: quoteTarget,
+            type: quoted.rawContentType,
+            contentChars: quoted.content.length,
+          });
+        }
+      }
+      const builtSteer = buildPrompt(
+        [emsg],
+        steerAttachments,
+        quotes,
+        [],
+        channel.botIdentity,
+        undefined,
+        controls.profileConfig.agentKind,
+      );
+      const accepted = await enqueueSteer(scope, async () => {
+        const current = activeRuns.get(scope);
+        if (!current || current !== activeRun || current.interrupted || !current.run.steer) {
+          return false;
+        }
+        return current.run.steer(builtSteer.prompt);
+      });
+      if (accepted) {
+        void addSteerReaction(channel, emsg.messageId);
+        log.info('intake', 'steer', {
+          scope,
+          msgId: emsg.messageId,
+          attachments: steerAttachments.length,
+          quotes: quotes.length,
+        });
+        return;
+      }
+    } catch (err) {
+      log.warn('intake', 'steer-failed', {
+        scope,
+        msgId: emsg.messageId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
@@ -2179,6 +2248,22 @@ function scheduleWorkingReactionCleanup(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const steerWrites = new Map<string, Promise<void>>();
+
+function enqueueSteer<T>(scope: string, task: () => Promise<T>): Promise<T> {
+  const previous = steerWrites.get(scope) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  steerWrites.set(scope, tail);
+  void tail.then(() => {
+    if (steerWrites.get(scope) === tail) steerWrites.delete(scope);
+  });
+  return run;
 }
 
 export function buildPrompt(

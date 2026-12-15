@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions, AgentSteerOptions } from '../agent/types';
 import type { CallbackRegistryStore, CallbackRunContext } from '../card/callback-registry';
 import type { TerminalActionDeclaration } from '../card/terminal-actions';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
@@ -244,6 +244,18 @@ export class RunExecutor {
     const managedRun = new Proxy(run, {
       get: (_target, key) => {
         if (key === 'stop') return stop;
+        if (key === 'steer') {
+          return run.steer
+            ? async (prompt: string, opts?: AgentSteerOptions): Promise<boolean> => {
+                if (stopRequested || cleaned) return false;
+                const active = run;
+                if (!active.steer) return false;
+                const accepted = await active.steer(prompt, opts);
+                if (accepted) armProgress();
+                return accepted;
+              }
+            : undefined;
+        }
         const value = Reflect.get(run, key, run);
         return typeof value === 'function' ? value.bind(run) : value;
       },

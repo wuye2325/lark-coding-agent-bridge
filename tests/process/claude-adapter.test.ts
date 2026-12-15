@@ -44,11 +44,13 @@ describe('ClaudeAdapter process contract', () => {
 
     expect(await realpath(record.cwd)).toBe(await realpath(fake.dir));
     expect(record.env.LARK_CHANNEL).toBe('1');
-    // The prompt goes via stdin, and the bridge system prompt via a temp file,
+    // The prompt goes via stdin as stream-json, and the bridge system prompt via a temp file,
     // so neither ever touches argv (which cmd.exe would mangle on Windows).
-    expect(record.stdin).toBe('hello');
-    expect(record.argv.slice(0, 7)).toEqual([
+    expect(parseStreamJsonUserText(record.stdin)).toBe('hello');
+    expect(record.argv.slice(0, 9)).toEqual([
       '-p',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -86,7 +88,7 @@ describe('ClaudeAdapter process contract', () => {
     ]);
     const record = await readRecord(fake.recordPath);
 
-    expect(record.stdin).toBe('/implement 修复登录问题');
+    expect(parseStreamJsonUserText(record.stdin)).toBe('/implement 修复登录问题');
     expect(record.systemPrompt).toContain('lark-channel-bridge 运行约定');
     expect(record.systemPrompt).toContain('## 飞书会话上下文');
     expect(record.systemPrompt).toContain('oc_slash');
@@ -116,7 +118,7 @@ describe('ClaudeAdapter process contract', () => {
     const systemPrompt = record.systemPrompt ?? '';
     const topicJson = systemPrompt.match(/<topic_context>\n([\s\S]*?)\n<\/topic_context>/)?.[1];
 
-    expect(record.stdin).toBe('/implement 修复登录问题');
+    expect(parseStreamJsonUserText(record.stdin)).toBe('/implement 修复登录问题');
     expect(systemPrompt.endsWith(bundle.appendSystemPrompt ?? '')).toBe(true);
     expect(JSON.parse(topicJson ?? 'null')).toEqual(topicContext);
     expect(record.argv).not.toContain(bundle.appendSystemPrompt);
@@ -189,7 +191,7 @@ describe('ClaudeAdapter process contract', () => {
       '--effort',
       'max',
     ]);
-    expect(record.stdin).toBe('continue');
+    expect(parseStreamJsonUserText(record.stdin)).toBe('continue');
   });
 
   it('injects the active bridge profile env into spawned runs', async () => {
@@ -251,7 +253,7 @@ describe('ClaudeAdapter process contract', () => {
     const record = await readRecord(fake.recordPath);
 
     expect(record.argv.slice(-4)).toEqual(['--resume', 'sess-old', '--model', 'sonnet']);
-    expect(record.argv[5]).toBe('bypassPermissions');
+    expect(record.argv[7]).toBe('bypassPermissions');
   });
 
   it('includes stderr when the process exits non-zero', async () => {
@@ -399,8 +401,10 @@ async function createFakeClaude(options: {
       'const spIdx = argv.indexOf("--append-system-prompt-file");',
       'const systemPrompt = spIdx !== -1 ? readFileSync(argv[spIdx + 1], "utf8") : null;',
       'let stdin = "";',
-      'process.stdin.on("data", (c) => { stdin += c; });',
-      'process.stdin.on("end", () => {',
+      'let handled = false;',
+      'const finish = () => {',
+      '  if (handled) return;',
+      '  handled = true;',
       `  writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({`,
       '    argv,',
       '    stdin,',
@@ -420,7 +424,12 @@ async function createFakeClaude(options: {
       options.descendant ? `  const descendant = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: ['ignore', 1, 2] }); descendant.unref();` : '',
       options.stderr ? `  process.stderr.write(${JSON.stringify(options.stderr)});` : '',
       `  setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,
+      '};',
+      'process.stdin.on("data", (c) => {',
+      '  stdin += c;',
+      '  if (stdin.includes("\\n")) finish();',
       '});',
+      'process.stdin.on("end", finish);',
     ].filter(Boolean).join('\n'),
     'utf8',
   );
@@ -454,4 +463,15 @@ async function readRecord(path: string): Promise<{
       LARKSUITE_CLI_CONFIG_DIR?: string;
     };
   };
+}
+
+function parseStreamJsonUserText(rawStdin: string): string {
+  const firstLine = rawStdin.trim().split('\n')[0] ?? '';
+  const parsed = JSON.parse(firstLine) as {
+    type?: string;
+    message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
+  };
+  expect(parsed.type).toBe('user');
+  expect(parsed.message?.role).toBe('user');
+  return parsed.message?.content?.[0]?.text ?? '';
 }

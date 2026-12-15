@@ -67,9 +67,24 @@ export interface AgentRunOptions {
   appendSystemPrompt?: string;
 }
 
+export interface AgentSteerOptions {
+  /**
+   * Local image paths to send alongside the steering text. Adapters that can
+   * only inject text ignore this; the prompt already carries attachment paths.
+   */
+  images?: readonly string[];
+}
+
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
+  /**
+   * Inject a follow-up user message into an already-running turn.
+   * Returns true if the adapter accepted and delivered the message, or false
+   * if the turn has already finished/stopped or steering is unsupported
+   * (caller should fall back to queueing).
+   */
+  steer?(prompt: string, opts?: AgentSteerOptions): boolean | Promise<boolean>;
   stop(): Promise<void>;
   /** 强制停止并关闭管道，用于停止后事件流仍未收尾的兜底。 */
   destroy?(): void;
