@@ -84,6 +84,7 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -211,6 +212,7 @@ describe('markdown stream startup failures', () => {
   });
 
   it('logs stream failures that arrive after terminal grace expires', async () => {
+    vi.stubEnv('LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS', '40');
     const streamFailure = deferred<void>();
     let streamProducerStarted = false;
     const h = await createHarness({
@@ -238,15 +240,21 @@ describe('markdown stream startup failures', () => {
         await streamFailure.promise;
       },
     });
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
     const fail = vi.spyOn(log, 'fail').mockImplementation(() => {});
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_first', 'first'));
     await waitFor(() => streamProducerStarted);
-    await waitFor(
-      () => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0,
-      4500,
-    );
+    await waitFor(() => h.channel.sent.length === 1);
+    expect(
+      warn.mock.calls.some(
+        (call) =>
+          call[0] === 'stream' &&
+          call[1] === 'terminal-grace-expired' &&
+          (call[2] as { graceMs?: number } | undefined)?.graceMs === 40,
+      ),
+    ).toBe(true);
 
     await h.channel.handlers.message?.(message('om_second', 'second'));
     await waitFor(() => h.agent.runOptions.length === 2);
@@ -261,6 +269,66 @@ describe('markdown stream startup failures', () => {
         (call[2] as { step?: string } | undefined)?.step === 'stream-terminal-late',
       ),
     );
+  }, 10_000);
+
+  it('falls back to a final card reply when a Claude card progress stream hangs past grace', async () => {
+    vi.stubEnv('LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS', '40');
+    const streamFailure = deferred<void>();
+    let streamProducerStarted = false;
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [
+        [
+          { type: 'text', delta: 'progress update' },
+          {
+            type: 'error',
+            message: 'claude exited with code 1',
+            terminationReason: 'failed',
+          },
+        ],
+      ],
+      stream: async (_chatId, input) => {
+        const producer = (input as {
+          card?: { producer?: (ctrl: { update(next: object): Promise<void> }) => Promise<void> };
+        }).card?.producer;
+        if (producer) {
+          streamProducerStarted = true;
+          void producer({ update: vi.fn(async () => {}) });
+        }
+        await streamFailure.promise;
+      },
+    });
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const fail = vi.spyOn(log, 'fail').mockImplementation(() => {});
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_card_hang', 'first'));
+    await waitFor(() => streamProducerStarted);
+    await waitFor(() => h.channel.sent.length === 1);
+
+    expect(lastCard(h.channel)).toContain('progress update');
+    expect(lastCard(h.channel)).toContain('Agent 运行失败');
+    expect(
+      warn.mock.calls.some(
+        (call) =>
+          call[0] === 'stream' &&
+          call[1] === 'terminal-grace-expired' &&
+          (call[2] as { graceMs?: number } | undefined)?.graceMs === 40,
+      ),
+    ).toBe(true);
+
+    streamFailure.reject(new Error('late card stream failed'));
+    await waitFor(() =>
+      fail.mock.calls.some(
+        (call) =>
+          call[0] === 'stream' &&
+          call[1] instanceof Error &&
+          call[1].message === 'late card stream failed' &&
+          (call[2] as { step?: string } | undefined)?.step === 'stream-terminal-late',
+      ),
+    );
+    expect(h.channel.sent).toHaveLength(1);
   }, 10_000);
 
   it('Codex 中间文本被省略，最终答复单独发送', async () => {
@@ -529,7 +597,7 @@ describe('markdown stream startup failures', () => {
           call[0] === 'stream' &&
           call[1] instanceof Error &&
           call[1].message === 'progress stream failed' &&
-          (call[2] as { step?: string } | undefined)?.step === 'progress-stream',
+          (call[2] as { step?: string } | undefined)?.step === 'stream',
       ),
     ).toBe(true);
   });
