@@ -53,6 +53,19 @@ export function accessPolicyDigest(access: ProfileConfig['access']): string {
   });
 }
 
+/**
+ * Scope-aware access digest for session catalog continuity.
+ * Unlike `accessPolicyDigest`, this excludes `allowedChats` so that
+ * adding/removing other unrelated groups does not break existing sessions.
+ */
+export function scopeAwareAccessDigest(access: ProfileConfig['access']): string {
+  return digestCanonical({
+    admins: [...access.admins].sort(),
+    allowedUsers: [...access.allowedUsers].sort(),
+    requireMentionInGroup: access.requireMentionInGroup,
+  });
+}
+
 export function resourceScopeDigest(input: ResourceScopeDigestInput): string {
   return digestCanonical({
     source: input.source,

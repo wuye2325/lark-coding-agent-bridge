@@ -48,6 +48,8 @@ const DEFAULT_MAX_ENTRIES_PER_PROFILE = 1000;
 const KEY_SEPARATOR = '\x1f';
 
 export function sessionCatalogKey(input: SessionCatalogIdentity): string {
+  // policyFingerprint 通过 scopeAwareAccessDigest 排除了 allowedChats：
+  // 首次升级切换指纹形态时，旧记录不会命中 activeFor，下一条消息新开一次会话后即自愈。
   return [
     input.scopeId,
     input.agentId,
