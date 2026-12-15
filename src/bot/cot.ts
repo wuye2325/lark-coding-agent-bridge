@@ -220,10 +220,12 @@ export class CotPublisher {
       this.timer = undefined;
     }
     await this.flush();
-    if (this.disabled || !this.ref) return;
+    if (!this.ref) return;
+    // 更新失败后不再追加事件，但已有 CoT 气泡仍需收尾，避免一直处于加载态。
+    const completionReason = this.disabled ? 'error' : reason;
     try {
-      await this.client.complete(this.ref, reason);
-      log.info('cot', 'completed', { cotId: this.ref.cotId, reason });
+      await this.client.complete(this.ref, completionReason);
+      log.info('cot', 'completed', { cotId: this.ref.cotId, reason: completionReason });
     } catch (err) {
       log.warn('cot', 'complete-failed', { err: err instanceof Error ? err.message : String(err) });
     }
