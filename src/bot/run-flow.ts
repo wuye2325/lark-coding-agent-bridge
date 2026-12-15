@@ -2,6 +2,7 @@ import { log } from '../core/logger';
 import { getRunNoProgressTimeoutMs } from '../config/schema';
 import type { AgentCapability } from '../agent/capability';
 import { resolveModelArg, resolveReasoningEffort } from '../agent/models';
+import { resolveAvailableModels } from '../agent/claude-models';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -176,6 +177,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       model: resolveModelArg(
         input.profileConfig.agentKind,
         input.profileConfig.preferences.model,
+        resolveAvailableModels(input.profileConfig.agentKind),
       ),
       reasoningEffort: resolveReasoningEffort(
         input.profileConfig.agentKind,

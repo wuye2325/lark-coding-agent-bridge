@@ -11,6 +11,7 @@ import {
   normalizeReasoningEffort,
   supportedModels,
 } from '../agent/models';
+import { resolveAvailableModels } from '../agent/claude-models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -1885,15 +1886,19 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   // alive so we don't advertise a stale address.
   const sidecar = await readUiSidecar(commandProfilePaths(ctx).hostUiFile).catch(() => undefined);
   const consoleUrl = sidecar && isAlive(sidecar.pid) ? sidecar.url : undefined;
+  const agentKind = ctx.controls.profileConfig.agentKind;
+  const models = resolveAvailableModels(agentKind);
   const card = configFormCard({
-    agentKind: ctx.controls.profileConfig.agentKind,
+    agentKind,
     mode: ctx.controls.profileConfig.mode,
     model: normalizeModelSelection(
-      ctx.controls.profileConfig.agentKind,
+      agentKind,
       ctx.controls.cfg.preferences?.model,
+      models,
     ),
+    models,
     reasoningEffort: normalizeReasoningEffort(
-      ctx.controls.profileConfig.agentKind,
+      agentKind,
       ctx.controls.cfg.preferences?.reasoningEffort,
     ),
     messageReply: getMessageReplyMode(ctx.controls.cfg),
@@ -1960,19 +1965,19 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   // selection. Store `undefined` for the "default" sentinel to keep config
   // tidy (resolveModelArg treats both the same way).
   const agentKind = ctx.controls.profileConfig.agentKind;
+  const models = resolveAvailableModels(agentKind);
   const rawModel = String(fv.model ?? '').trim();
-  const modelValid = rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel);
+  const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
-    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
+    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model, models);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
-  // Parse the reasoning-effort picker (codex profiles only). Unexpected /
+  // Parse the reasoning-effort picker (both Claude and Codex). Unexpected /
   // empty values keep the current selection. Store `undefined` for the
   // "default" sentinel to keep config tidy (resolveReasoningEffort treats
   // both the same way).
   const rawEffort = String(fv.reasoning_effort ?? '').trim();
   const effortValid =
-    agentKind === 'codex' &&
     rawEffort !== '' &&
     CODEX_REASONING_LEVELS.some((l) => l.value === rawEffort);
   const reasoningEffortSelection = effortValid
@@ -2139,6 +2144,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         agentKind,
         mode,
         model: modelSelection,
+        models,
         reasoningEffort: reasoningEffortSelection,
         messageReply,
         showToolCalls,

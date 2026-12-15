@@ -168,6 +168,30 @@ describe('ClaudeAdapter process contract', () => {
     expect(error).not.toHaveProperty('missingSessionId');
   });
 
+  it('passes --effort on resumed Claude runs when reasoningEffort is set', async () => {
+    const fake = await createFakeClaude({ lines: [{ type: 'result', session_id: 'sess-effort' }] });
+    cleanup.push(fake.dir);
+    const run = new ClaudeAdapter({ binary: fake.path }).run({
+      runId: 'run-effort',
+      prompt: 'continue',
+      cwd: fake.dir,
+      sessionId: 'sess-existing',
+      model: 'group/smart-split:max[1m]',
+      reasoningEffort: 'max',
+    });
+    await collect(run.events);
+    const record = await readRecord(fake.recordPath);
+    expect(record.argv.slice(-6)).toEqual([
+      '--resume',
+      'sess-existing',
+      '--model',
+      'group/smart-split:max[1m]',
+      '--effort',
+      'max',
+    ]);
+    expect(record.stdin).toBe('continue');
+  });
+
   it('injects the active bridge profile env into spawned runs', async () => {
     const fake = await createFakeClaude({
       lines: [{ type: 'result', session_id: 'sess-profile' }],

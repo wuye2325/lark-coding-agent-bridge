@@ -7,6 +7,7 @@ import { createLarkChannel } from '@larksuite/channel';
 import { basename, dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
+import { resolveAvailableModels } from '../agent/claude-models';
 import {
   buildAgentPrompt,
   buildSlashCommandPrompt,
@@ -1118,9 +1119,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   try {
   const agentKind = controls.profileConfig.agentKind;
+  const availableModels = resolveAvailableModels(agentKind);
   const modelPref = controls.profileConfig.preferences.model;
-  const modelSelection = normalizeModelSelection(agentKind, modelPref);
-  const requestedModel = resolveModelArg(agentKind, modelPref);
+  const modelSelection = normalizeModelSelection(agentKind, modelPref, availableModels);
+  const requestedModel = resolveModelArg(agentKind, modelPref, availableModels);
   const cotMessages = getCotMessages(controls.cfg);
   const cotEnabled = cotMessages !== 'off' && !openingNewGroupTopic;
   if (cotMessages !== 'off' && openingNewGroupTopic) {
@@ -1151,7 +1153,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const extraInstructions = [
     ...(modelSwitched
       ? [
-          `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
+          `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref, availableModels)}」。` +
             '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
         ]
       : []),

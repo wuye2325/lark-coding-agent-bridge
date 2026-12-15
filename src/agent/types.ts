@@ -42,8 +42,8 @@ export interface AgentRunOptions {
   threadId?: string;
   model?: string;
   /**
-   * Codex reasoning-effort override (low/medium/high/xhigh/max), forwarded
-   * via `-c model_reasoning_effort=...`. Claude adapters ignore it.
+   * Reasoning-effort override (low/medium/high/xhigh/max), forwarded via
+   * `--effort <level>` for Claude Code or `-c model_reasoning_effort=...` for Codex.
    */
   reasoningEffort?: string;
   images?: readonly string[];

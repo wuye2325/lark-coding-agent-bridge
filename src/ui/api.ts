@@ -42,7 +42,8 @@ import {
   type ProfileAccess,
   type ProfileMode,
 } from '../config/profile-schema';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
+import { DEFAULT_MODEL, normalizeModelSelection } from '../agent/models';
+import { resolveAvailableModels } from '../agent/claude-models';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import type { UiRuntime } from './types';
@@ -80,13 +81,14 @@ export interface ConfigView {
 
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
+  const models = resolveAvailableModels(agentKind);
   const ms = getRunIdleTimeoutMs(state.cfg);
   return {
     profile: state.profile,
     agentKind,
     mode: state.profileConfig.mode,
-    model: normalizeModelSelection(agentKind, state.cfg.preferences?.model),
-    models: supportedModels(agentKind),
+    model: normalizeModelSelection(agentKind, state.cfg.preferences?.model, models),
+    models,
     messageReply: getMessageReplyMode(state.cfg),
     showToolCalls: getShowToolCalls(state.cfg),
     cotMessages: getCotMessages(state.cfg),
@@ -215,11 +217,12 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       ? fv.larkCliIdentity
       : state.profileConfig.larkCli.identityPreset;
 
+  const models = resolveAvailableModels(agentKind);
   const rawModel = typeof fv.model === 'string' ? fv.model : '';
-  const modelValid = rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel);
+  const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
-    : normalizeModelSelection(agentKind, state.cfg.preferences?.model);
+    : normalizeModelSelection(agentKind, state.cfg.preferences?.model, models);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
 
   const messageReply: MessageReplyMode =

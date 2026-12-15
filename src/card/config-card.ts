@@ -1,4 +1,10 @@
-import { CODEX_REASONING_LEVELS, modelLabel, reasoningLevelLabel, supportedModels } from '../agent/models';
+import {
+  modelLabel,
+  REASONING_EFFORT_LEVELS,
+  reasoningLevelLabel,
+  supportedModels,
+  type ModelOption,
+} from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
 import type { CotMessagesMode, MessageReplyMode } from '../config/schema';
@@ -16,11 +22,12 @@ export interface ConfigFormOpts {
   agentKind: AgentKind;
   /** Deployment mode: 'personal' (default) or 'team'. */
   mode: ProfileMode;
-  /** Current model selection (a value from {@link supportedModels}). */
+  /** Current model selection (a value from {@link models} or {@link supportedModels}). */
   model: string;
+  /** Optional runtime model options (e.g. dynamically discovered Claude mapped models). */
+  models?: readonly ModelOption[];
   /**
-   * Current reasoning-effort selection for codex profiles (a value from
-   * {@link CODEX_REASONING_LEVELS}); ignored for claude.
+   * Current reasoning-effort selection (a value from {@link REASONING_EFFORT_LEVELS}).
    */
   reasoningEffort: string;
   messageReply: MessageReplyMode;
@@ -157,6 +164,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
+  const modelOptions = opts.models ?? supportedModels(opts.agentKind);
   const modelField = [
     {
       tag: 'markdown',
@@ -168,7 +176,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
       tag: 'select_static',
       name: 'model',
       initial_option: opts.model,
-      options: supportedModels(opts.agentKind).map((m) => ({
+      options: modelOptions.map((m) => ({
         text: { tag: 'plain_text', content: m.label },
         value: m.value,
       })),
@@ -180,13 +188,15 @@ export function configFormCard(opts: ConfigFormOpts): object {
       tag: 'markdown',
       content:
         '**思考程度（reasoning effort）**\n' +
-        '_仅 Codex 生效；「跟随默认」由 codex 配置决定_',
+        (opts.agentKind === 'claude'
+          ? '_通过 Claude Code --effort 传入；「跟随默认」由 CLI/配置决定_'
+          : '_通过 Codex reasoning effort 传入；「跟随默认」由 codex 配置决定_'),
     },
     {
       tag: 'select_static',
       name: 'reasoning_effort',
       initial_option: opts.reasoningEffort,
-      options: CODEX_REASONING_LEVELS.map((l) => ({
+      options: REASONING_EFFORT_LEVELS.map((l) => ({
         text: { tag: 'plain_text', content: l.label },
         value: l.value,
       })),
@@ -376,9 +386,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
         elements: [
           bisectRow(deployModeField, larkCliIdentityField),
           HR,
-          ...(opts.agentKind === 'codex'
-            ? [bisectRow(modelField, reasoningEffortField)]
-            : modelField),
+          bisectRow(modelField, reasoningEffortField),
           HR,
           bisectRow(messageReplyField, cotMessagesField),
           bisectRow(showToolCallsField, terminalActionsField),
@@ -404,10 +412,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
   const summarize = (list: string[]): string =>
     list.length === 0 ? '_(空)_' : `${list.length} 项`;
   const cotLabel = cotMessagesLabel(opts.cotMessages);
-  const effortLine =
-    opts.agentKind === 'codex'
-      ? `**思考程度**:\`${reasoningLevelLabel(opts.agentKind, opts.reasoningEffort)}\`\n`
-      : '';
+  const effortLine = `**思考程度**:\`${reasoningLevelLabel(opts.agentKind, opts.reasoningEffort)}\`\n`;
   return {
     schema: '2.0',
     config: { summary: { content: '偏好已保存' } },
@@ -421,7 +426,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
         tag: 'markdown',
         content:
           `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
-          `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n` +
+          `**模型**:\`${modelLabel(opts.agentKind, opts.model, opts.models)}\`\n` +
           effortLine +
           `**消息回复方式**:${replyLabel}\n` +
           `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +

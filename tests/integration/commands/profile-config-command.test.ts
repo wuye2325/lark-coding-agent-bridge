@@ -163,6 +163,29 @@ describe('profile-aware account and config commands', () => {
     expect(cleared.profiles.claude?.preferences.model).toBeUndefined();
   });
 
+  it('persists and clears reasoning_effort for a Claude profile', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness();
+
+    await h.command('/config submit', {
+      reasoning_effort: 'max',
+      message_reply: 'text',
+    });
+    const withEffort = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.reasoningEffort === 'max',
+    );
+    expect(withEffort.profiles.claude?.preferences.reasoningEffort).toBe('max');
+
+    await h.command('/config submit', {
+      reasoning_effort: 'default',
+      message_reply: 'text',
+    });
+    const cleared = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.reasoningEffort === undefined,
+    );
+    expect(cleared.profiles.claude?.preferences.reasoningEffort).toBeUndefined();
+  });
+
   it('shows and saves GPT-6.1 Terra for a Codex profile', async () => {
     vi.useFakeTimers();
     const h = await createHarness({ profile: 'codex-dev' });

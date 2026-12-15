@@ -53,9 +53,24 @@ describe('agent model catalog', () => {
     expect(modelLabel('claude', 'claude-opus-4-8')).toBe('Opus 4.8（最新）');
     expect(modelLabel('claude', DEFAULT_MODEL)).toContain('跟随默认');
   });
+  it('supports custom runtime catalogs for model normalization, arg resolution, and labels', () => {
+    const customCatalog = [
+      { value: DEFAULT_MODEL, label: '跟随默认（group/smart-split[1m]）' },
+      { value: 'group/smart-split:max[1m]', label: 'Opus 映射 · group/smart-split:max[1m]' },
+    ];
+    expect(normalizeModelSelection('claude', 'group/smart-split:max[1m]', customCatalog)).toBe(
+      'group/smart-split:max[1m]',
+    );
+    expect(resolveModelArg('claude', 'group/smart-split:max[1m]', customCatalog)).toBe(
+      'group/smart-split:max[1m]',
+    );
+    expect(modelLabel('claude', 'group/smart-split:max[1m]', customCatalog)).toBe(
+      'Opus 映射 · group/smart-split:max[1m]',
+    );
+  });
 });
 
-describe('codex reasoning effort catalog', () => {
+describe('reasoning effort catalog', () => {
   it('offers the default sentinel plus the five shared levels, without ultra', () => {
     expect(CODEX_REASONING_LEVELS[0]?.value).toBe(DEFAULT_MODEL);
     expect(CODEX_REASONING_LEVELS.map((l) => l.value)).toEqual([
@@ -68,23 +83,27 @@ describe('codex reasoning effort catalog', () => {
     ]);
   });
 
-  it('coerces unknown / non-codex effort values back to the default', () => {
+  it('accepts valid effort values for both Claude and Codex and coerces unknown values back to default', () => {
     expect(normalizeReasoningEffort('codex', 'xhigh')).toBe('xhigh');
+    expect(normalizeReasoningEffort('claude', 'high')).toBe('high');
+    expect(normalizeReasoningEffort('claude', 'max')).toBe('max');
     // `ultra` is model-specific and intentionally not offered.
     expect(normalizeReasoningEffort('codex', 'ultra')).toBe(DEFAULT_MODEL);
     expect(normalizeReasoningEffort('codex', undefined)).toBe(DEFAULT_MODEL);
-    expect(normalizeReasoningEffort('claude', 'high')).toBe(DEFAULT_MODEL);
+    expect(normalizeReasoningEffort('claude', 'invalid')).toBe(DEFAULT_MODEL);
   });
 
-  it('resolves the -c override value, omitting it for the default', () => {
+  it('resolves the effort override value for both Claude and Codex, omitting it for default', () => {
     expect(resolveReasoningEffort('codex', 'high')).toBe('high');
+    expect(resolveReasoningEffort('claude', 'high')).toBe('high');
     expect(resolveReasoningEffort('codex', DEFAULT_MODEL)).toBeUndefined();
     expect(resolveReasoningEffort('codex', undefined)).toBeUndefined();
-    expect(resolveReasoningEffort('claude', 'high')).toBeUndefined();
+    expect(resolveReasoningEffort('claude', DEFAULT_MODEL)).toBeUndefined();
   });
 
   it('labels a stored effort using the picker option text', () => {
     expect(reasoningLevelLabel('codex', 'xhigh')).toBe('超高（xhigh）');
+    expect(reasoningLevelLabel('claude', 'max')).toBe('最高（max）');
     expect(reasoningLevelLabel('codex', DEFAULT_MODEL)).toContain('跟随默认');
   });
 });

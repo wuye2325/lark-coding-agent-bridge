@@ -68,9 +68,10 @@ export function isDefaultModel(value: string | undefined): boolean {
 export function normalizeModelSelection(
   agentKind: AgentKind,
   value: string | undefined,
+  catalog: readonly ModelOption[] = supportedModels(agentKind),
 ): string {
   if (isDefaultModel(value)) return DEFAULT_MODEL;
-  return supportedModels(agentKind).some((m) => m.value === value)
+  return catalog.some((m) => m.value === value)
     ? (value as string)
     : DEFAULT_MODEL;
 }
@@ -82,25 +83,29 @@ export function normalizeModelSelection(
 export function resolveModelArg(
   agentKind: AgentKind,
   value: string | undefined,
+  catalog: readonly ModelOption[] = supportedModels(agentKind),
 ): string | undefined {
-  const normalized = normalizeModelSelection(agentKind, value);
+  const normalized = normalizeModelSelection(agentKind, value, catalog);
   return normalized === DEFAULT_MODEL ? undefined : normalized;
 }
 
 /** Picker label for a stored value, for display in the saved-config card. */
-export function modelLabel(agentKind: AgentKind, value: string | undefined): string {
-  const normalized = normalizeModelSelection(agentKind, value);
-  return supportedModels(agentKind).find((m) => m.value === normalized)?.label ?? normalized;
+export function modelLabel(
+  agentKind: AgentKind,
+  value: string | undefined,
+  catalog: readonly ModelOption[] = supportedModels(agentKind),
+): string {
+  const normalized = normalizeModelSelection(agentKind, value, catalog);
+  return catalog.find((m) => m.value === normalized)?.label ?? normalized;
 }
 
 /**
- * Codex reasoning-effort levels for the `/config` picker, forwarded as
- * `codex exec -c model_reasoning_effort="<level>"`. Only levels shared by
- * every catalog model are offered (`ultra` is model-specific, so it is
- * omitted); `DEFAULT_MODEL` means "don't override" so the user's Codex
- * config decides.
+ * Reasoning-effort levels for the `/config` picker, forwarded as:
+ * - Claude Code: `--effort <level>`
+ * - Codex: `-c model_reasoning_effort="<level>"`
+ * `DEFAULT_MODEL` means "don't override" so the CLI / user config decides.
  */
-export const CODEX_REASONING_LEVELS: ModelOption[] = [
+export const REASONING_EFFORT_LEVELS: ModelOption[] = [
   { value: DEFAULT_MODEL, label: '跟随默认（不指定）' },
   { value: 'low', label: '低（low）' },
   { value: 'medium', label: '中（medium）' },
@@ -109,25 +114,26 @@ export const CODEX_REASONING_LEVELS: ModelOption[] = [
   { value: 'max', label: '最高（max）' },
 ];
 
+/** Backward-compatible alias for {@link REASONING_EFFORT_LEVELS}. */
+export const CODEX_REASONING_LEVELS: ModelOption[] = REASONING_EFFORT_LEVELS;
+
 /**
  * Coerce a stored reasoning effort into a value guaranteed to be one of the
  * picker options (same `select_static` exact-match constraint as models).
- * Claude profiles and unknown values fall back to {@link DEFAULT_MODEL}.
  */
 export function normalizeReasoningEffort(
-  agentKind: AgentKind,
+  _agentKind: AgentKind,
   value: string | undefined,
 ): string {
-  if (agentKind !== 'codex' || isDefaultModel(value)) return DEFAULT_MODEL;
-  return CODEX_REASONING_LEVELS.some((l) => l.value === value)
+  if (isDefaultModel(value)) return DEFAULT_MODEL;
+  return REASONING_EFFORT_LEVELS.some((l) => l.value === value)
     ? (value as string)
     : DEFAULT_MODEL;
 }
 
 /**
- * Resolve the concrete effort level to hand Codex as a
- * `-c model_reasoning_effort=...` override, or `undefined` to omit it (Codex
- * then uses its own config). Claude profiles always resolve to `undefined`.
+ * Resolve the concrete effort level to hand the agent (`--effort` for Claude,
+ * `-c model_reasoning_effort=...` for Codex), or `undefined` to omit it.
  */
 export function resolveReasoningEffort(
   agentKind: AgentKind,
@@ -140,5 +146,5 @@ export function resolveReasoningEffort(
 /** Picker label for a stored effort, for display in the saved-config card. */
 export function reasoningLevelLabel(agentKind: AgentKind, value: string | undefined): string {
   const normalized = normalizeReasoningEffort(agentKind, value);
-  return CODEX_REASONING_LEVELS.find((l) => l.value === normalized)?.label ?? normalized;
+  return REASONING_EFFORT_LEVELS.find((l) => l.value === normalized)?.label ?? normalized;
 }

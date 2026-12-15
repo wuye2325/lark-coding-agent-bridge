@@ -42,23 +42,39 @@ describe('configFormCard console URL', () => {
 });
 
 describe('configFormCard reasoning effort picker', () => {
-  it('shows the effort picker for codex profiles only', () => {
+  it('shows the effort picker for both codex and claude profiles', () => {
     const codex = configFormCard({ ...base, agentKind: 'codex', reasoningEffort: 'xhigh' });
     expect(JSON.stringify(codex)).toContain('reasoning_effort');
     expect(JSON.stringify(codex)).toContain('超高（xhigh）');
-    const claude = configFormCard({ ...base, agentKind: 'claude' });
-    expect(JSON.stringify(claude)).not.toContain('reasoning_effort');
+    const claude = configFormCard({ ...base, agentKind: 'claude', reasoningEffort: 'max' });
+    expect(JSON.stringify(claude)).toContain('reasoning_effort');
+    expect(JSON.stringify(claude)).toContain('最高（max）');
+    expect(JSON.stringify(configSavedCard({ ...base, agentKind: 'claude', reasoningEffort: 'max' }))).toContain(
+      '**思考程度**:`最高（max）`',
+    );
   });
 });
 
 describe('configFormCard model picker', () => {
-  it('shows GPT-6.1 Terra for Codex profiles', () => {
+  it('shows GPT-6.1 Terra for Codex profiles and supports custom dynamic models for Claude', () => {
     const codex = JSON.stringify(configFormCard({ ...base, agentKind: 'codex' }));
     expect(codex).toContain('GPT-6.1 Terra');
     expect(codex).toContain('gpt-6.1-terra');
 
     const claude = JSON.stringify(configFormCard(base));
     expect(claude).not.toContain('gpt-6.1-terra');
+
+    const customModels = [
+      { value: 'default', label: '跟随默认（group/smart-split[1m]）' },
+      { value: 'group/smart-split:max[1m]', label: 'Opus 映射 · group/smart-split:max[1m]' },
+    ];
+    const dynamicForm = JSON.stringify(
+      configFormCard({ ...base, model: 'group/smart-split:max[1m]', models: customModels }),
+    );
+    expect(dynamicForm).toContain('Opus 映射 · group/smart-split:max[1m]');
+    expect(
+      JSON.stringify(configSavedCard({ ...base, model: 'group/smart-split:max[1m]', models: customModels })),
+    ).toContain('Opus 映射 · group/smart-split:max[1m]');
   });
 });
 

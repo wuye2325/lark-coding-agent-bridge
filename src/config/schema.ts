@@ -115,10 +115,10 @@ export interface AppPreferences {
    */
   model?: string;
   /**
-   * Codex reasoning-effort override (a value from `CODEX_REASONING_LEVELS` in
-   * `agent/models.ts`), forwarded as `-c model_reasoning_effort="<level>"`.
-   * `undefined` or the `'default'` sentinel means "don't override" so the
-   * user's Codex config decides. Codex profiles only.
+   * Reasoning-effort override (a value from `REASONING_EFFORT_LEVELS` in
+   * `agent/models.ts`), forwarded as `--effort <level>` for Claude Code or
+   * `-c model_reasoning_effort="<level>"` for Codex. `undefined` or the
+   * `'default'` sentinel means "don't override" so the CLI/user config decides.
    */
   reasoningEffort?: string;
   /**
