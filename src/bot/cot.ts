@@ -10,8 +10,17 @@ const ENDPOINTS: Record<TenantBrand, string> = {
 };
 
 const COT_UPDATE_THROTTLE_MS = 600;
-const COT_TOOL_OUTPUT_MAX = 1200;
-const COT_TEXT_MAX = 1200;
+const COT_TOOL_OUTPUT_MAX_BYTES = 2400;
+const COT_TEXT_MAX_BYTES = 2400;
+const COT_TOOL_ARGS_MAX_BYTES = 1200;
+const COT_TOOL_ARG_FIELD_SUMMARY_BYTES = 200;
+const COT_INPUT_PREVIEW_MAX_BYTES = 800;
+const COT_ERROR_MAX_BYTES = 1200;
+// Feishu message_cot AppendCOTEvents rejects oversized per-event `content`
+// with code=10001 ("event[N] content too long"). Keep every serialized event
+// strictly below a conservative UTF-8 byte cap.
+const COT_EVENT_CONTENT_MAX_BYTES = 3500;
+const COT_RETRY_EVENT_CONTENT_MAX_BYTES = 1024;
 // Bounds every CoT HTTP call. Without it a hung message_cot endpoint pins
 // start() — which runs before any agent event is drained and before the
 // plain-reply fallback — to undici's ~300s default.
@@ -196,7 +205,7 @@ export class CotPublisher {
     this.enqueue('RUN_STARTED', {
       threadId: this.scope,
       runId: this.runId,
-      input: { query: this.inputPreview },
+      input: { query: truncateUtf8Bytes(this.inputPreview, COT_INPUT_PREVIEW_MAX_BYTES) },
     });
     this.enqueue('STEP_STARTED', {
       stepId: `step-understand-${this.runId}`,
@@ -208,7 +217,7 @@ export class CotPublisher {
     if (this.disabled || !this.ref) return;
     this.buffer.push({
       event_type: eventType,
-      content: JSON.stringify(content),
+      content: serializeCotContent(content, COT_EVENT_CONTENT_MAX_BYTES),
       timestamp: Date.now(),
     });
     this.scheduleFlush();
@@ -221,8 +230,9 @@ export class CotPublisher {
     }
     await this.flush();
     if (!this.ref) return;
-    // 更新失败后不再追加事件，但已有 CoT 气泡仍需收尾，避免一直处于加载态。
-    const completionReason = this.disabled ? 'error' : reason;
+    // 更新失败后不再追加事件，但已有 CoT 气泡仍需收尾，避免一直处于加载态；
+    // 收尾状态保持本轮运行的真实结果，避免成功运行在飞书 CoT 中被标成「任务失败」。
+    const completionReason = reason;
     try {
       await this.client.complete(this.ref, completionReason);
       log.info('cot', 'completed', { cotId: this.ref.cotId, reason: completionReason });
@@ -249,7 +259,7 @@ export class CotPublisher {
     const buffered = this.buffer.splice(0);
     const events = this.visibleEvents(buffered);
     if (events.length === 0) return;
-    this.flushing = this.client.update(this.ref, events)
+    this.flushing = this.sendBatch(this.ref, events)
       .catch((err) => {
         this.disabled = true;
         this.degradedReason = err instanceof Error ? err.message : String(err);
@@ -260,6 +270,19 @@ export class CotPublisher {
         if (this.buffer.length > 0 && !this.disabled) this.scheduleFlush();
       });
     await this.flushing;
+  }
+
+  private async sendBatch(ref: CotRef, events: CotEvent[]): Promise<void> {
+    try {
+      await this.client.update(ref, events);
+    } catch (err) {
+      if (!isContentTooLongError(err)) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      log.warn('cot', 'update-content-too-long-retry', { err: reason, count: events.length });
+      const shrunk = shrinkBatchForRetry(events);
+      if (shrunk.length === 0) return;
+      await this.client.update(ref, shrunk);
+    }
   }
 
   private visibleEvents(buffered: CotEvent[]): CotEvent[] {
@@ -344,7 +367,7 @@ export async function consumeCotEvents(
         }
         publisher.enqueue('REASONING_MESSAGE_CONTENT', {
           messageId: reasoningMessageId,
-          delta: truncateCot(evt.delta, COT_TEXT_MAX),
+          delta: truncateUtf8Bytes(evt.delta, COT_TEXT_MAX_BYTES),
         });
         continue;
       }
@@ -369,7 +392,7 @@ export async function consumeCotEvents(
         if (detailed && evt.input !== undefined) {
           publisher.enqueue('TOOL_CALL_ARGS', {
             toolCallId,
-            delta: JSON.stringify(evt.input),
+            delta: formatCotToolArgs(evt.name, evt.input),
           });
         }
         publisher.enqueue('TOOL_CALL_END', { toolCallId });
@@ -392,7 +415,7 @@ export async function consumeCotEvents(
           toolCallId: evt.id,
           role: 'tool',
           content: detailed
-            ? truncateCot(evt.output ?? '', COT_TOOL_OUTPUT_MAX)
+            ? truncateUtf8Bytes(evt.output ?? '', COT_TOOL_OUTPUT_MAX_BYTES)
             : '',
         });
         toolBrief.delete(evt.id);
@@ -422,7 +445,10 @@ export async function consumeCotEvents(
         }
         finishStep();
         if (evt.type === 'error' && !interrupted) {
-          publisher.enqueue('RUN_ERROR', { message: evt.message, code: evt.terminationReason ?? 'error' });
+          publisher.enqueue('RUN_ERROR', {
+            message: truncateUtf8Bytes(evt.message, COT_ERROR_MAX_BYTES),
+            code: evt.terminationReason ?? 'error',
+          });
           await publisher.finish('error');
         } else {
           const status = evt.terminationReason === 'normal' ? 'done' : evt.terminationReason ?? 'done';
@@ -491,7 +517,7 @@ export async function consumeCotEvents(
     }
     publisher.enqueue('TEXT_MESSAGE_CONTENT', {
       messageId: textMessageId,
-      delta: truncateCot(delta, COT_TEXT_MAX),
+      delta: truncateUtf8Bytes(delta, COT_TEXT_MAX_BYTES),
     });
   }
 
@@ -534,9 +560,126 @@ function cotToolIcon(name: string): string {
   return 'default';
 }
 
-function truncateCot(value: unknown, max: number): string {
+const FILE_BODY_TOOL_NAMES = new Set(['Write', 'Edit', 'NotebookEdit']);
+const FILE_BODY_ARG_KEYS = new Set(['content', 'old_string', 'new_string', 'new_source']);
+
+function formatCotToolArgs(toolName: string, input: unknown): string {
+  let payload = input;
+  if (FILE_BODY_TOOL_NAMES.has(toolName) && input && typeof input === 'object' && !Array.isArray(input)) {
+    const summarized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+      if (FILE_BODY_ARG_KEYS.has(key) && typeof value === 'string') {
+        const bytes = Buffer.byteLength(value, 'utf8');
+        summarized[key] = bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES
+          ? `[omitted ${bytes} bytes]`
+          : value;
+      } else {
+        summarized[key] = value;
+      }
+    }
+    payload = summarized;
+  }
+  const serialized = JSON.stringify(payload) ?? '';
+  return truncateUtf8Bytes(serialized, COT_TOOL_ARGS_MAX_BYTES);
+}
+
+function truncateUtf8Bytes(value: unknown, maxBytes: number): string {
   const text = String(value ?? '');
-  return text.length > max ? `${text.slice(0, max)}...` : text;
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffix = '...';
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (maxBytes <= suffixBytes) return suffix.slice(0, maxBytes);
+  const budget = maxBytes - suffixBytes;
+  let used = 0;
+  let out = '';
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${suffix}`;
+}
+
+function serializeCotContent(content: unknown, maxBytes: number): string {
+  const raw = JSON.stringify(content);
+  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw;
+  const trimmed = trimCotPayloadToBytes(content, maxBytes);
+  const serialized = JSON.stringify(trimmed);
+  if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) return serialized;
+  return JSON.stringify({});
+}
+
+function trimCotPayloadToBytes(content: unknown, maxBytes: number): unknown {
+  if (!content || typeof content !== 'object' || Array.isArray(content)) {
+    return typeof content === 'string' ? truncateUtf8Bytes(content, Math.max(0, maxBytes - 2)) : content;
+  }
+  const copy: Record<string, unknown> = { ...(content as Record<string, unknown>) };
+  const nestedInput = copy.input;
+  if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
+    copy.input = { ...(nestedInput as Record<string, unknown>) };
+  }
+  const fields: Array<{ get(): unknown; set(v: string): void }> = [
+    { get: () => copy.delta, set: (v) => { copy.delta = v; } },
+    { get: () => copy.content, set: (v) => { copy.content = v; } },
+    { get: () => copy.message, set: (v) => { copy.message = v; } },
+    { get: () => copy.title, set: (v) => { copy.title = v; } },
+    {
+      get: () => (copy.input && typeof copy.input === 'object' ? (copy.input as Record<string, unknown>).query : undefined),
+      set: (v) => {
+        if (copy.input && typeof copy.input === 'object') {
+          (copy.input as Record<string, unknown>).query = v;
+        }
+      },
+    },
+  ];
+  for (const field of fields) {
+    const current = field.get();
+    if (typeof current !== 'string') continue;
+    const totalBytes = Buffer.byteLength(JSON.stringify(copy), 'utf8');
+    if (totalBytes <= maxBytes) return copy;
+    let lo = 0;
+    let hi = Buffer.byteLength(current, 'utf8');
+    let best = '';
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = truncateUtf8Bytes(current, mid);
+      field.set(candidate);
+      if (Buffer.byteLength(JSON.stringify(copy), 'utf8') <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    field.set(best);
+    if (Buffer.byteLength(JSON.stringify(copy), 'utf8') <= maxBytes) return copy;
+  }
+  return copy;
+}
+
+function isContentTooLongError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /content too long/i.test(msg);
+}
+
+function shrinkBatchForRetry(events: readonly CotEvent[]): CotEvent[] {
+  const shrunk: CotEvent[] = [];
+  for (const event of events) {
+    if (event.event_type === 'TOOL_CALL_ARGS') continue;
+    let content = event.content;
+    if (Buffer.byteLength(content, 'utf8') > COT_RETRY_EVENT_CONTENT_MAX_BYTES) {
+      try {
+        const parsed = JSON.parse(content);
+        content = serializeCotContent(parsed, COT_RETRY_EVENT_CONTENT_MAX_BYTES);
+      } catch {
+        content = JSON.stringify({});
+      }
+    }
+    shrunk.push({ ...event, content });
+  }
+  return shrunk;
 }
 
 function stringValue(value: unknown): string | undefined {

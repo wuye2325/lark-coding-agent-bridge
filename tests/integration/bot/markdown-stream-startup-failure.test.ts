@@ -1418,6 +1418,59 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(cards[0]).not.toContain('CoT 更新失败时的过程文本');
   });
 
+  it('CoT 更新返回 content too long 时仍只发一次最终答案，且成功运行的 CoT 不以 reason=error 收尾', async () => {
+    const urls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      urls.push(url);
+      const method = String(init?.method ?? 'GET');
+      if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 'token', expire: 7200 }));
+      }
+      if (url.includes('/complete/')) {
+        return new Response(JSON.stringify({ code: 0 }));
+      }
+      if (method === 'POST' && url.includes('receive_id_type=chat_id')) {
+        return new Response(JSON.stringify({ code: 0, data: { cot_id: 'cot_too_long', message_id: 'om_cot_too_long' } }));
+      }
+      if (method === 'PUT' && url.includes('/open-apis/im/v1/message_cot')) {
+        return new Response(JSON.stringify({
+          code: 10001,
+          msg: 'Your request contains an invalid request parameter, ext=AppendCOTEvents: event[3] content too long',
+        }));
+      }
+      throw new Error(`unexpected COT request: ${method} ${url}`);
+    });
+    const h = await createHarness({
+      agentKind: 'codex',
+      messageReply: 'markdown',
+      showToolCalls: true,
+      cotMessages: 'detailed',
+      events: [
+        { type: 'tool_use', id: 'tool-write', name: 'Write', input: { file_path: '/tmp/a.md', content: '正文'.repeat(2000) } },
+        { type: 'tool_result', id: 'tool-write', output: 'ok', isError: false },
+        { type: 'final_text', content: '成功运行的最终答案' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_cot_too_long', 'run'));
+    await waitFor(() => h.channel.sent.length === 2);
+
+    const completeUrls = urls.filter((url) => url.includes('/complete/'));
+    expect(completeUrls).toHaveLength(1);
+    expect(completeUrls[0]).toContain('reason=done');
+    expect(completeUrls[0]).not.toContain('reason=error');
+
+    const cards = h.channel.sent.flatMap((entry) => {
+      const content = entry.content as { card?: unknown };
+      return content.card ? [JSON.stringify(content.card)] : [];
+    });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('成功运行的最终答案');
+  });
+
   it('CoT 关闭且工具隐藏时省略过程卡片并只保留最终答复', async () => {
     const progressCards: unknown[] = [];
     const h = await createHarness({

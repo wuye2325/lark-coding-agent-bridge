@@ -569,7 +569,7 @@ describe('COT event mapping', () => {
     expect(calls[0]?.body).toMatchObject({ receive_id: 'oc_chat', origin_message_id: 'om_origin' });
   });
 
-  it('closes the degraded COT bubble when the final update fails', async () => {
+  it('closes the degraded COT bubble with the run outcome when the final update fails', async () => {
     const client = new FakeCotClient();
     client.failUpdate = new Error('field validation failed');
     const publisher = new CotPublisher({
@@ -589,10 +589,32 @@ describe('COT event mapping', () => {
 
     expect(publisher.disabled).toBe(true);
     expect(publisher.degradedReason).toBe('field validation failed');
+    // 成功运行的 CoT 即使过程更新降级，也不应以 reason=error 标成「任务失败」。
+    expect(client.completed).toEqual(['done']);
+  });
+
+  it('still completes a degraded COT bubble with error when the run itself fails', async () => {
+    const client = new FakeCotClient();
+    client.failUpdate = new Error('field validation failed');
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-degraded-failed',
+      scope: 'oc_chat',
+      inputPreview: 'run',
+    });
+    await publisher.start();
+
+    await consumeCotEvents(iterate([
+      { type: 'error', message: 'agent crashed', terminationReason: 'failed' },
+    ]), publisher, { detail: 'brief' });
+
+    expect(publisher.disabled).toBe(true);
     expect(client.completed).toEqual(['error']);
   });
 
-  it('closes the COT bubble after a background update has disabled publishing', async () => {
+  it('closes the COT bubble with done after a background update has permanently disabled publishing', async () => {
     vi.useFakeTimers();
     try {
       const client = new FakeCotClient();
@@ -616,10 +638,114 @@ describe('COT event mapping', () => {
       ]), publisher, { detail: 'brief' });
 
       expect(publisher.degradedReason).toBe('content too long');
-      expect(client.completed).toEqual(['error']);
+      expect(client.completed).toEqual(['done']);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('caps UTF-8 byte length of all CoT events for large Write/Edit/Agent/Bash inputs and long user queries', async () => {
+    const client = new FakeCotClient();
+    const longChinese = '这是一段包含中文和符号"\n\\😀的超长内容，用于验证字节上限。'.repeat(200);
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-large-payloads',
+      scope: 'oc_chat',
+      inputPreview: longChinese,
+    });
+    await publisher.start();
+
+    await consumeCotEvents(iterate([
+      { type: 'thinking', delta: longChinese },
+      {
+        type: 'tool_use',
+        id: 'tool-write',
+        name: 'Write',
+        input: { file_path: '/workspace/spec.md', content: longChinese },
+      },
+      { type: 'tool_result', id: 'tool-write', output: longChinese, isError: false },
+      {
+        type: 'tool_use',
+        id: 'tool-edit',
+        name: 'Edit',
+        input: { file_path: '/workspace/spec.md', old_string: longChinese, new_string: longChinese },
+      },
+      { type: 'tool_result', id: 'tool-edit', output: 'ok', isError: false },
+      {
+        type: 'tool_use',
+        id: 'tool-agent',
+        name: 'Agent',
+        input: { prompt: longChinese, description: 'deep research' },
+      },
+      { type: 'tool_result', id: 'tool-agent', output: 'ok', isError: false },
+      {
+        type: 'tool_use',
+        id: 'tool-bash',
+        name: 'Bash',
+        input: { command: `echo "${longChinese}"` },
+      },
+      { type: 'tool_result', id: 'tool-bash', output: longChinese, isError: false },
+      { type: 'text', delta: longChinese },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    expect(publisher.disabled).toBe(false);
+    expect(client.completed).toEqual(['done']);
+    expect(client.events.length).toBeGreaterThan(0);
+    for (const evt of client.events) {
+      expect(Buffer.byteLength(evt.content, 'utf8')).toBeLessThanOrEqual(3500);
+      expect(() => JSON.parse(evt.content)).not.toThrow();
+    }
+    const writeArgs = client.events.find(
+      (evt) => evt.event_type === 'TOOL_CALL_ARGS' && JSON.parse(evt.content).toolCallId === 'tool-write',
+    );
+    expect(writeArgs).toBeDefined();
+    expect(JSON.parse(writeArgs!.content).delta).toContain('/workspace/spec.md');
+    expect(JSON.parse(writeArgs!.content).delta).toContain('omitted');
+  });
+
+  it('retries a batch with trimmed events and dropped TOOL_CALL_ARGS on content too long without disabling CoT', async () => {
+    const client = new FakeCotClient();
+    let failedOnce = false;
+    const origUpdate = client.update.bind(client);
+    const seenBatches: Array<readonly { event_type: string; content: string; timestamp: number }[]> = [];
+    client.update = async (ref, events) => {
+      seenBatches.push(events);
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error(
+          'COT API failed: code=10001 msg=Your request contains an invalid request parameter, ext=AppendCOTEvents: event[3] content too long',
+        );
+      }
+      await origUpdate(ref, events);
+    };
+
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-retry-too-long',
+      scope: 'oc_chat',
+      inputPreview: 'run',
+    });
+    await publisher.start();
+
+    await consumeCotEvents(iterate([
+      { type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'echo ok' } },
+      { type: 'tool_result', id: 'tool-1', output: '输出内容'.repeat(600), isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    expect(publisher.disabled).toBe(false);
+    expect(publisher.degradedReason).toBeUndefined();
+    expect(client.completed).toEqual(['done']);
+    expect(seenBatches.length).toBeGreaterThanOrEqual(2);
+    expect(seenBatches[1]?.some((evt) => evt.event_type === 'TOOL_CALL_ARGS')).toBe(false);
+    for (const evt of seenBatches[1] ?? []) {
+      expect(Buffer.byteLength(evt.content, 'utf8')).toBeLessThanOrEqual(1024);
     }
   });
 });
