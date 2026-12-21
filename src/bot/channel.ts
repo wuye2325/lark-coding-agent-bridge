@@ -40,7 +40,11 @@ import {
   type Block,
   type RunState,
 } from '../card/run-state';
-import { renderText } from '../card/text-renderer';
+import {
+  renderProgressMarkdown,
+  renderText,
+  STREAM_MAX_ELEMENT_CHARS,
+} from '../card/text-renderer';
 import {
   tryHandleCommand,
   tryHandleUnsupportedCodexSlashCommand,
@@ -312,6 +316,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     includeRawEvent: true,
     outbound: {
       streamThrottleMs: 400,
+      streamMaxElementChars: STREAM_MAX_ELEMENT_CHARS,
     },
     // SDK 1.65.0-alpha.3+ knobs.
     wsConfig: {
@@ -1655,6 +1660,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let producerStarted = false;
       let progressStreamFailed = false;
       let markdownCtrl: { setContent(markdown: string): Promise<void> } | undefined;
+      let lastStreamedMarkdown: string | undefined;
+      const pushProgressMarkdown = async (
+        ctrl: { setContent(markdown: string): Promise<void> },
+        state: RunState,
+      ): Promise<void> => {
+        const rendered = renderProgressMarkdown(filterForPrefs(state));
+        if (rendered === lastStreamedMarkdown) return;
+        lastStreamedMarkdown = rendered;
+        await ctrl.setContent(rendered);
+      };
       const progress = createLazyProgressStream(scope, replyMode, () =>
         channel.stream(
           chatId,
@@ -1663,7 +1678,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producerStarted = true;
               if (progress.abandoned()) return;
               markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await pushProgressMarkdown(ctrl, latestState);
               await renderDone;
             },
           },
@@ -1685,7 +1700,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
+            await pushProgressMarkdown(markdownCtrl, state);
           }
         },
         runTiming,

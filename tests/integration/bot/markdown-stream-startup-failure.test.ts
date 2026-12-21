@@ -1676,6 +1676,148 @@ describe('CoT 与最终结果卡片联动', () => {
       expect(resultJson).toContain('未返回内容');
     }
   });
+
+  it('markdown 进度流超过 330 次工具调用且收尾时始终只建 1 张进度卡并在结果卡后撤回', async () => {
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    const createdCards: string[] = [];
+    const sentProgressMessages: string[] = [];
+    const pushedSnapshots: string[] = [];
+    let cardSeq = 0;
+    let msgSeq = 0;
+
+    const fakeSdkClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => {
+              const card_id = `card_${++cardSeq}`;
+              createdCards.push(card_id);
+              return { code: 0, data: { card_id } };
+            },
+            settings: async () => ({ code: 0, data: {} }),
+          },
+          cardElement: {
+            content: async ({ data }: { data: { content: string } }) => {
+              pushedSnapshots.push(data.content);
+              return { code: 0, data: {} };
+            },
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => {
+              const message_id = `om_prog_${++msgSeq}`;
+              sentProgressMessages.push(message_id);
+              return { code: 0, data: { message_id } };
+            },
+            reply: async () => {
+              const message_id = `om_prog_${++msgSeq}`;
+              sentProgressMessages.push(message_id);
+              return { code: 0, data: { message_id } };
+            },
+          },
+        },
+      },
+    };
+
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamThrottleMs: 1, streamThrottleChars: 1, streamMaxElementChars: 30_000 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+
+    const events: AgentEvent[] = [];
+    for (let i = 1; i <= 330; i++) {
+      const id = `tool-${i}`;
+      events.push(
+        {
+          type: 'tool_use',
+          id,
+          name: 'Bash',
+          input: {
+            command: `python3 scripts/check_item.py --case WO-20261221-9e8daa --step ${String(i).padStart(3, '0')} --verify-strict`,
+          },
+        },
+        { type: 'tool_result', id, output: 'ok', isError: false },
+      );
+    }
+    events.push(
+      { type: 'text', delta: '长任务最终结论。' },
+      { type: 'final_text', content: '长任务最终结论。' },
+      { type: 'done', terminationReason: 'normal' },
+    );
+
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'markdown',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events,
+      stream: async (chatId, input, opts) =>
+        sdkChannel.stream(chatId, input as Parameters<typeof sdkChannel.stream>[1], opts as Parameters<typeof sdkChannel.stream>[2]),
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_long_markdown_run', 'run long task'));
+    await waitFor(() => h.channel.sent.length === 1 && h.channel.recalled.length === 1);
+
+    expect(createdCards).toHaveLength(1);
+    expect(sentProgressMessages).toEqual(['om_prog_1']);
+    expect(pushedSnapshots.length).toBeGreaterThan(0);
+    expect(Math.max(...pushedSnapshots.map((s) => s.length))).toBeLessThanOrEqual(16_000);
+    expect(h.channel.recalled).toEqual(['om_prog_1']);
+    expect(JSON.stringify(h.channel.sent[0]?.content)).toContain('长任务最终结论。');
+  });
+
+  it('SDK markdown 流发生 rollover 时返回值包含全部 chunkIds 以支持完整撤回', async () => {
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    let cardSeq = 0;
+    let msgSeq = 0;
+    const fakeSdkClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ code: 0, data: { card_id: `card_${++cardSeq}` } }),
+            settings: async () => ({ code: 0, data: {} }),
+          },
+          cardElement: {
+            content: async () => ({ code: 0, data: {} }),
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: `om_roll_${++msgSeq}` } }),
+            reply: async () => ({ code: 0, data: { message_id: `om_roll_${++msgSeq}` } }),
+          },
+        },
+      },
+    };
+
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamThrottleMs: 1, streamThrottleChars: 1, streamMaxElementChars: 100 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+
+    const receipt = await sdkChannel.stream('oc_test', {
+      markdown: async (ctrl) => {
+        await ctrl.append(`${'a'.repeat(80)}\n${'b'.repeat(80)}\n${'c'.repeat(80)}`);
+      },
+    });
+
+    expect(receipt).toMatchObject({
+      messageId: 'om_roll_1',
+      chunkIds: ['om_roll_2', 'om_roll_3'],
+    });
+  });
 });
 
 async function createHarness(options: {

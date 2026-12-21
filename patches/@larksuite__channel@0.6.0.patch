@@ -2,7 +2,19 @@ diff --git a/dist/index.cjs b/dist/index.cjs
 index 923b5355b4460746f1f047f7c64500ce719c8a63..4acc51910cf4998d3d5ff9f971190cd88b17e7f4 100644
 --- a/dist/index.cjs
 +++ b/dist/index.cjs
-@@ -6043,11 +6043,15 @@ var LarkChannel = class {
+@@ -4130,7 +4130,10 @@ var MarkdownStreamControllerImpl = class {
+ 			throw e;
+ 		}
+ 		await this.completeTerminal();
+-		return { messageId: this._messageId };
++		return this.rolloverMessageIds.length > 0 ? {
++			messageId: this._messageId,
++			chunkIds: [...this.rolloverMessageIds]
++		} : { messageId: this._messageId };
+ 	}
+ 	async ensureStarted() {
+ 		if (this.started) return;
+@@ -6043,11 +6046,15 @@ var LarkChannel = class {
  			"card.action.trigger": async (raw) => {
  				const evt = normalizeCardAction(raw, { includeRaw });
  				if (!evt) return void 0;
@@ -25,7 +37,19 @@ diff --git a/dist/index.mjs b/dist/index.mjs
 index 708ddbcf0c43b79f01b72d39ba88cd507ff9a02b..952c8284b6f17e1fe4e2c27c8664cb4fbf4cd223 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
-@@ -6016,11 +6016,15 @@ var LarkChannel = class {
+@@ -4103,7 +4103,10 @@ var MarkdownStreamControllerImpl = class {
+ 			throw e;
+ 		}
+ 		await this.completeTerminal();
+-		return { messageId: this._messageId };
++		return this.rolloverMessageIds.length > 0 ? {
++			messageId: this._messageId,
++			chunkIds: [...this.rolloverMessageIds]
++		} : { messageId: this._messageId };
+ 	}
+ 	async ensureStarted() {
+ 		if (this.started) return;
+@@ -6016,11 +6019,15 @@ var LarkChannel = class {
  			"card.action.trigger": async (raw) => {
  				const evt = normalizeCardAction(raw, { includeRaw });
  				if (!evt) return void 0;

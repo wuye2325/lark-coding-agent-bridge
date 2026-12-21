@@ -1,6 +1,13 @@
 // Public exports for consumers that need the same rendering logic the bot uses.
 export { renderCard } from './card/run-renderer';
-export { renderText } from './card/text-renderer';
+export {
+  PROGRESS_MAX_CHARS,
+  PROGRESS_MAX_TOOLS,
+  STREAM_MAX_ELEMENT_CHARS,
+  renderProgressMarkdown,
+  renderText,
+} from './card/text-renderer';
+export type { ProgressMarkdownOptions } from './card/text-renderer';
 export {
   initialState,
   reduce,
