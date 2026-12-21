@@ -154,6 +154,80 @@ describe('p2p 话题内卡片回调端到端续接', () => {
       expect(JSON.parse(userInput).text).toBe('[card-click] {"choice":"a"}');
     },
   );
+
+  it.each(['claude', 'codex'] as const)(
+    'p2p 主会话发起但卡片落入话题时，%s 交互卡回调与结果卡后续动作均回退并续接原 chatId 会话',
+    async (agentKind) => {
+      let registrationId = '';
+      const { channel, runOptions } = await setupBridge(agentKind, async (opts, runIdx, registry) => {
+        if (runIdx === 1 && opts.callbackToken) {
+          await registry.addTerminalAction(opts.callbackToken, {
+            label: '验证后续动作',
+            prompt: '请回复你记得的本轮暗号',
+          });
+          const reg = await registry.register(opts.callbackToken, {
+            schema: {
+              type: 'object',
+              properties: { choice: { type: 'string', enum: ['a', 'b'] } },
+              required: ['choice'],
+            },
+          });
+          registrationId = reg.id;
+          await registry.bind(opts.callbackToken, reg.id, 'om_root_interactive_card');
+        }
+        return [
+          { type: 'system', sessionId: 'sess-p2p-root', threadId: 'thread-p2p-root' },
+          { type: 'final_text', content: `主会话回复 ${runIdx}` },
+          { type: 'done', terminationReason: 'normal' },
+        ];
+      });
+
+      // 入站是私聊主会话平铺消息（无 threadId），scope = oc_dm。
+      await channel.handlers.message?.(p2pRootMessage('om_root_1', '记住暗号 P2P-ROOT-22'));
+      await waitFor(() => channel.sent.length >= 1);
+
+      const resultCardMsg = channel.sent[0]!;
+      // 模拟 run 期间交互卡 reply-in-thread 后，飞书给根消息、交互卡和结果卡统一回填 thread_id。
+      channel.rawThreadIds.set('om_root_interactive_card', 'omt_retro_1');
+      channel.rawThreadIds.set(resultCardMsg.messageId, 'omt_retro_1');
+
+      // 1. 点击交互卡应回退匹配 oc_dm 并续接原主会话。
+      const cbResp = await channel.handlers.cardAction?.({
+        messageId: 'om_root_interactive_card',
+        chatId: 'oc_dm',
+        operator: { openId: 'ou_user', name: 'User' },
+        action: { tag: 'button', value: { __bridge_cb: true, callback_id: registrationId, choice: 'a' } },
+        raw: { header: { event_id: `evt_retro_cb_${agentKind}` } },
+      } as unknown as CardActionEvent);
+      expect(cbResp).toEqual({ toast: { type: 'success', content: '已提交，正在处理' } });
+      await waitFor(() => channel.sent.length >= 2);
+      expect(runOptions).toHaveLength(2);
+      expect(runOptions[1]).toMatchObject(
+        agentKind === 'claude' ? { sessionId: 'sess-p2p-root' } : { threadId: 'thread-p2p-root' },
+      );
+      const userInput = runOptions[1]!.prompt.match(/<user_input>\s*([\s\S]*?)\s*<\/user_input>/)![1]!;
+      expect(JSON.parse(userInput).text).toBe('[card-click] {"choice":"a"}');
+
+      // 2. 点击结果卡后续动作应回退匹配 oc_dm 并继续续接原主会话。
+      const values = terminalActionButtonValues((resultCardMsg.content as { card?: unknown })?.card);
+      const customAction = values.find((v) => v.cmd === 'prompt.custom');
+      expect(customAction?.terminal_action_token).toBeTruthy();
+
+      const actionResp = await channel.handlers.cardAction?.({
+        messageId: resultCardMsg.messageId,
+        chatId: 'oc_dm',
+        operator: { openId: 'ou_user', name: 'User' },
+        action: { tag: 'button', value: customAction! },
+      } as CardActionEvent);
+      expect(actionResp).toEqual({ toast: { type: 'info', content: '已发起，准备处理' } });
+      await waitFor(() => channel.sent.length >= 3);
+      expect(runOptions).toHaveLength(3);
+      expect(runOptions[2]).toMatchObject(
+        agentKind === 'claude' ? { sessionId: 'sess-p2p-root' } : { threadId: 'thread-p2p-root' },
+      );
+      expect(runOptions[2]?.prompt).toContain('请回复你记得的本轮暗号');
+    },
+  );
 });
 
 async function setupBridge(
@@ -280,6 +354,23 @@ async function setupBridge(
     await tmp.cleanup();
   });
   return { channel, runOptions };
+}
+
+function p2pRootMessage(messageId: string, content: string): NormalizedMessage {
+  return {
+    messageId,
+    chatId: 'oc_dm',
+    chatType: 'p2p',
+    senderId: 'ou_user',
+    senderName: 'User',
+    content,
+    rawContentType: 'text',
+    resources: [],
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: false,
+    createTime: 1760000001000,
+  };
 }
 
 function p2pThreadMessage(messageId: string, content: string, threadId: string): NormalizedMessage {

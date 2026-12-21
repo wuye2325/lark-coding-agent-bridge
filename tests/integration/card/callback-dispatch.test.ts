@@ -920,16 +920,43 @@ describe('signed card callback dispatch', () => {
       threadId: 'th_p2p',
     });
 
-    // 2. 私聊主会话签名的 token 不能跨到私聊话题卡片上执行（不回退到 chatId）。
+    // 2. 跨话题签名的 token（th_other）不能跨到另一个私聊话题（th_p2p），跨 chatId 也必须拒绝。
+    const otherThreadToken = h.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group:th_other',
+      prompt: '其他话题动作',
+    });
+    expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: otherThreadToken })).toEqual({
+      toast: { type: 'warning', content: '卡片不可用，请重新打开结果卡片' },
+    });
+    const otherChatToken = h.terminalActionAuth.sign({
+      chatId: 'oc_other',
+      scope: 'oc_other',
+      prompt: '跨私聊动作',
+    });
+    expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: otherChatToken })).toEqual({
+      toast: { type: 'warning', content: '卡片不可用，请重新打开结果卡片' },
+    });
+    expect(h.pending.cancel('oc_group:th_p2p')).toEqual([]);
+    expect(h.pending.cancel('oc_group')).toEqual([]);
+
+    // 2b. 私聊主会话发起、卡片 carrier 回填 thread_id 时，prompt.custom 回退匹配 chatId 并入队到 chatId。
     const rootToken = h.terminalActionAuth.sign({
       chatId: 'oc_group',
       scope: 'oc_group',
       prompt: '私聊主会话动作',
     });
     expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: rootToken })).toEqual({
-      toast: { type: 'warning', content: '卡片不可用，请重新打开结果卡片' },
+      toast: { type: 'info', content: '已发起，准备处理' },
     });
     expect(h.pending.cancel('oc_group:th_p2p')).toEqual([]);
+    const queuedFallback = h.pending.cancel('oc_group');
+    expect(queuedFallback).toHaveLength(1);
+    expect(queuedFallback[0]).toMatchObject({
+      content: '私聊主会话动作',
+      chatType: 'p2p',
+      threadId: undefined,
+    });
 
     // 3. p2p 非话题结果卡（无 thread_id）保持原有 chatId scope 行为不变。
     expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: rootToken }, undefined, { messageId: 'om_plain_card' })).toEqual({
@@ -1040,6 +1067,84 @@ describe('signed card callback dispatch', () => {
       chatType: 'p2p',
       threadId: undefined,
     });
+
+    // 3. p2p 主会话发起 run（scope=oc_group），但卡片 carrier 带 thread_id：
+    //    先验证不同 operator / 不同 chatId 被拒绝，再验证合法点击回退到 oc_group，且重复点击按 used / event-replay 拒绝。
+    const retroRunToken = await h.registry.beginRun({
+      runId: 'run-p2p-retro',
+      scope: 'oc_group',
+      chatId: 'oc_group',
+      operatorOpenId: 'ou_operator',
+      policyFingerprint: policyFor(undefined),
+      agentId: 'claude',
+      agentSessionId: 'callback-session',
+    });
+    const retroReg = await h.registry.register(retroRunToken, {
+      schema: { type: 'object', properties: { choice: { type: 'string', enum: ['a', 'b'] } }, required: ['choice'] },
+    });
+    const retroReg2 = await h.registry.register(retroRunToken, {
+      schema: { type: 'object', properties: { choice: { type: 'string', enum: ['a', 'b'] } }, required: ['choice'] },
+    });
+    await h.registry.bind(retroRunToken, retroReg.id, 'om_retro_card');
+    await h.registry.bind(retroRunToken, retroReg2.id, 'om_retro_card');
+    await h.registry.endRun(retroRunToken);
+    h.channel.rawThreadIds.set('om_retro_card', 'th_retro_only');
+
+    // 不同 operator 不能借回退通过（先恢复 allowedUsers 以保持原策略指纹不变）
+    h.controls.profileConfig.access.allowedUsers.push('ou_other');
+    expect(
+      await h.dispatch(
+        { __bridge_cb: true, callback_id: retroReg.id, choice: 'a' },
+        undefined,
+        { messageId: 'om_retro_card', operator: { openId: 'ou_other', name: 'Other' } },
+      ),
+    ).toEqual({ toast: { type: 'warning', content: '卡片与当前会话或权限不符，请重新发起' } });
+    h.controls.profileConfig.access.allowedUsers = ['ou_operator'];
+    // 不同 chatId 不能借回退通过
+    expect(
+      await h.dispatch(
+        { __bridge_cb: true, callback_id: retroReg.id, choice: 'a' },
+        undefined,
+        { messageId: 'om_retro_card', chatId: 'oc_other' },
+      ),
+    ).toEqual({ toast: { type: 'warning', content: '原会话已不可用，请在当前会话重新发起' } });
+    expect(h.pending.cancel('oc_group')).toEqual([]);
+
+    // 合法点击回退命中 oc_group 并入队到 oc_group（无 threadId）
+    expect(
+      await h.dispatch(
+        { __bridge_cb: true, callback_id: retroReg.id, choice: 'a' },
+        undefined,
+        { messageId: 'om_retro_card', raw: { header: { event_id: 'evt-retro-1' } } as unknown as Record<string, unknown> },
+      ),
+    ).toEqual({ toast: { type: 'success', content: '已提交，正在处理' } });
+    expect(h.pending.cancel('oc_group:th_retro_only')).toEqual([]);
+    const queuedRetro = h.pending.cancel('oc_group');
+    expect(queuedRetro).toHaveLength(1);
+    expect(queuedRetro[0]).toMatchObject({
+      content: '[card-click] {"choice":"a"}',
+      chatType: 'p2p',
+      threadId: undefined,
+    });
+
+    // 即使随后在话题上新建了会话，重复点击已消费登记按 used 拒绝，携带相同 event_id 的新登记按 event-replay 拒绝。
+    h.sessions.set('oc_group:th_retro_only', 'new-thread-session', cwd);
+    expect(
+      await h.dispatch(
+        { __bridge_cb: true, callback_id: retroReg.id, choice: 'b' },
+        undefined,
+        { messageId: 'om_retro_card', raw: { header: { event_id: 'evt-retro-2' } } as unknown as Record<string, unknown> },
+      ),
+    ).toEqual({ toast: { type: 'info', content: '该选择已处理，请勿重复提交' } });
+    expect(
+      await h.dispatch(
+        { __bridge_cb: true, callback_id: retroReg2.id, choice: 'b' },
+        undefined,
+        { messageId: 'om_retro_card', raw: { header: { event_id: 'evt-retro-1' } } as unknown as Record<string, unknown> },
+      ),
+    ).toEqual({ toast: { type: 'info', content: '该点击已收到，请勿重复提交' } });
+    expect(h.pending.cancel('oc_group')).toEqual([]);
+    expect(h.pending.cancel('oc_group:th_retro_only')).toEqual([]);
   });
 
   it('rejects bridge callbacks when callback auth is unavailable', async () => {
