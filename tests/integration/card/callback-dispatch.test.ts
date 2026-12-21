@@ -19,6 +19,8 @@ import { SessionStore } from '../../../src/session/store.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { canUseDm, canUseGroup } from '../../../src/policy/access.js';
+import { evaluateRunPolicy } from '../../../src/policy/run-policy.js';
+import { claudeCapability } from '../../../src/agent/capability.js';
 import { FakeAgentAdapter, type FakeAgentRun } from '../../helpers/fake-agent.js';
 import { createFakeChannel, type FakeChannel } from '../../helpers/fake-channel.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
@@ -870,6 +872,176 @@ describe('signed card callback dispatch', () => {
     expect(queued[0]?.content).toBe('[card-click] {"choice":"a"}');
   });
 
+  it('p2p 话题内与非话题的终态动作按消息 thread_id 解析 scope，保持 p2p 权限与隔离且严格反查失败不误清主会话', async () => {
+    const h = await createHarness({ chatMode: 'p2p' });
+    h.controls.profileConfig.access.allowedChats = [];
+    h.controls.profileConfig.access.allowedUsers = ['ou_operator'];
+    const cwd = await realpath(h.tmp.workspace);
+    h.sessions.set('oc_group', 'dm-root-session', cwd);
+    h.sessions.set('oc_group:th_p2p', 'dm-thread-session', cwd);
+    const dmAccess = canUseDm(h.controls.profileConfig, h.controls, 'ou_operator');
+    const rootIdentity = await commandSessionCatalogIdentity({
+      msg: normalizedMessage({ chatType: 'p2p' }),
+      scope: 'oc_group',
+      mode: 'p2p',
+      workspaces: h.workspaces,
+      controls: h.controls,
+      access: dmAccess,
+    });
+    const threadIdentity = await commandSessionCatalogIdentity({
+      msg: normalizedMessage({ chatType: 'p2p', threadId: 'th_p2p' }),
+      scope: 'oc_group:th_p2p',
+      mode: 'p2p',
+      workspaces: h.workspaces,
+      controls: h.controls,
+      access: dmAccess,
+    });
+    if (!rootIdentity || !threadIdentity) throw new Error('expected valid p2p session identities');
+    expect(threadIdentity.policyFingerprint).not.toBe(rootIdentity.policyFingerprint);
+    h.sessionCatalog.upsertActive({ ...rootIdentity, sessionId: 'dm-root-session' });
+    h.sessionCatalog.upsertActive({ ...threadIdentity, sessionId: 'dm-thread-session' });
+
+    // 1. p2p 话题内结果卡（带 thread_id）可正常验证并入队到话题 scope，保留 p2p chatType 与 threadId。
+    h.channel.rawThreadIds.set('om_card', 'th_p2p');
+    const threadToken = h.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group:th_p2p',
+      prompt: '继续输出私聊话题汇总',
+    });
+    expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: threadToken })).toEqual({
+      toast: { type: 'info', content: '已发起，准备处理' },
+    });
+    expect(h.pending.cancel('oc_group')).toEqual([]);
+    const queuedThread = h.pending.cancel('oc_group:th_p2p');
+    expect(queuedThread).toHaveLength(1);
+    expect(queuedThread[0]).toMatchObject({
+      content: '继续输出私聊话题汇总',
+      chatType: 'p2p',
+      threadId: 'th_p2p',
+    });
+
+    // 2. 私聊主会话签名的 token 不能跨到私聊话题卡片上执行（不回退到 chatId）。
+    const rootToken = h.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group',
+      prompt: '私聊主会话动作',
+    });
+    expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: rootToken })).toEqual({
+      toast: { type: 'warning', content: '卡片不可用，请重新打开结果卡片' },
+    });
+    expect(h.pending.cancel('oc_group:th_p2p')).toEqual([]);
+
+    // 3. p2p 非话题结果卡（无 thread_id）保持原有 chatId scope 行为不变。
+    expect(await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: rootToken }, undefined, { messageId: 'om_plain_card' })).toEqual({
+      toast: { type: 'info', content: '已发起，准备处理' },
+    });
+    const queuedRoot = h.pending.cancel('oc_group');
+    expect(queuedRoot).toHaveLength(1);
+    expect(queuedRoot[0]).toMatchObject({
+      content: '私聊主会话动作',
+      chatType: 'p2p',
+      threadId: undefined,
+    });
+
+    // 4. p2p 话题内点击「新会话」仅清空并归档当前话题会话，不影响私聊主会话。
+    expect(await h.dispatch({ cmd: 'session.new' })).toEqual({
+      toast: { type: 'success', content: '已开始新会话。' },
+    });
+    expect(h.sessions.resumeFor('oc_group:th_p2p', cwd)).toBeUndefined();
+    expect(h.sessionCatalog.activeFor(threadIdentity)).toBeUndefined();
+    expect(h.sessions.resumeFor('oc_group', cwd)).toBe('dm-root-session');
+    expect(h.sessionCatalog.activeFor(rootIdentity)?.status).toBe('active');
+
+    // 5. p2p 终态动作严格反查失败时拒绝执行，保护私聊主会话不被误清。
+    h.channel.fetchRawMessage = async () => {
+      throw new Error('p2p thread lookup unavailable');
+    };
+    expect(await h.dispatch({ cmd: 'session.new' })).toEqual({
+      toast: { type: 'warning', content: '无法确认卡片所属话题，请稍后重试' },
+    });
+    expect(h.sessions.resumeFor('oc_group', cwd)).toBe('dm-root-session');
+  });
+
+  it('p2p 话题内与非话题的 __bridge_cb 交互卡片按真实 policyFingerprint 校验并路由到对应 scope', async () => {
+    const h = await createHarness({ chatMode: 'p2p', fingerprint: null });
+    h.controls.profileConfig.access.allowedChats = [];
+    h.controls.profileConfig.access.allowedUsers = ['ou_operator'];
+    const cwd = await realpath(h.tmp.workspace);
+    const dmAccess = canUseDm(h.controls.profileConfig, h.controls, 'ou_operator');
+    const policyFor = (threadId?: string) => {
+      const result = evaluateRunPolicy({
+        scope: { source: 'im', chatId: 'oc_group', actorId: 'ou_operator', ...(threadId ? { threadId } : {}) },
+        attachments: [],
+        prompt: '',
+        requestedCwd: h.tmp.workspace,
+        cwdRealpath: cwd,
+        access: dmAccess,
+        capability: claudeCapability(h.controls.profileConfig),
+        profileConfig: h.controls.profileConfig,
+        now: 1000,
+      });
+      if (!result.ok) throw new Error('expected policy allow');
+      return result.policyFingerprint;
+    };
+
+    // 1. p2p 话题内交互卡
+    h.sessions.set('oc_group:th_p2p', 'p2p-thread-session', cwd);
+    h.channel.rawThreadIds.set('om_card', 'th_p2p');
+    const threadRunToken = await h.registry.beginRun({
+      runId: 'run-p2p-thread',
+      scope: 'oc_group:th_p2p',
+      chatId: 'oc_group',
+      operatorOpenId: 'ou_operator',
+      policyFingerprint: policyFor('th_p2p'),
+      agentId: 'claude',
+      agentSessionId: 'p2p-thread-session',
+    });
+    const threadReg = await h.registry.register(threadRunToken, {
+      schema: { type: 'object', properties: { choice: { type: 'string', enum: ['a', 'b'] } }, required: ['choice'] },
+    });
+    await h.registry.bind(threadRunToken, threadReg.id, 'om_card');
+    await h.registry.endRun(threadRunToken);
+
+    expect(await h.dispatch({ __bridge_cb: true, callback_id: threadReg.id, choice: 'a' })).toEqual({
+      toast: { type: 'success', content: '已提交，正在处理' },
+    });
+    expect(h.pending.cancel('oc_group')).toEqual([]);
+    const queuedThread = h.pending.cancel('oc_group:th_p2p');
+    expect(queuedThread).toHaveLength(1);
+    expect(queuedThread[0]).toMatchObject({
+      content: '[card-click] {"choice":"a"}',
+      chatType: 'p2p',
+      threadId: 'th_p2p',
+    });
+
+    // 2. p2p 非话题交互卡
+    const rootRunToken = await h.registry.beginRun({
+      runId: 'run-p2p-root',
+      scope: 'oc_group',
+      chatId: 'oc_group',
+      operatorOpenId: 'ou_operator',
+      policyFingerprint: policyFor(undefined),
+      agentId: 'claude',
+      agentSessionId: 'callback-session',
+    });
+    const rootReg = await h.registry.register(rootRunToken, {
+      schema: { type: 'object', properties: { choice: { type: 'string', enum: ['a', 'b'] } }, required: ['choice'] },
+    });
+    await h.registry.bind(rootRunToken, rootReg.id, 'om_plain_card');
+    await h.registry.endRun(rootRunToken);
+
+    expect(await h.dispatch({ __bridge_cb: true, callback_id: rootReg.id, choice: 'b' }, undefined, { messageId: 'om_plain_card' })).toEqual({
+      toast: { type: 'success', content: '已提交，正在处理' },
+    });
+    const queuedRoot = h.pending.cancel('oc_group');
+    expect(queuedRoot).toHaveLength(1);
+    expect(queuedRoot[0]).toMatchObject({
+      content: '[card-click] {"choice":"b"}',
+      chatType: 'p2p',
+      threadId: undefined,
+    });
+  });
+
   it('rejects bridge callbacks when callback auth is unavailable', async () => {
     const h = await createHarness({ callbackAuth: false });
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
@@ -906,7 +1078,7 @@ type Harness = {
 };
 
 async function createHarness(
-  opts: { callbackAuth?: boolean; chatMode?: 'p2p' | 'group' | 'topic'; registryPath?: string; fingerprint?: string; now?: () => number } = {},
+  opts: { callbackAuth?: boolean; chatMode?: 'p2p' | 'group' | 'topic'; registryPath?: string; fingerprint?: string | null; now?: () => number } = {},
 ): Promise<Harness> {
   const tmp = await createTmpProfile('callback-dispatch-test-');
   const channel = createFakeChannel();
@@ -999,7 +1171,7 @@ async function createHarness(
         ...(opts.callbackAuth === false ? {} : { callbackAuth: auth }),
         terminalActionAuth,
         callbackRegistry: registry,
-        callbackPolicyFingerprint: opts.fingerprint ?? 'fp-1',
+        ...(opts.fingerprint === null ? {} : { callbackPolicyFingerprint: opts.fingerprint ?? 'fp-1' }),
       }),
   };
 }
@@ -1033,11 +1205,11 @@ function cardEvent(
   } as unknown as CardActionEvent;
 }
 
-function normalizedMessage(input: { content?: string; threadId?: string } = {}): NormalizedMessage {
+function normalizedMessage(input: { content?: string; threadId?: string; chatType?: 'p2p' | 'group' } = {}): NormalizedMessage {
   return {
     messageId: 'om_pending',
     chatId: 'oc_group',
-    chatType: 'group',
+    chatType: input.chatType ?? 'group',
     threadId: input.threadId,
     senderId: 'ou_operator',
     senderName: 'Operator',

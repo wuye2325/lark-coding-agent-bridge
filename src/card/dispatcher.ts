@@ -391,10 +391,7 @@ async function resolveScope(
 > {
   const chatId = deps.evt.chatId;
   const mode = await deps.chatModeCache.resolve(deps.channel, chatId);
-  if (mode === 'p2p') {
-    return { scope: chatId, threadId: undefined, mode, rawChatMode: 'p2p' };
-  }
-  // 与消息管线一致：群聊以卡片消息的 thread_id 为准，chat_mode 可能仍为 group。
+  // 与消息管线一致：私聊与群聊均以卡片消息的 thread_id 为准；p2p 保留 mode='p2p' 以走 canUseDm 与私聊语义。
   let threadId: string | undefined;
   if (requireReliableThread) {
     try {
@@ -414,7 +411,12 @@ async function resolveScope(
     // scope than fail the click silently.
     return { scope: chatId, threadId: undefined, mode, rawChatMode: mode };
   }
-  return { scope: `${chatId}:${threadId}`, threadId, mode: 'topic', rawChatMode: mode };
+  return {
+    scope: `${chatId}:${threadId}`,
+    threadId,
+    mode: mode === 'p2p' ? 'p2p' : 'topic',
+    rawChatMode: mode,
+  };
 }
 
 function forwardToAgent(
