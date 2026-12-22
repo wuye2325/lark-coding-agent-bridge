@@ -17,6 +17,8 @@ export interface ClaudeModelDiscoveryOptions {
   codex?: CodexDiscoveryOptions;
   /** Currently stored model preference, retained if no longer listed. */
   selectedModel?: string;
+  /** Currently stored reasoning effort, retained if the catalog drops it. */
+  selectedEffort?: string;
 }
 
 /**
@@ -29,7 +31,10 @@ export function modelCatalogOptions(
   profileDir?: string,
 ): ClaudeModelDiscoveryOptions {
   if (profileConfig.agentKind !== 'codex') {
-    return { selectedModel: profileConfig.preferences.model };
+    return {
+      selectedModel: profileConfig.preferences.model,
+      selectedEffort: profileConfig.preferences.reasoningEffort,
+    };
   }
   const codex = profileConfig.codex;
   return {
@@ -39,6 +44,7 @@ export function modelCatalogOptions(
       ...(profileDir ? { profileStateDir: profileDir } : {}),
     },
     selectedModel: profileConfig.preferences.model,
+    selectedEffort: profileConfig.preferences.reasoningEffort,
   };
 }
 
@@ -216,7 +222,9 @@ export function resolveReasoningLevels(
   agentKind: AgentKind,
   opts?: ClaudeModelDiscoveryOptions,
 ): ModelOption[] {
-  if (agentKind === 'codex') return resolveCodexReasoningLevels(opts?.codex);
+  if (agentKind === 'codex') {
+    return resolveCodexReasoningLevels(opts?.codex, opts?.selectedEffort);
+  }
   return REASONING_EFFORT_LEVELS;
 }
 

@@ -141,6 +141,22 @@ describe('resolveCodexReasoningLevels', () => {
     const levels = resolveCodexReasoningLevels({ codexHome });
     expect(levels.map((l) => l.value)).not.toContain('ultra');
   });
+
+  it('retains a selected effort the catalog no longer advertises', () => {
+    // The fixture omits xhigh entirely; a stored xhigh must survive.
+    const codexHome = writeCodexHome({ models: CACHE });
+    const levels = resolveCodexReasoningLevels({ codexHome }, 'xhigh');
+    expect(levels.at(-1)).toEqual({
+      value: 'xhigh',
+      label: '超高（xhigh） — 当前选择',
+    });
+  });
+
+  it('retains a selected effort when the cache is missing', () => {
+    const codexHome = writeCodexHome({});
+    const levels = resolveCodexReasoningLevels({ codexHome }, 'persistent');
+    expect(levels.map((l) => l.value)).toContain('persistent');
+  });
 });
 
 describe('resolveCodexEffortForModel', () => {

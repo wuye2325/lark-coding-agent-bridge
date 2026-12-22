@@ -189,10 +189,15 @@ export function resolveCodexModels(
  * Picker options for reasoning effort, unioned across the TUI-visible models.
  * Levels not supported by every model are annotated in the label; unsupported
  * combinations are dropped at run time (see {@link resolveCodexEffortForModel}).
+ * `selected` is retained when no longer advertised (stale/missing cache), so a
+ * stored preference is never silently normalized back to "follow default".
  */
-export function resolveCodexReasoningLevels(opts?: CodexDiscoveryOptions): ModelOption[] {
+export function resolveCodexReasoningLevels(
+  opts?: CodexDiscoveryOptions,
+  selected?: string,
+): ModelOption[] {
   const catalog = discoverCodexCatalog(opts);
-  if (!catalog.fromCache || catalog.models.length === 0) return REASONING_EFFORT_LEVELS;
+  if (!catalog.fromCache) return withSelectedEffort(REASONING_EFFORT_LEVELS, selected);
   const union: string[] = [];
   for (const model of catalog.models) {
     for (const effort of model.efforts) {
@@ -215,7 +220,18 @@ export function resolveCodexReasoningLevels(opts?: CodexDiscoveryOptions): Model
         : `${base} — 部分模型支持`;
     options.push({ value: effort, label });
   }
-  return options;
+  return withSelectedEffort(options, selected);
+}
+
+/** Append a stored level that the current catalog no longer advertises. */
+function withSelectedEffort(
+  options: readonly ModelOption[],
+  selected: string | undefined,
+): ModelOption[] {
+  if (!selected || selected === DEFAULT_MODEL) return [...options];
+  if (options.some((option) => option.value === selected)) return [...options];
+  const label = `${EFFORT_LABELS[selected] ?? selected} — 当前选择`;
+  return [...options, { value: selected, label }];
 }
 
 /**

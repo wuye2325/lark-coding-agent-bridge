@@ -53,6 +53,20 @@ describe('configFormCard reasoning effort picker', () => {
       '**思考程度**:`最高（max）`',
     );
   });
+
+  it('labels a saved Codex effort from the dynamic catalog', () => {
+    const reasoningEfforts = [
+      { value: 'default', label: '跟随默认（不指定）' },
+      { value: 'persistent', label: '持久（persistent） — 仅 GPT-6.3-Astra 支持' },
+    ];
+    const saved = JSON.stringify(configSavedCard({
+      ...base,
+      agentKind: 'codex',
+      reasoningEffort: 'persistent',
+      reasoningEfforts,
+    }));
+    expect(saved).toContain('**思考程度**:`持久（persistent） — 仅 GPT-6.3-Astra 支持`');
+  });
 });
 
 describe('configFormCard model picker', () => {

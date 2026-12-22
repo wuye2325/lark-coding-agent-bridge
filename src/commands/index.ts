@@ -2171,6 +2171,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         model: modelSelection,
         models,
         reasoningEffort: reasoningEffortSelection,
+        reasoningEfforts,
         messageReply,
         showToolCalls,
         terminalActionsMode,
