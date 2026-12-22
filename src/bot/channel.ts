@@ -601,6 +601,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessions,
           ...(sessionCatalog ? { sessionCatalog } : {}),
           workspaces,
+          ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
         }).catch((err) => log.warn('meeting', 'summary-failed', { err: String(err) })),
       onSession: (session) =>
         attachMeetingAgent({
@@ -612,6 +613,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessions,
           ...(sessionCatalog ? { sessionCatalog } : {}),
           workspaces,
+          ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
         }),
     });
     meetingManager.attachPush();

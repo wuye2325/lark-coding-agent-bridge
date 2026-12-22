@@ -42,12 +42,13 @@ const MAX_MODEL_ID_LENGTH = 160;
 /** Canonical picker order; unknown efforts are appended in catalog order. */
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
+/** Base labels reuse the static picker; Codex-only levels extend it. */
 const EFFORT_LABELS: Record<string, string> = {
-  low: '低（low）',
-  medium: '中（medium）',
-  high: '高（high）',
-  xhigh: '超高（xhigh）',
-  max: '最高（max）',
+  ...Object.fromEntries(
+    REASONING_EFFORT_LEVELS
+      .filter((level) => level.value !== DEFAULT_MODEL)
+      .map((level) => [level.value, level.label]),
+  ),
   ultra: '超强（ultra）',
   persistent: '持久（persistent）',
 };
@@ -76,9 +77,15 @@ export function resolveCodexHome(opts?: CodexDiscoveryOptions): string {
 function readDefaultModel(home: string): string | undefined {
   try {
     const text = readFileSync(join(home, 'config.toml'), 'utf8');
-    const match = /^\s*model\s*=\s*"([^"]+)"/m.exec(text);
-    const value = match?.[1]?.trim();
-    return value && isSafeModelId(value) ? value : undefined;
+    for (const line of text.split('\n')) {
+      // Top-level keys only: stop at the first table header.
+      if (/^\s*\[/.test(line)) break;
+      const match = /^\s*model\s*=\s*"([^"]+)"/.exec(line);
+      if (!match) continue;
+      const value = match[1]?.trim();
+      return value && isSafeModelId(value) ? value : undefined;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -209,7 +216,7 @@ export function resolveCodexReasoningLevels(
     const bi = EFFORT_ORDER.indexOf(b);
     return (ai < 0 ? EFFORT_ORDER.length : ai) - (bi < 0 ? EFFORT_ORDER.length : bi);
   });
-  const options: ModelOption[] = [{ value: DEFAULT_MODEL, label: '跟随默认（不指定）' }];
+  const options: ModelOption[] = [{ value: DEFAULT_MODEL, label: defaultSentinelLabel(undefined) }];
   for (const effort of union) {
     const supporting = catalog.models.filter((model) => model.efforts.includes(effort));
     const base = EFFORT_LABELS[effort] ?? effort;
@@ -230,7 +237,7 @@ function withSelectedEffort(
 ): ModelOption[] {
   if (!selected || selected === DEFAULT_MODEL) return [...options];
   if (options.some((option) => option.value === selected)) return [...options];
-  const label = `${EFFORT_LABELS[selected] ?? selected} — 当前选择`;
+  const label = `当前选择 · ${EFFORT_LABELS[selected] ?? selected}`;
   return [...options, { value: selected, label }];
 }
 
@@ -246,7 +253,11 @@ export function resolveCodexEffortForModel(
   if (!effort) return undefined;
   const catalog = discoverCodexCatalog(opts);
   if (!catalog.fromCache) return effort;
-  const target = model ? catalog.models.find((entry) => entry.slug === model) : undefined;
+  // With no explicit --model, Codex falls back to config.toml's model.
+  const effectiveModel = model ?? catalog.defaultModel;
+  const target = effectiveModel
+    ? catalog.models.find((entry) => entry.slug === effectiveModel)
+    : undefined;
   if (!target) return effort;
   return target.efforts.includes(effort) ? effort : undefined;
 }

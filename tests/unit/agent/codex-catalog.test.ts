@@ -1,7 +1,7 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   discoverCodexCatalog,
   resolveCodexEffortForModel,
@@ -10,11 +10,20 @@ import {
 } from '../../../src/agent/codex-catalog';
 import { DEFAULT_MODEL } from '../../../src/agent/models';
 
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function writeCodexHome(files: {
   models?: unknown;
   configToml?: string;
 }): string {
   const dir = mkdtempSync(join(tmpdir(), 'codex-models-'));
+  dirs.push(dir);
   if (files.models !== undefined) {
     writeFileSync(join(dir, 'models_cache.json'), JSON.stringify(files.models));
   }
@@ -77,6 +86,14 @@ describe('discoverCodexCatalog', () => {
   it('reports fromCache=false when the cache file is missing', () => {
     const codexHome = writeCodexHome({});
     expect(discoverCodexCatalog({ codexHome }).fromCache).toBe(false);
+  });
+
+  it('reads only the top-level model from config.toml', () => {
+    const codexHome = writeCodexHome({
+      models: CACHE,
+      configToml: '[profiles.foo]\nmodel = "gpt-6-luna"\n',
+    });
+    expect(discoverCodexCatalog({ codexHome }).defaultModel).toBeUndefined();
   });
 });
 
@@ -148,7 +165,7 @@ describe('resolveCodexReasoningLevels', () => {
     const levels = resolveCodexReasoningLevels({ codexHome }, 'xhigh');
     expect(levels.at(-1)).toEqual({
       value: 'xhigh',
-      label: '超高（xhigh） — 当前选择',
+      label: '当前选择 · 超高（xhigh）',
     });
   });
 
@@ -171,5 +188,14 @@ describe('resolveCodexEffortForModel', () => {
     const codexHome = writeCodexHome({ models: CACHE });
     expect(resolveCodexEffortForModel({ codexHome }, 'gpt-5.6-sol', 'ultra')).toBe('ultra');
     expect(resolveCodexEffortForModel({ codexHome }, undefined, 'ultra')).toBe('ultra');
+  });
+
+  it('validates against the config.toml model when no --model is passed', () => {
+    const codexHome = writeCodexHome({
+      models: CACHE,
+      configToml: 'model = "gpt-6-luna"\n',
+    });
+    expect(resolveCodexEffortForModel({ codexHome }, undefined, 'persistent')).toBeUndefined();
+    expect(resolveCodexEffortForModel({ codexHome }, undefined, 'max')).toBe('max');
   });
 });

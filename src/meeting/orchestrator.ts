@@ -34,6 +34,8 @@ export interface MeetingAgentDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
+  /** Profile state dir, used to locate an isolated Codex home. */
+  profileDir?: string;
 }
 
 /** Scope id for a meeting's agent session — one conversation per meeting. */
@@ -313,6 +315,7 @@ async function runMeetingAgent(
     access: { ok: true, reason: 'allowed-chat' },
     capability,
     profileConfig: controls.profileConfig,
+    ...(deps.profileDir ? { profileDir: deps.profileDir } : {}),
     sessions: deps.sessions,
     ...(deps.sessionCatalog ? { sessionCatalog: deps.sessionCatalog } : {}),
     workspaces: deps.workspaces,
