@@ -7,7 +7,7 @@ import { createLarkChannel } from '@larksuite/channel';
 import { basename, dirname, join } from 'node:path';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
-import { resolveAvailableModels } from '../agent/claude-models';
+import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
 import {
   buildAgentPrompt,
   buildSlashCommandPrompt,
@@ -233,7 +233,8 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
-  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'>;
+  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
+    Partial<Pick<AppPaths, 'profileDir'>>;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
@@ -379,6 +380,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessionCatalog,
           workspaces,
           media,
+          ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
           batch,
           controls,
           cotClient,
@@ -1082,6 +1084,8 @@ interface RunBatchDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   media: MediaCache;
+  /** Profile state dir, used to locate an isolated Codex home. */
+  profileDir?: string;
   batch: NormalizedMessage[];
   controls: Controls;
   cotClient: CotClient;
@@ -1234,7 +1238,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   try {
   const agentKind = controls.profileConfig.agentKind;
-  const availableModels = resolveAvailableModels(agentKind);
+  const availableModels = resolveAvailableModels(
+    agentKind,
+    modelCatalogOptions(controls.profileConfig, deps.profileDir),
+  );
   const modelPref = controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref, availableModels);
   const requestedModel = resolveModelArg(agentKind, modelPref, availableModels);
@@ -1326,6 +1333,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,
+    ...(deps.profileDir ? { profileDir: deps.profileDir } : {}),
     sessions,
     sessionCatalog,
     workspaces,

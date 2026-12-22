@@ -1,12 +1,45 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentKind } from '../config/profile-schema';
-import { DEFAULT_MODEL, supportedModels, type ModelOption } from './models';
+import type { AgentKind, ProfileConfig } from '../config/profile-schema';
+import { DEFAULT_MODEL, REASONING_EFFORT_LEVELS, supportedModels, type ModelOption } from './models';
+import {
+  resolveCodexEffortForModel,
+  resolveCodexModels,
+  resolveCodexReasoningLevels,
+  type CodexDiscoveryOptions,
+} from './codex-catalog';
 
 export interface ClaudeModelDiscoveryOptions {
   settingsPath?: string;
   env?: NodeJS.ProcessEnv;
+  /** Codex catalog source; only consulted for codex profiles. */
+  codex?: CodexDiscoveryOptions;
+  /** Currently stored model preference, retained if no longer listed. */
+  selectedModel?: string;
+}
+
+/**
+ * Build the model-catalog options for a profile: its codex home (explicit,
+ * isolated profile home, `$CODEX_HOME`, or `~/.codex`) plus the stored model
+ * preference.
+ */
+export function modelCatalogOptions(
+  profileConfig: Pick<ProfileConfig, 'agentKind' | 'codex' | 'preferences'>,
+  profileDir?: string,
+): ClaudeModelDiscoveryOptions {
+  if (profileConfig.agentKind !== 'codex') {
+    return { selectedModel: profileConfig.preferences.model };
+  }
+  const codex = profileConfig.codex;
+  return {
+    codex: {
+      ...(codex?.codexHome ? { codexHome: codex.codexHome } : {}),
+      inheritCodexHome: codex?.inheritCodexHome === true,
+      ...(profileDir ? { profileStateDir: profileDir } : {}),
+    },
+    selectedModel: profileConfig.preferences.model,
+  };
 }
 
 export interface DiscoveredClaudeModels {
@@ -141,13 +174,15 @@ export function discoverClaudeMappedModels(
 
 /**
  * Runtime model catalog for `/config`, Web UI, and run execution.
- * For Claude profiles, dynamically places mapped models from `~/.claude/settings.json`
- * / env at the top, followed by built-in options (deduplicated).
+ * Claude: mapped models from `~/.claude/settings.json` / env first, then the
+ * built-in options. Codex: the TUI's local model catalog (`models_cache.json`),
+ * falling back to the static list when the cache is unavailable.
  */
 export function resolveAvailableModels(
   agentKind: AgentKind,
   opts?: ClaudeModelDiscoveryOptions,
 ): ModelOption[] {
+  if (agentKind === 'codex') return resolveCodexModels(opts?.codex, opts?.selectedModel);
   if (agentKind !== 'claude') return supportedModels(agentKind);
 
   const builtIn = supportedModels('claude');
@@ -170,4 +205,31 @@ export function resolveAvailableModels(
     result.push(option);
   }
   return result;
+}
+
+/**
+ * Runtime reasoning-effort options for `/config`. Codex unions the levels its
+ * TUI-visible models support (annotating partial support); Claude uses the
+ * static levels.
+ */
+export function resolveReasoningLevels(
+  agentKind: AgentKind,
+  opts?: ClaudeModelDiscoveryOptions,
+): ModelOption[] {
+  if (agentKind === 'codex') return resolveCodexReasoningLevels(opts?.codex);
+  return REASONING_EFFORT_LEVELS;
+}
+
+/**
+ * Drop a Codex effort the selected model does not support. Shared run/bot code
+ * calls this facade so it never imports Codex internals directly.
+ */
+export function resolveEffortForModel(
+  agentKind: AgentKind,
+  opts: ClaudeModelDiscoveryOptions | undefined,
+  model: string | undefined,
+  effort: string | undefined,
+): string | undefined {
+  if (agentKind !== 'codex') return effort;
+  return resolveCodexEffortForModel(opts?.codex, model, effort);
 }

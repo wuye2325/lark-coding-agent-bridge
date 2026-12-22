@@ -111,8 +111,14 @@ describe('resolveAvailableModels', () => {
     expect(options.map((m) => m.value)).toContain('claude-opus-4-8');
   });
 
-  it('returns the static Codex catalog unchanged', () => {
-    const options = resolveAvailableModels('codex', { settingsPath: '/nonexistent/settings.json', env: {} });
+  it('falls back to the static Codex catalog when no local cache exists', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'codex-home-'));
+    dirs.push(codexHome);
+    const options = resolveAvailableModels('codex', {
+      settingsPath: '/nonexistent/settings.json',
+      env: {},
+      codex: { codexHome },
+    });
     expect(options[0]?.value).toBe(DEFAULT_MODEL);
     expect(options.map((m) => m.value)).toContain('gpt-6.1-sol');
   });

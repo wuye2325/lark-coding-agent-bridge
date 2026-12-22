@@ -27,9 +27,11 @@ export interface ConfigFormOpts {
   /** Optional runtime model options (e.g. dynamically discovered Claude mapped models). */
   models?: readonly ModelOption[];
   /**
-   * Current reasoning-effort selection (a value from {@link REASONING_EFFORT_LEVELS}).
+   * Current reasoning-effort selection (a value from {@link reasoningEfforts}).
    */
   reasoningEffort: string;
+  /** Optional runtime reasoning-effort options (e.g. Codex's catalog union). */
+  reasoningEfforts?: readonly ModelOption[];
   messageReply: MessageReplyMode;
   showToolCalls: boolean;
   terminalActionsMode?: 'auto' | 'off';
@@ -197,7 +199,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
       tag: 'select_static',
       name: 'reasoning_effort',
       initial_option: opts.reasoningEffort,
-      options: REASONING_EFFORT_LEVELS.map((l) => ({
+      options: (opts.reasoningEfforts ?? REASONING_EFFORT_LEVELS).map((l) => ({
         text: { tag: 'plain_text', content: l.label },
         value: l.value,
       })),
@@ -434,7 +436,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
   const summarize = (list: string[]): string =>
     list.length === 0 ? '_(空)_' : `${list.length} 项`;
   const cotLabel = cotMessagesLabel(opts.cotMessages);
-  const effortLine = `**思考程度**:\`${reasoningLevelLabel(opts.agentKind, opts.reasoningEffort)}\`\n`;
+  const effortLine = `**思考程度**:\`${reasoningLevelLabel(opts.agentKind, opts.reasoningEffort, opts.reasoningEfforts)}\`\n`;
   return {
     schema: '2.0',
     config: { summary: { content: '偏好已保存' } },

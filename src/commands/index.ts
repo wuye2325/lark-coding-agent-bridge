@@ -5,13 +5,12 @@ import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import {
-  CODEX_REASONING_LEVELS,
   DEFAULT_MODEL,
   normalizeModelSelection,
   normalizeReasoningEffort,
   supportedModels,
 } from '../agent/models';
-import { resolveAvailableModels } from '../agent/claude-models';
+import { modelCatalogOptions, resolveAvailableModels, resolveReasoningLevels } from '../agent/claude-models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -1888,7 +1887,12 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   const sidecar = await readUiSidecar(commandProfilePaths(ctx).hostUiFile).catch(() => undefined);
   const consoleUrl = sidecar && isAlive(sidecar.pid) ? sidecar.url : undefined;
   const agentKind = ctx.controls.profileConfig.agentKind;
-  const models = resolveAvailableModels(agentKind);
+  const catalogOptions = modelCatalogOptions(
+    ctx.controls.profileConfig,
+    commandProfilePaths(ctx).profileDir,
+  );
+  const models = resolveAvailableModels(agentKind, catalogOptions);
+  const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const card = configFormCard({
     agentKind,
     mode: ctx.controls.profileConfig.mode,
@@ -1898,9 +1902,11 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
       models,
     ),
     models,
+    reasoningEfforts,
     reasoningEffort: normalizeReasoningEffort(
       agentKind,
       ctx.controls.cfg.preferences?.reasoningEffort,
+      reasoningEfforts,
     ),
     messageReply: getMessageReplyMode(ctx.controls.cfg),
     showToolCalls: getShowToolCalls(ctx.controls.cfg),
@@ -1967,7 +1973,12 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   // selection. Store `undefined` for the "default" sentinel to keep config
   // tidy (resolveModelArg treats both the same way).
   const agentKind = ctx.controls.profileConfig.agentKind;
-  const models = resolveAvailableModels(agentKind);
+  const catalogOptions = modelCatalogOptions(
+    ctx.controls.profileConfig,
+    commandProfilePaths(ctx).profileDir,
+  );
+  const models = resolveAvailableModels(agentKind, catalogOptions);
+  const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const rawModel = String(fv.model ?? '').trim();
   const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
   const modelSelection = modelValid
@@ -1981,10 +1992,14 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   const rawEffort = String(fv.reasoning_effort ?? '').trim();
   const effortValid =
     rawEffort !== '' &&
-    CODEX_REASONING_LEVELS.some((l) => l.value === rawEffort);
+    reasoningEfforts.some((l) => l.value === rawEffort);
   const reasoningEffortSelection = effortValid
     ? rawEffort
-    : normalizeReasoningEffort(agentKind, ctx.controls.cfg.preferences?.reasoningEffort);
+    : normalizeReasoningEffort(
+      agentKind,
+      ctx.controls.cfg.preferences?.reasoningEffort,
+      reasoningEfforts,
+    );
   const reasoningEffort =
     reasoningEffortSelection === DEFAULT_MODEL ? undefined : reasoningEffortSelection;
   const rawCotMessages = String(fv.cot_messages ?? '').trim();

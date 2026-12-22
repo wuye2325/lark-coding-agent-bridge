@@ -2,7 +2,12 @@ import { log } from '../core/logger';
 import { getRunNoProgressTimeoutMs } from '../config/schema';
 import type { AgentCapability } from '../agent/capability';
 import { resolveModelArg, resolveReasoningEffort } from '../agent/models';
-import { resolveAvailableModels } from '../agent/claude-models';
+import {
+  modelCatalogOptions,
+  resolveAvailableModels,
+  resolveEffortForModel,
+  resolveReasoningLevels,
+} from '../agent/claude-models';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -32,6 +37,8 @@ export interface StartRunFlowInput {
   access: AccessDecision;
   capability: AgentCapability;
   profileConfig: ProfileConfig;
+  /** Profile state dir, used to locate an isolated Codex home. */
+  profileDir?: string;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
@@ -163,6 +170,33 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     resumeFrom = undefined;
   }
 
+  const catalogOptions = modelCatalogOptions(input.profileConfig, input.profileDir);
+  const availableModels = resolveAvailableModels(input.profileConfig.agentKind, catalogOptions);
+  const modelArg = resolveModelArg(
+    input.profileConfig.agentKind,
+    input.profileConfig.preferences.model,
+    availableModels,
+  );
+  const requestedEffort = resolveReasoningEffort(
+    input.profileConfig.agentKind,
+    input.profileConfig.preferences.reasoningEffort,
+    resolveReasoningLevels(input.profileConfig.agentKind, catalogOptions),
+  );
+  // Codex rejects efforts a model does not support; drop the override instead.
+  const reasoningEffort = resolveEffortForModel(
+    input.profileConfig.agentKind,
+    catalogOptions,
+    modelArg,
+    requestedEffort,
+  );
+  if (requestedEffort && !reasoningEffort) {
+    log.warn('run', 'codex-effort-unsupported', {
+      scope: input.scopeId,
+      model: modelArg,
+      effort: requestedEffort,
+    });
+  }
+
   let execution: RunExecution;
   try {
     execution = await input.executor.submit({
@@ -174,15 +208,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
         onSessionInvalid: resetSession,
         noProgressTimeoutMs: getRunNoProgressTimeoutMs({ preferences: input.profileConfig.preferences }),
       } : {}),
-      model: resolveModelArg(
-        input.profileConfig.agentKind,
-        input.profileConfig.preferences.model,
-        resolveAvailableModels(input.profileConfig.agentKind),
-      ),
-      reasoningEffort: resolveReasoningEffort(
-        input.profileConfig.agentKind,
-        input.profileConfig.preferences.reasoningEffort,
-      ),
+      model: modelArg,
+      reasoningEffort,
       images:
         input.capability.agentId === 'codex'
           ? policy.attachments

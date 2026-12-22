@@ -19,6 +19,7 @@ import { resolveAppPaths } from '../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../config/profile-store';
 import {
   applyProfileLarkCliIdentity,
+  profileAppPaths,
   saveAccessConfig,
   savePreferencesConfig,
   type MutableProfileState,
@@ -45,7 +46,7 @@ import {
   type ProfileMode,
 } from '../config/profile-schema';
 import { DEFAULT_MODEL, normalizeModelSelection } from '../agent/models';
-import { resolveAvailableModels } from '../agent/claude-models';
+import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import type { UiRuntime } from './types';
@@ -84,7 +85,10 @@ export interface ConfigView {
 
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
-  const models = resolveAvailableModels(agentKind);
+  const models = resolveAvailableModels(
+    agentKind,
+    modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir),
+  );
   const ms = getRunIdleTimeoutMs(state.cfg);
   return {
     profile: state.profile,
@@ -221,7 +225,10 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       ? fv.larkCliIdentity
       : state.profileConfig.larkCli.identityPreset;
 
-  const models = resolveAvailableModels(agentKind);
+  const models = resolveAvailableModels(
+    agentKind,
+    modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir),
+  );
   const rawModel = typeof fv.model === 'string' ? fv.model : '';
   const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
   const modelSelection = modelValid

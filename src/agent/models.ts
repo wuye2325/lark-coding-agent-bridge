@@ -120,13 +120,16 @@ export const CODEX_REASONING_LEVELS: ModelOption[] = REASONING_EFFORT_LEVELS;
 /**
  * Coerce a stored reasoning effort into a value guaranteed to be one of the
  * picker options (same `select_static` exact-match constraint as models).
+ * `catalog` defaults to the static levels; pass a runtime catalog (e.g. levels
+ * discovered from the local Codex catalog) when the picker shows one.
  */
 export function normalizeReasoningEffort(
   _agentKind: AgentKind,
   value: string | undefined,
+  catalog: readonly ModelOption[] = REASONING_EFFORT_LEVELS,
 ): string {
   if (isDefaultModel(value)) return DEFAULT_MODEL;
-  return REASONING_EFFORT_LEVELS.some((l) => l.value === value)
+  return catalog.some((l) => l.value === value)
     ? (value as string)
     : DEFAULT_MODEL;
 }
@@ -138,13 +141,18 @@ export function normalizeReasoningEffort(
 export function resolveReasoningEffort(
   agentKind: AgentKind,
   value: string | undefined,
+  catalog: readonly ModelOption[] = REASONING_EFFORT_LEVELS,
 ): string | undefined {
-  const normalized = normalizeReasoningEffort(agentKind, value);
+  const normalized = normalizeReasoningEffort(agentKind, value, catalog);
   return normalized === DEFAULT_MODEL ? undefined : normalized;
 }
 
 /** Picker label for a stored effort, for display in the saved-config card. */
-export function reasoningLevelLabel(agentKind: AgentKind, value: string | undefined): string {
-  const normalized = normalizeReasoningEffort(agentKind, value);
-  return REASONING_EFFORT_LEVELS.find((l) => l.value === normalized)?.label ?? normalized;
+export function reasoningLevelLabel(
+  agentKind: AgentKind,
+  value: string | undefined,
+  catalog: readonly ModelOption[] = REASONING_EFFORT_LEVELS,
+): string {
+  const normalized = normalizeReasoningEffort(agentKind, value, catalog);
+  return catalog.find((l) => l.value === normalized)?.label ?? normalized;
 }
