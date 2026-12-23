@@ -31,6 +31,8 @@ import type { WorkspaceStore } from '../workspace/store';
 
 export interface StartRunFlowInput {
   scopeId: string;
+  workspaceScopeId?: string;
+  freshSession?: boolean;
   scope: ScopeContext;
   prompt: string;
   attachments: AgentAttachment[];
@@ -89,7 +91,9 @@ export interface RecordRunSessionEventInput {
 
 export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFlowResult> {
   const requestedCwd =
-    input.workspaces.cwdFor(input.scopeId) ?? input.profileConfig.workspaces.default ?? '';
+    input.workspaces.cwdFor(input.workspaceScopeId ?? input.scopeId) ??
+    input.profileConfig.workspaces.default ??
+    '';
   const workspace = await resolveWorkingDirectory(requestedCwd);
   if (!workspace.ok) {
     return {
@@ -126,27 +130,29 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   let resumeFrom: string | undefined;
   let sessionId: string | undefined;
   let threadId: string | undefined;
-  if (input.sessionCatalog) {
-    const catalogEntry = input.sessionCatalog.activeFor({
-      scopeId: input.scopeId,
-      agentId: input.capability.agentId,
-      cwdRealpath: workspace.cwdRealpath,
-      policyFingerprint: policy.policyFingerprint,
-    });
-    if (catalogEntry?.agentId === 'claude') {
-      sessionId = catalogEntry.sessionId;
-      resumeFrom = sessionId;
-    } else if (catalogEntry?.agentId === 'codex') {
-      threadId = catalogEntry.threadId;
-      resumeFrom = threadId;
+  if (!input.freshSession) {
+    if (input.sessionCatalog) {
+      const catalogEntry = input.sessionCatalog.activeFor({
+        scopeId: input.scopeId,
+        agentId: input.capability.agentId,
+        cwdRealpath: workspace.cwdRealpath,
+        policyFingerprint: policy.policyFingerprint,
+      });
+      if (catalogEntry?.agentId === 'claude') {
+        sessionId = catalogEntry.sessionId;
+        resumeFrom = sessionId;
+      } else if (catalogEntry?.agentId === 'codex') {
+        threadId = catalogEntry.threadId;
+        resumeFrom = threadId;
+      }
     }
-  }
-  if (!resumeFrom && input.capability.agentId === 'claude') {
-    resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
-    sessionId = resumeFrom;
-    const stale = input.sessions.getRaw(input.scopeId);
-    if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
-      input.sessions.clear(input.scopeId);
+    if (!resumeFrom && input.capability.agentId === 'claude') {
+      resumeFrom = input.sessions.resumeFor(input.scopeId, workspace.cwdRealpath);
+      sessionId = resumeFrom;
+      const stale = input.sessions.getRaw(input.scopeId);
+      if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
+        input.sessions.clear(input.scopeId);
+      }
     }
   }
 

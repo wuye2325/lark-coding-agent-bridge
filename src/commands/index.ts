@@ -149,6 +149,8 @@ export interface CommandContext {
   fallbackGroupScope?: string;
   /** Ordinary group root scope when this opened thread belongs to an in-flight group-root run. */
   fallbackActiveGroupScope?: string;
+  /** Invoked when a command resets/replaces the session belonging to an in-flight opening-topic run. */
+  onFallbackSessionReset?: () => void;
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   sessionCatalogIdentity?: SessionCatalogIdentity;
@@ -404,6 +406,7 @@ function interruptEffectiveRun(ctx: CommandContext): {
 /** 中断并清理当前 scope 的 Agent 会话；卡片动作复用此步骤但自行管理 pending 与反馈。 */
 export function resetCurrentSession(ctx: CommandContext): boolean {
   const result = interruptEffectiveRun(ctx);
+  ctx.onFallbackSessionReset?.();
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     ctx.sessionCatalog.archiveActive({
       ...ctx.sessionCatalogIdentity,
@@ -473,6 +476,7 @@ async function handleCd(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
   interruptEffectiveRun(ctx);
+  ctx.onFallbackSessionReset?.();
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
   ctx.sessions.clear(ctx.scope);
   await reply(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
@@ -543,6 +547,7 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
     return;
   }
   interruptEffectiveRun(ctx);
+  ctx.onFallbackSessionReset?.();
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
   ctx.sessions.clear(ctx.scope);
   await refreshWsCardInPlace(ctx, workspace.cwdRealpath, aliasScope);
@@ -753,6 +758,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     const resolved = consumeResumeCandidate(sessionId, ctx.sessionCatalogIdentity);
     if (resolved) {
       ctx.activeRuns.interrupt(ctx.scope);
+      ctx.onFallbackSessionReset?.();
       if (ctx.sessionCatalogIdentity.agentId === 'codex') {
         ctx.sessionCatalog.upsertActive({
           scopeId: ctx.sessionCatalogIdentity.scopeId,

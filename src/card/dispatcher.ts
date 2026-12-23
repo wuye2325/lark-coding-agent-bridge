@@ -45,6 +45,7 @@ export interface CardDispatchDeps {
   callbackRegistry?: CallbackRegistryStore;
   callbackPolicyFingerprint?: string;
   callbackPolicyFingerprintForScope?: (scope: string) => string | undefined;
+  openingRunScopesForChat?: (chatId: string) => string[];
 }
 
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void | CardActionResponse> {
@@ -82,6 +83,11 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
   const canFallbackToGroupScope = rawChatMode === 'group' && Boolean(threadId);
   const canFallbackToP2pScope = rawChatMode === 'p2p' && Boolean(threadId);
   const canFallbackToChatScope = canFallbackToGroupScope || canFallbackToP2pScope;
+  const bridgeTokenFallbackScopes = canFallbackToGroupScope
+    ? [...(deps.openingRunScopesForChat?.(chatId) ?? []), chatId]
+    : canFallbackToP2pScope
+      ? [chatId]
+      : undefined;
 
   const accessDecision =
     mode === 'p2p'
@@ -202,7 +208,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
         payload,
         scope,
         cmd,
-        canFallbackToChatScope ? chatId : undefined,
+        bridgeTokenFallbackScopes,
       );
       if (!verified) return;
       if (canFallbackToP2pScope && verified === chatId) {
@@ -224,7 +230,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
         payload,
         scope,
         cmd,
-        canFallbackToChatScope ? chatId : undefined,
+        bridgeTokenFallbackScopes,
       );
       if (!verified) return;
       matchedScope = verified;
@@ -256,8 +262,8 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       scope: effectiveScope,
       chatMode: mode,
       ...(canFallbackToGroupScope ? { fallbackGroupScope: chatId } : {}),
-      ...(canFallbackToGroupScope && matchedScope === chatId && deps.activeRuns.get(chatId)
-        ? { fallbackActiveGroupScope: chatId }
+      ...(canFallbackToGroupScope && matchedScope !== scope && deps.activeRuns.get(matchedScope)
+        ? { fallbackActiveGroupScope: matchedScope }
         : {}),
       sessions: deps.sessions,
       sessionCatalog: deps.sessionCatalog,
@@ -312,7 +318,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       payload,
       scope,
       'agent_callback',
-      canFallbackToChatScope ? chatId : undefined,
+      bridgeTokenFallbackScopes,
     );
     if (!verified) {
       return;
@@ -497,41 +503,50 @@ function verifyBridgeToken(
   payload: Record<string, unknown>,
   scope: string,
   action: string,
-  fallbackScope?: string,
+  fallbackScopes?: readonly string[],
 ): string | undefined {
   const token = typeof payload.bridge_token === 'string' ? payload.bridge_token : '';
-  let effectiveScope = scope;
-  let active = deps.activeRuns.get(scope);
-  if (!active && fallbackScope) {
-    active = deps.activeRuns.get(fallbackScope);
-    if (active) effectiveScope = fallbackScope;
-  }
-  if (!deps.callbackAuth || !token || !active) {
+  if (!deps.callbackAuth || !token) {
     log.info('cardAction', 'skip-callback-auth-missing', { scope, action });
     log.warn('callback', 'denied', { scope, action, reason: 'missing-token-or-run' });
     return undefined;
   }
-  const result = deps.callbackAuth.verify(token, {
-    runId: active.run.runId,
-    scope: effectiveScope,
-    chatId: deps.evt.chatId,
-    operatorOpenId: deps.evt.operator.openId,
-    action,
-    policyFingerprint:
-      deps.callbackPolicyFingerprintForScope?.(effectiveScope) ??
-      deps.callbackPolicyFingerprint ??
-      '',
-  });
-  if (!result.ok) {
-    log.info('cardAction', 'skip-callback-auth-failed', {
-      scope: effectiveScope,
+  const candidates = [...new Set([scope, ...(fallbackScopes ?? [])])];
+  let lastFailure: { scope: string; reason: string } | undefined;
+  let sawActive = false;
+  for (const candidate of candidates) {
+    const active = deps.activeRuns.get(candidate);
+    if (!active) continue;
+    sawActive = true;
+    const result = deps.callbackAuth.verify(token, {
+      runId: active.run.runId,
+      scope: candidate,
+      chatId: deps.evt.chatId,
+      operatorOpenId: deps.evt.operator.openId,
       action,
-      reason: result.reason,
+      policyFingerprint:
+        deps.callbackPolicyFingerprintForScope?.(candidate) ??
+        deps.callbackPolicyFingerprint ??
+        '',
     });
-    log.warn('callback', 'denied', { scope: effectiveScope, action, reason: result.reason });
+    if (result.ok) {
+      return candidate;
+    }
+    lastFailure = { scope: candidate, reason: result.reason };
+  }
+  if (!sawActive) {
+    log.info('cardAction', 'skip-callback-auth-missing', { scope, action });
+    log.warn('callback', 'denied', { scope, action, reason: 'missing-token-or-run' });
     return undefined;
   }
-  return effectiveScope;
+  const failure = lastFailure ?? { scope, reason: 'context-mismatch' };
+  log.info('cardAction', 'skip-callback-auth-failed', {
+    scope: failure.scope,
+    action,
+    reason: failure.reason,
+  });
+  log.warn('callback', 'denied', { scope: failure.scope, action, reason: failure.reason });
+  return undefined;
 }
 
 function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {

@@ -76,7 +76,7 @@ import { batchInstructions, landAttachmentBatch, renderAttachmentNotice, type La
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
-import type { ScopeContext } from '../policy/run-policy';
+import { evaluateRunPolicy, type RunPolicyAllow, type ScopeContext } from '../policy/run-policy';
 import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
@@ -276,7 +276,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // switch can inject a one-time "model changed" note into the next (resumed)
   // prompt. In-memory only: on restart the first run re-seeds silently.
   const lastRunModelByScope = new Map<string, string>();
-  const openingGroupThreads = new Map<string, OpeningGroupThread>();
+  const openingGroupThreads = new Map<string, Set<OpeningGroupThread>>();
   const cotClient = new CotClient({
     tenant: cfg.accounts.app.tenant,
     appId: cfg.accounts.app.id,
@@ -347,6 +347,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
+    let queueBlocked = true;
+    const releaseQueue = (): void => {
+      if (!queueBlocked) return;
+      queueBlocked = false;
+      pending.unblock(scope);
+    };
     void withTrace({ chatId: firstMsg.chatId }, async () => {
       log.info('flush', 'start', {
         scope,
@@ -373,6 +379,23 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             threadId: firstMsg.threadId,
           });
         }
+        const lastMsg = batch[batch.length - 1];
+        const openingNewGroupTopic = Boolean(
+          lastMsg &&
+          replySendOpts({
+            chatType: firstMsg.chatType,
+            chatMode: mode,
+            threadId: firstMsg.threadId,
+            messageId: lastMsg.messageId,
+            replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
+          }).replyInThread &&
+          !firstMsg.threadId,
+        );
+        if (openingNewGroupTopic) {
+          // Each group-root message opens an independent topic session, so do
+          // not block unrelated root messages behind this run.
+          releaseQueue();
+        }
         await runAgentBatch({
           channel,
           executor,
@@ -385,6 +408,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           controls,
           cotClient,
           callbackAuth,
+          callbackRegistry,
           terminalActionAuth,
           activePolicyFingerprints,
           lastRunModelByScope,
@@ -396,7 +420,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } catch (err) {
         log.fail('flush', err);
       } finally {
-        pending.unblock(scope);
+        releaseQueue();
         log.info('flush', 'end');
       }
     });
@@ -464,6 +488,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           callbackAuth,
           terminalActionAuth,
           callbackPolicyFingerprintForScope: (scope) => activePolicyFingerprints.get(scope),
+          openingRunScopesForChat: (cid) =>
+            [...(openingGroupThreads.get(cid) ?? [])].map((entry) => entry.runScope),
           callbackRegistry,
         });
       }).catch((err) => log.fail('cardAction', err));
@@ -770,15 +796,33 @@ async function sendForwardFetchFailedHint(
 }
 
 interface OpeningGroupThread {
+  runScope: string;
   anchorMessageIds: Set<string>;
   linkedChildScopes: Set<string>;
+  discoveredThreadId?: string;
+  sessionReset?: boolean;
 }
 
-function matchesOpeningGroupThread(
-  entry: OpeningGroupThread | undefined,
+function findMatchingOpeningGroupThread(
+  entries: Set<OpeningGroupThread> | undefined,
   msg: NormalizedMessage,
-): boolean {
-  return Boolean(entry && (!msg.rootId || entry.anchorMessageIds.has(msg.rootId)));
+): OpeningGroupThread | undefined {
+  if (!entries || entries.size === 0) return undefined;
+  if (msg.threadId) {
+    for (const entry of entries) {
+      if (entry.discoveredThreadId === msg.threadId) return entry;
+    }
+  }
+  if (msg.rootId) {
+    for (const entry of entries) {
+      if (entry.anchorMessageIds.has(msg.rootId)) return entry;
+    }
+    return undefined;
+  }
+  if (entries.size === 1) {
+    return entries.values().next().value;
+  }
+  return undefined;
 }
 
 interface IntakeDeps {
@@ -793,7 +837,7 @@ interface IntakeDeps {
   controls: Controls;
   chatModeCache: ChatModeCache;
   logThreadModeOverride: LogThreadModeOverride;
-  openingGroupThreads: Map<string, OpeningGroupThread>;
+  openingGroupThreads: Map<string, Set<OpeningGroupThread>>;
   executor: RunExecutor;
   pool: ProcessPool;
   media: MediaCache;
@@ -945,8 +989,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
 
   const canFallbackToGroupScope = resolvedMode === 'group' && Boolean(threadId);
-  const openingEntry = canFallbackToGroupScope ? openingGroupThreads.get(msg.chatId) : undefined;
-  const matchesOpening = matchesOpeningGroupThread(openingEntry, emsg);
+  const matchedOpening = canFallbackToGroupScope
+    ? findMatchingOpeningGroupThread(openingGroupThreads.get(msg.chatId), emsg)
+    : undefined;
+  if (matchedOpening && threadId && !matchedOpening.discoveredThreadId) {
+    matchedOpening.discoveredThreadId = threadId;
+  }
 
   const commandContext: Parameters<typeof tryHandleCommand>[0] = {
     channel,
@@ -954,7 +1002,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     scope,
     chatMode,
     ...(canFallbackToGroupScope ? { fallbackGroupScope: msg.chatId } : {}),
-    ...(matchesOpening ? { fallbackActiveGroupScope: msg.chatId } : {}),
+    ...(matchedOpening
+      ? {
+          fallbackActiveGroupScope: matchedOpening.runScope,
+          onFallbackSessionReset: () => {
+            matchedOpening.sessionReset = true;
+          },
+        }
+      : {}),
     sessions,
     workspaces,
     agent,
@@ -980,8 +1035,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
   if (await tryHandleUnsupportedCodexSlashCommand(commandContext)) return;
 
-  if (matchesOpening && openingEntry) {
-    openingEntry.linkedChildScopes.add(scope);
+  if (matchedOpening) {
+    matchedOpening.linkedChildScopes.add(scope);
     pending.block(scope);
   }
 
@@ -993,14 +1048,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // ahead of messages already queued in `pending`.
   const shouldAttemptSteer =
     getBusyMessageMode(controls.cfg) === 'steer' &&
-    !matchesOpening &&
+    !matchedOpening &&
     !emsg.content.trim().startsWith('/') &&
     Boolean(activeRuns.get(scope)?.run.steer);
   if (shouldAttemptSteer || steerWrites.has(scope)) {
     await enqueueScopeChain(steerWrites, scope, async () => {
       const current =
         getBusyMessageMode(controls.cfg) === 'steer' &&
-        !matchesOpening &&
+        !matchedOpening &&
         !emsg.content.trim().startsWith('/') &&
         !pending.has(scope)
           ? activeRuns.get(scope)
@@ -1092,10 +1147,11 @@ interface RunBatchDeps {
   controls: Controls;
   cotClient: CotClient;
   callbackAuth?: CallbackAuth;
+  callbackRegistry?: CallbackRegistryStore;
   terminalActionAuth: TerminalActionAuth;
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
-  openingGroupThreads: Map<string, OpeningGroupThread>;
+  openingGroupThreads: Map<string, Set<OpeningGroupThread>>;
   pending: PendingQueue;
   scope: string;
   mode: ChatMode;
@@ -1114,6 +1170,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     controls,
     cotClient,
     callbackAuth,
+    callbackRegistry,
     terminalActionAuth,
     activePolicyFingerprints,
     lastRunModelByScope,
@@ -1185,7 +1242,17 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // the user is pointing at. An already-engaged topic keeps that history in its
   // resumed session, so we skip the fetch there.
   let topicContext: QuotedContext[] = [];
-  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
+  const hasExistingTopicSession =
+    Boolean(sessions.getRaw(scope)) ||
+    Boolean(
+      sessionCatalog?.entries().some(
+        (entry) =>
+          entry.scopeId === scope &&
+          entry.status === 'active' &&
+          entry.agentId === controls.profileConfig.agentKind,
+      ),
+    );
+  if (mode === 'topic' && threadId && !hasExistingTopicSession) {
     const exclude = new Set([...batchIds, ...quoteTargets]);
     topicContext = await fetchTopicContext(channel, threadId, {
       maxMessages: 40,
@@ -1218,20 +1285,28 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
   });
   const openingNewGroupTopic = Boolean(sendOpts.replyInThread && !threadId);
-  const ownsOpeningEntry = openingNewGroupTopic && !openingGroupThreads.has(chatId);
-  const openingEntry: OpeningGroupThread | undefined = ownsOpeningEntry
+  const runScope = openingNewGroupTopic ? `${chatId}:opening:${lastMsg.messageId}` : scope;
+  const openingEntry: OpeningGroupThread | undefined = openingNewGroupTopic
     ? {
+        runScope,
         anchorMessageIds: new Set(batch.map((m) => m.messageId)),
         linkedChildScopes: new Set<string>(),
       }
     : undefined;
   if (openingEntry) {
-    openingGroupThreads.set(chatId, openingEntry);
+    let entries = openingGroupThreads.get(chatId);
+    if (!entries) {
+      entries = new Set<OpeningGroupThread>();
+      openingGroupThreads.set(chatId, entries);
+    }
+    entries.add(openingEntry);
   }
   const releaseOpeningEntry = (): void => {
     if (!openingEntry) return;
-    if (openingGroupThreads.get(chatId) === openingEntry) {
-      openingGroupThreads.delete(chatId);
+    const entries = openingGroupThreads.get(chatId);
+    if (entries) {
+      entries.delete(openingEntry);
+      if (entries.size === 0) openingGroupThreads.delete(chatId);
     }
     for (const childScope of openingEntry.linkedChildScopes) {
       pending.unblock(childScope);
@@ -1252,9 +1327,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   if (cotMessages !== 'off' && openingNewGroupTopic) {
     log.info('cot', 'skip-opening-group-topic', { scope, messageId: lastMsg.messageId });
   }
-  const prevModel = lastRunModelByScope.get(scope);
+  const prevModel = openingNewGroupTopic ? undefined : lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
-  lastRunModelByScope.set(scope, modelSelection);
+  if (!openingNewGroupTopic) {
+    lastRunModelByScope.set(scope, modelSelection);
+  }
   let attachmentBatch: LandedBatch | undefined;
   try {
     const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
@@ -1327,11 +1404,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     controls.profileConfig.agentKind === 'codex'
       ? codexCapability(controls.profileConfig)
       : claudeCapability(controls.profileConfig);
+  const policyAttachments = attachments.map(toPolicyAttachment);
   const flow = await startRunFlow({
-    scopeId: scope,
+    scopeId: runScope,
+    workspaceScopeId: scope,
+    freshSession: openingNewGroupTopic,
     scope: scopeContext,
     prompt,
-    attachments: attachments.map(toPolicyAttachment),
+    attachments: policyAttachments,
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,
@@ -1354,9 +1434,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     },
   });
   if (!flow.ok) {
-    log.info('run-flow', 'rejected', { scope, code: flow.rejectReason.code });
+    log.info('run-flow', 'rejected', { scope: runScope, code: flow.rejectReason.code });
     log.warn('policy', 'denied', {
-      scope,
+      scope: runScope,
       source: 'im',
       code: flow.rejectReason.code,
     });
@@ -1365,25 +1445,45 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }
 
   const { execution, cwdRealpath: cwd } = flow;
-  activePolicyFingerprints.set(scope, flow.policy.policyFingerprint);
+  activePolicyFingerprints.set(runScope, flow.policy.policyFingerprint);
   const handle = execution.handle;
   const eventStream = execution.subscribe();
   if (flow.resumeFrom) {
-    log.info('session', 'resume', { sessionId: flow.resumeFrom, cwd });
+    log.info('session', 'resume', { scope: runScope, sessionId: flow.resumeFrom, cwd });
   } else {
-    log.info('session', 'fresh', { cwd });
+    log.info('session', 'fresh', { scope: runScope, cwd });
   }
+  let observedSystemEvent: Extract<AgentEvent, { type: 'system' }> | undefined;
+  let boundTopic:
+    | { threadId: string; scope: string; policy: RunPolicyAllow }
+    | undefined;
   const recordSession = (evt: AgentEvent): void => {
-    recordRunSessionEvent({
-      scopeId: scope,
-      sessions,
-      sessionCatalog,
-      capability,
-      policy: flow.policy,
-      event: evt,
-    });
+    if (evt.type === 'system' && (evt.sessionId || evt.threadId)) {
+      observedSystemEvent = evt;
+    }
+    if (openingNewGroupTopic) {
+      if (boundTopic && !openingEntry?.sessionReset) {
+        recordRunSessionEvent({
+          scopeId: boundTopic.scope,
+          sessions,
+          sessionCatalog,
+          capability,
+          policy: boundTopic.policy,
+          event: evt,
+        });
+      }
+    } else {
+      recordRunSessionEvent({
+        scopeId: scope,
+        sessions,
+        sessionCatalog,
+        capability,
+        policy: flow.policy,
+        event: evt,
+      });
+    }
     if (evt.type === 'system' && evt.sessionId) {
-      log.info('session', 'set', { sessionId: evt.sessionId });
+      log.info('session', 'set', { scope: boundTopic?.scope ?? runScope, sessionId: evt.sessionId });
     }
     // Ground truth for "which model is actually running": claude reports the
     // model it loaded in its init event. Logging requested-vs-actual reveals
@@ -1396,8 +1496,88 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
     }
     if (evt.type === 'system' && evt.threadId) {
-      log.info('session', 'set-thread', { threadId: evt.threadId });
+      log.info('session', 'set-thread', { scope: boundTopic?.scope ?? runScope, threadId: evt.threadId });
     }
+  };
+  const tryBindOpenedTopic = async (
+    replyMessageId?: string,
+    opts?: { allowAnchorLookup?: boolean },
+  ): Promise<void> => {
+    if (!openingNewGroupTopic || openingEntry?.sessionReset) return;
+    if (boundTopic) {
+      if (observedSystemEvent) {
+        recordRunSessionEvent({
+          scopeId: boundTopic.scope,
+          sessions,
+          sessionCatalog,
+          capability,
+          policy: boundTopic.policy,
+          event: observedSystemEvent,
+        });
+      }
+      return;
+    }
+    let resolvedThreadId = openingEntry?.discoveredThreadId;
+    if (!resolvedThreadId && replyMessageId) {
+      resolvedThreadId = await lookupMessageThreadId(channel, replyMessageId);
+    }
+    if (!resolvedThreadId && opts?.allowAnchorLookup) {
+      resolvedThreadId = await lookupMessageThreadId(channel, lastMsg.messageId);
+    }
+    if (!resolvedThreadId) return;
+    const topicScope = `${chatId}:${resolvedThreadId}`;
+    const topicPolicy = evaluateRunPolicy({
+      scope: { ...scopeContext, threadId: resolvedThreadId },
+      attachments: policyAttachments,
+      prompt,
+      requestedCwd: cwd,
+      cwdRealpath: cwd,
+      access: accessDecision,
+      capability,
+      profileConfig: controls.profileConfig,
+      now: Date.now(),
+      codexHome: controls.profileConfig.codex?.codexHome,
+      inheritCodexHome: controls.profileConfig.codex?.inheritCodexHome,
+    });
+    if (!topicPolicy.ok) return;
+    if (workspaces.cwdFor(chatId) && !workspaces.cwdFor(topicScope)) {
+      workspaces.setCwd(topicScope, cwd);
+    }
+    const groupIdle = sessions.getIdleTimeoutMinutes(chatId);
+    if (groupIdle !== undefined && sessions.getIdleTimeoutMinutes(topicScope) === undefined) {
+      sessions.setIdleTimeoutMinutes(topicScope, groupIdle);
+    }
+    lastRunModelByScope.set(topicScope, modelSelection);
+    if (observedSystemEvent) {
+      recordRunSessionEvent({
+        scopeId: topicScope,
+        sessions,
+        sessionCatalog,
+        capability,
+        policy: topicPolicy,
+        event: observedSystemEvent,
+      });
+    }
+    if (callbackRegistry) {
+      await callbackRegistry
+        .rebindRunScope(execution.runId, topicScope, topicPolicy.policyFingerprint)
+        .catch((err) => {
+          log.warn('callback-registry', 'rebind-topic-scope-failed', {
+            scope: topicScope,
+            runId: execution.runId,
+            err: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
+    boundTopic = { threadId: resolvedThreadId, scope: topicScope, policy: topicPolicy };
+    if (openingEntry) openingEntry.discoveredThreadId = resolvedThreadId;
+    log.info('session', 'topic-bound', {
+      fromScope: runScope,
+      scope: topicScope,
+      threadId: resolvedThreadId,
+      ...(observedSystemEvent?.sessionId ? { sessionId: observedSystemEvent.sessionId } : {}),
+      ...(observedSystemEvent?.threadId ? { agentThreadId: observedSystemEvent.threadId } : {}),
+    });
   };
 
   // Resolve idle-timeout for this run: scope override (on SessionEntry) wins
@@ -1422,22 +1602,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (getShowToolCalls(controls.cfg)) return state;
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
-  const cardRenderOptions: RunCardRenderOptions = {
-    ...(callbackAuth
-      ? {
-          signCallback: (action: string) =>
-            callbackAuth.sign({
-              runId: execution.runId,
-              scope,
-              chatId,
-              operatorOpenId: firstMsg.senderId,
-              action,
-              policyFingerprint: flow.policy.policyFingerprint,
-              ttlMs: 24 * 60 * 60 * 1000,
-            }),
-        }
-      : {}),
-    signTerminalAction: (prompt) => terminalActionAuth.sign({ chatId, scope, prompt }),
+  const buildCardRenderOptions = (): RunCardRenderOptions => {
+    const terminalScope = boundTopic?.scope ?? (openingNewGroupTopic ? chatId : scope);
+    return {
+      ...(callbackAuth
+        ? {
+            signCallback: (action: string) =>
+              callbackAuth.sign({
+                runId: execution.runId,
+                scope: runScope,
+                chatId,
+                operatorOpenId: firstMsg.senderId,
+                action,
+                policyFingerprint: flow.policy.policyFingerprint,
+                ttlMs: 24 * 60 * 60 * 1000,
+              }),
+          }
+        : {}),
+      signTerminalAction: (prompt) => terminalActionAuth.sign({ chatId, scope: terminalScope, prompt }),
+    };
   };
   let terminalActionDeclaration: TerminalActionDeclaration | undefined;
   let terminalActionDeclarationLoaded = false;
@@ -1463,7 +1646,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   };
   const runTiming: { durationMs?: number } = {};
   const renderOptionsForState = (state: RunState): RunCardRenderOptions => ({
-    ...cardRenderOptions,
+    ...buildCardRenderOptions(),
     ...(runTopic ? { runTopic } : {}),
     terminalActionsMode,
     ...(terminalActionDeclaration ? { terminalActions: terminalActionDeclaration } : {}),
@@ -1633,7 +1816,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               return;
             }
             if (controls.profileConfig.agentKind === 'codex') return;
-            await sendFinalReply({
+            const sentMsgId = await sendFinalReply({
               channel,
               chatId,
               scope,
@@ -1642,6 +1825,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               sendOpts,
               cardRenderOptions: renderOptionsForState(state),
             });
+            await tryBindOpenedTopic(sentMsgId);
           },
         });
       } catch (err) {
@@ -1650,12 +1834,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
       if (retriedEmptyResume) return;
+      if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+        const streamResult = await progress.settled.catch(() => undefined);
+        await tryBindOpenedTopic(extractStreamMessageId(streamResult));
+      }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
       if (
         controls.profileConfig.agentKind === 'codex' &&
         (progressStreamFailed || !progress.opened() || progress.abandoned() || latestState.finalText?.trim())
       ) {
-        await sendFinalReply({
+        const sentMsgId = await sendFinalReply({
           channel,
           chatId,
           scope,
@@ -1664,6 +1852,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           sendOpts,
           cardRenderOptions: renderOptionsForState(latestState),
         });
+        await tryBindOpenedTopic(sentMsgId);
       }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
@@ -1728,9 +1917,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         progressStreamFailed = true;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
+      if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+        const streamResult = await progress.settled.catch(() => undefined);
+        await tryBindOpenedTopic(extractStreamMessageId(streamResult));
+      }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
       if (await retryEmptyResumedRun(latestState)) return;
-      await sendFinalReply({
+      const sentMsgId = await sendFinalReply({
         channel,
         chatId,
         scope,
@@ -1740,6 +1933,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         sendOpts,
         cardRenderOptions: renderOptionsForState(latestState),
       });
+      await tryBindOpenedTopic(sentMsgId);
       recallProgressContainingFinalAnswer(channel, progress, latestState, scope);
     } else {
       // text mode: drain the agent stream without sending anything during
@@ -1758,7 +1952,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       await loadTerminalActionDeclaration(finalState);
       await loadRunTopic(finalState);
       if (await retryEmptyResumedRun(finalState)) return;
-      await sendFinalReply({
+      const sentMsgId = await sendFinalReply({
         channel,
         chatId,
         scope,
@@ -1770,11 +1964,20 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         sendOpts,
         cardRenderOptions: renderOptionsForState(finalState),
       });
+      await tryBindOpenedTopic(sentMsgId);
     }
   } catch (err) {
     log.fail('stream', err);
   } finally {
-    activePolicyFingerprints.delete(scope);
+    if (openingNewGroupTopic && !boundTopic && !openingEntry?.sessionReset) {
+      await tryBindOpenedTopic(undefined, { allowAnchorLookup: true }).catch((err) => {
+        log.warn('session', 'topic-bind-finally-failed', {
+          scope: runScope,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+    activePolicyFingerprints.delete(runScope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
   } finally {
@@ -1947,6 +2150,13 @@ async function recallStreamedMessage(
   }
 }
 
+function extractStreamMessageId(streamResult: unknown): string | undefined {
+  const receipt = streamResult as { messageId?: unknown } | undefined;
+  return typeof receipt?.messageId === 'string' && receipt.messageId.trim()
+    ? receipt.messageId
+    : undefined;
+}
+
 async function sendFinalReply(input: {
   channel: LarkChannel;
   chatId: string;
@@ -1956,13 +2166,13 @@ async function sendFinalReply(input: {
   forceCard?: boolean;
   sendOpts: { replyTo: string; replyInThread?: boolean };
   cardRenderOptions: RunCardRenderOptions;
-}): Promise<void> {
+}): Promise<string | undefined> {
   const body = renderText(input.state);
 
   // 纯文字没有正文时跳过；结果卡仍需保留状态与统计。
   if (!body.trim() && input.replyMode !== 'card' && !input.forceCard) {
     log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
-    return;
+    return undefined;
   }
 
   if (input.replyMode === 'card' || input.forceCard) {
@@ -1973,6 +2183,7 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'card');
     log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
+    return result.messageId;
   } else if (input.replyMode === 'markdown') {
     if (body.trim()) {
       const result = await input.channel.send(
@@ -1982,6 +2193,7 @@ async function sendFinalReply(input: {
       );
       requireMessageReceipt(result, 'markdown');
       log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
+      return result.messageId;
     }
   } else if (body.trim()) {
     const result = await input.channel.send(
@@ -1991,7 +2203,9 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'text');
     log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+    return result.messageId;
   }
+  return undefined;
 }
 
 function cotResultState(state: RunState): RunState {

@@ -93,6 +93,28 @@ export class CallbackRegistryStore {
     });
   }
 
+  async rebindRunScope(runId: string, scope: string, policyFingerprint: string): Promise<boolean> {
+    if (this.closed) return false;
+    return this.transaction((state) => {
+      let updated = false;
+      for (const context of Object.values(state.runs)) {
+        if (context.runId === runId) {
+          context.scope = scope;
+          context.policyFingerprint = policyFingerprint;
+          updated = true;
+        }
+      }
+      for (const registration of Object.values(state.registrations)) {
+        if (registration.runId === runId) {
+          registration.scope = scope;
+          registration.policyFingerprint = policyFingerprint;
+          updated = true;
+        }
+      }
+      return updated;
+    });
+  }
+
   async close(): Promise<void> {
     if (this.closed) { await this.serial; return; }
     this.closed = true;
