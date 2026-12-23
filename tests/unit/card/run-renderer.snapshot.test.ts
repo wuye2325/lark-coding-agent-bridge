@@ -770,6 +770,50 @@ describe('run card renderer snapshots', () => {
     expect(json).toContain('Agent 错误因载荷预算截断');
   });
 
+  it('renders actionable guidance, retry note, and collapsed diagnostic panel even when tool details are hidden', () => {
+    const state = stateFrom([
+      {
+        type: 'error',
+        message:
+          '模型服务网络连接失败（并非任务本身问题）。\n处理建议：请稍后重新发送刚才的消息；如连续失败，请检查本机网络或代理设置。',
+        rawError:
+          'workspace routing discovery failed\nstderr: Connection failed via user@example.com: error sending request',
+        retryAttempts: 1,
+        terminationReason: 'failed',
+      },
+    ]);
+
+    const card = renderCard(state, {
+      agentName: '🤖 Codex',
+      workspaceName: 'demo',
+      showToolDetails: false,
+    }) as {
+      body?: {
+        elements?: Array<{
+          tag?: string;
+          expanded?: boolean;
+          header?: { title?: { content?: string } };
+        }>;
+      };
+    };
+    const json = JSON.stringify(card);
+    const panel = card.body?.elements?.find(
+      (element) =>
+        element.tag === 'collapsible_panel' &&
+        element.header?.title?.content?.includes('诊断记录 · 错误详情'),
+    );
+
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(14_000);
+    expect(json).toContain('模型服务网络连接失败');
+    expect(json).toContain('处理建议');
+    expect(json).toContain('已自动重试 1 次仍未连通。');
+    expect(panel).toBeDefined();
+    expect(panel?.expanded).toBe(false);
+    expect(json).toContain('workspace routing discovery failed');
+    expect(json).toContain('user[at]example.com');
+    expect(json).not.toContain('user@example.com');
+  });
+
   it('运行中仍只展示签名终止动作', () => {
     const running = JSON.stringify(renderCard(initialState, {
       signCallback: (action) => `token-for-${action}`,

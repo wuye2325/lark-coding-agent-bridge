@@ -30,6 +30,12 @@ export type AgentEvent =
       terminationReason: 'failed' | 'interrupted' | 'timeout';
       timeoutMinutes?: number;
       missingSessionId?: string;
+      /** Raw adapter/stderr diagnostic preserved for structured logs and collapsed card diagnostics. */
+      rawError?: string;
+      /** True only for transient transport failures safe to auto-retry before progress. */
+      retryable?: boolean;
+      /** Number of automatic transport retries already attempted before this terminal error. */
+      retryAttempts?: number;
     };
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';

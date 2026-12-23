@@ -449,6 +449,119 @@ describe('RunExecutor', () => {
     expect(reset).toHaveBeenCalledTimes(kind === 'twice' ? 1 : 0);
   });
 
+  it('retries retryable transport failure once before progress while preserving threadId', async () => {
+    const transient: AgentEvent = {
+      type: 'error',
+      message: '模型服务网络连接失败',
+      rawError: 'workspace routing discovery failed\nstderr: Connection failed: error sending request',
+      terminationReason: 'failed',
+      retryable: true,
+    };
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      events: [
+        [{ type: 'system', threadId: 'thread-orig' }, transient],
+        [
+          { type: 'system', threadId: 'thread-orig' },
+          { type: 'final_text', content: 'recovered' },
+          { type: 'done', threadId: 'thread-orig', terminationReason: 'normal' },
+        ],
+      ],
+    });
+    const h = await createHarness({ agent, maxTransportRetries: 1, transportRetryDelayMs: 0 });
+    const execution = await h.executor.submit({
+      scopeId: 'scope-transport-ok',
+      policy: policy(h.tmp.workspace),
+      threadId: 'thread-orig',
+    });
+
+    const events = await collect(execution.subscribe()) as AgentEvent[];
+    expect(agent.runOptions.map((o) => o.threadId)).toEqual(['thread-orig', 'thread-orig']);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(events).toContainEqual({ type: 'final_text', content: 'recovered' });
+    expect(events).toContainEqual({ type: 'done', threadId: 'thread-orig', terminationReason: 'normal' });
+  });
+
+  it('attaches retryAttempts when retryable transport failure exhausts retries', async () => {
+    const transient: AgentEvent = {
+      type: 'error',
+      message: '模型服务网络连接失败',
+      rawError: 'workspace routing discovery failed',
+      terminationReason: 'failed',
+      retryable: true,
+    };
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      events: [[transient], [transient]],
+    });
+    const h = await createHarness({ agent, maxTransportRetries: 1, transportRetryDelayMs: 0 });
+    const execution = await h.executor.submit({
+      scopeId: 'scope-transport-fail',
+      policy: policy(h.tmp.workspace),
+      threadId: 'thread-orig',
+    });
+
+    const events = await collect(execution.subscribe()) as AgentEvent[];
+    expect(agent.runOptions).toHaveLength(2);
+    expect(events).toEqual([{ ...transient, retryAttempts: 1 }]);
+  });
+
+  it.each(['tool_use', 'text', 'thinking'] as const)('does not retry retryable transport failure after %s progress', async (kind) => {
+    const progress: AgentEvent = kind === 'tool_use'
+      ? { type: 'tool_use', id: 't1', name: 'Bash', input: {} }
+      : kind === 'text'
+        ? { type: 'text', delta: 'partial' }
+        : { type: 'thinking', delta: 'reasoning' };
+    const transient: AgentEvent = {
+      type: 'error',
+      message: '模型服务网络连接失败',
+      terminationReason: 'failed',
+      retryable: true,
+    };
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      events: [[progress, transient], [{ type: 'done', terminationReason: 'normal' }]],
+    });
+    const h = await createHarness({ agent, maxTransportRetries: 1, transportRetryDelayMs: 0 });
+    const execution = await h.executor.submit({
+      scopeId: `scope-no-retry-${kind}`,
+      policy: policy(h.tmp.workspace),
+    });
+
+    const events = await collect(execution.subscribe()) as AgentEvent[];
+    expect(agent.runOptions).toHaveLength(1);
+    const err = events.find((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error');
+    expect(err?.retryAttempts).toBeUndefined();
+  });
+
+  it('cancels transport retry backoff immediately when stopped', async () => {
+    const transient: AgentEvent = {
+      type: 'error',
+      message: '模型服务网络连接失败',
+      terminationReason: 'failed',
+      retryable: true,
+    };
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      events: [[transient], [{ type: 'done', terminationReason: 'normal' }]],
+    });
+    const h = await createHarness({ agent, maxTransportRetries: 1, transportRetryDelayMs: 60_000 });
+    vi.useFakeTimers();
+    const execution = await h.executor.submit({
+      scopeId: 'scope-transport-stop',
+      policy: policy(h.tmp.workspace),
+    });
+    const eventsPromise = collect(execution.subscribe()) as Promise<AgentEvent[]>;
+    await vi.advanceTimersByTimeAsync(10);
+    await execution.stop();
+    const events = await eventsPromise;
+
+    expect(agent.runOptions).toHaveLength(1);
+    expect(events).toContainEqual(expect.objectContaining({ terminationReason: 'interrupted' }));
+    expect(h.activeRuns.get('scope-transport-stop')).toBeUndefined();
+    expect(h.pool.snapshot()).toMatchObject({ active: 0, waiting: 0 });
+  });
+
   it('stops and waits for the underlying run when execution is interrupted', async () => {
     const h = await createHarness({
       events: [{ type: 'text', delta: 'running' }],
@@ -492,6 +605,8 @@ async function createHarness(options: {
   poolCap?: number;
   agent?: AgentAdapter;
   callbackRegistry?: CallbackRegistryStore;
+  maxTransportRetries?: number;
+  transportRetryDelayMs?: number;
 }): Promise<{
   tmp: TmpProfile;
   agent: FakeAgentAdapter;
@@ -523,6 +638,8 @@ async function createHarness(options: {
       createRunId: () => `run-${nextRun++}`,
       now: () => 1000,
       postDoneExitGraceMs: 10,
+      ...(options.maxTransportRetries !== undefined ? { maxTransportRetries: options.maxTransportRetries } : {}),
+      ...(options.transportRetryDelayMs !== undefined ? { transportRetryDelayMs: options.transportRetryDelayMs } : {}),
     }),
   };
 }

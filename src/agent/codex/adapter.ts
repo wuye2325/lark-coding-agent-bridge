@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
@@ -16,7 +17,11 @@ import type {
   AgentRunOptions,
 } from '../types';
 import { buildCodexArgs } from './argv';
+import { enrichCodexError } from './error-diagnostics';
 import { CodexJsonlTranslator, type CodexFinishReason } from './jsonl';
+
+const MAX_STDERR_BYTES = 64 * 1024;
+const STDERR_DRAIN_TIMEOUT_MS = 250;
 
 export interface CodexAdapterOptions {
   binary: string;
@@ -126,10 +131,19 @@ export class CodexAdapter implements AgentAdapter {
     });
 
     const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
     let runtimeError: Error | null = null;
     let stderrBuffer = '';
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      const normalized = chunk.length > MAX_STDERR_BYTES
+        ? chunk.subarray(chunk.length - MAX_STDERR_BYTES)
+        : chunk;
+      stderrChunks.push(normalized);
+      stderrBytes += normalized.length;
+      while (stderrBytes > MAX_STDERR_BYTES && stderrChunks.length > 1) {
+        const dropped = stderrChunks.shift()!;
+        stderrBytes -= dropped.length;
+      }
       stderrBuffer += chunk.toString('utf8');
       let nl = stderrBuffer.indexOf('\n');
       while (nl !== -1) {
@@ -143,6 +157,11 @@ export class CodexAdapter implements AgentAdapter {
         }
         nl = stderrBuffer.indexOf('\n');
       }
+    });
+    child.stderr.on('end', () => {
+      const tail = stderrBuffer.trim();
+      stderrBuffer = '';
+      if (tail) log.warn('agent', 'stderr', { line: tail });
     });
 
     let stopReason: CodexFinishReason | undefined;
@@ -162,6 +181,12 @@ export class CodexAdapter implements AgentAdapter {
     return {
       runId: opts.runId,
       events: createEventStream(child, stderrChunks, () => runtimeError, () => stopReason),
+      destroy() {
+        child.kill('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.stdin.destroy();
+      },
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;
         stopReason = 'interrupted';
@@ -231,6 +256,37 @@ async function* createEventStream(
     }, 50);
   };
   child.once('exit', closeSilentStdout);
+  const enrichErrorEvent = async (
+    event: Extract<AgentEvent, { type: 'error' }>,
+    isExitFallback: boolean,
+  ): Promise<AgentEvent> => {
+    await waitForStderrDrain(child.stderr);
+    const activeStopReason = getStopReason();
+    if (activeStopReason) {
+      if (activeStopReason === 'failed') {
+        return { ...event, terminationReason: 'failed' };
+      }
+      return {
+        type: 'done',
+        threadId: translator.currentThreadId(),
+        terminationReason: activeStopReason,
+      };
+    }
+    const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+    const enriched = enrichCodexError({
+      message: event.message,
+      stderr,
+      nonTerminalErrors: translator.nonTerminalErrors(),
+      isExitFallback,
+    });
+    return {
+      ...event,
+      message: enriched.message,
+      ...(enriched.rawError ? { rawError: enriched.rawError } : {}),
+      ...(enriched.retryable ? { retryable: true } : {}),
+    };
+  };
+
   try {
     for await (const line of rl) {
       sawStdout = true;
@@ -242,7 +298,13 @@ async function* createEventStream(
       } catch {
         continue;
       }
-      yield* translator.translate(parsed);
+      for (const event of translator.translate(parsed)) {
+        if (event.type === 'error') {
+          yield await enrichErrorEvent(event, false);
+          return;
+        }
+        yield event;
+      }
     }
   } finally {
     if (silentExitTimer) clearTimeout(silentExitTimer);
@@ -266,9 +328,25 @@ async function* createEventStream(
   const runtimeError = getError();
   if (exitCode !== 0 && exitCode !== null) {
     if (!translator.terminalEmitted()) {
+      await waitForStderrDrain(child.stderr);
+      const lateStopReason = getStopReason();
+      if (lateStopReason) {
+        yield* translator.finish(lateStopReason);
+        return;
+      }
       const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
       const detail = stderr ? `: ${stderr.slice(0, 500)}` : '';
-      yield* translator.fail(`codex exited with code ${exitCode}${detail}`);
+      const fallbackMessage = `codex exited with code ${exitCode}${detail}`;
+      const enriched = enrichCodexError({
+        message: fallbackMessage,
+        stderr,
+        nonTerminalErrors: translator.nonTerminalErrors(),
+        isExitFallback: true,
+      });
+      yield* translator.fail(enriched.message, {
+        rawError: enriched.rawError,
+        retryable: enriched.retryable,
+      });
     }
     return;
   }
@@ -277,7 +355,21 @@ async function* createEventStream(
     return;
   }
 
-  yield* translator.finish();
+  for (const event of translator.finish()) {
+    if (event.type === 'error') {
+      yield await enrichErrorEvent(event, true);
+      return;
+    }
+    yield event;
+  }
+}
+
+async function waitForStderrDrain(
+  stderr: Readable,
+  timeoutMs = STDERR_DRAIN_TIMEOUT_MS,
+): Promise<void> {
+  if (stderr.closed || stderr.readableEnded) return;
+  await once(stderr, 'close', { signal: AbortSignal.timeout(timeoutMs) }).catch(() => {});
 }
 
 async function waitForExitCode(child: CodexChild): Promise<number | null> {

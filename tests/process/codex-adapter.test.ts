@@ -373,6 +373,104 @@ describe('CodexAdapter process contract', () => {
     ]);
   });
 
+  it('enriches workspace routing discovery failures with stderr root cause and marks them retryable', async () => {
+    const fake = await createFakeCodex({
+      lines: [
+        { type: 'thread.started', thread_id: 'thread-routing-fail' },
+        { type: 'error', message: 'Reconnecting... 2/5 (workspace routing discovery failed)' },
+        { type: 'error', message: 'workspace routing discovery failed' },
+        { type: 'turn.failed', error: { message: 'workspace routing discovery failed' } },
+      ],
+      stderr:
+        '2026-12-23T03:06:12.123456Z ERROR codex_models_manager::manager: failed to refresh available models: Connection failed: error sending request\n',
+      exitCode: 1,
+    });
+    cleanup.push(fake.dir);
+
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-routing-fail',
+      prompt: 'hello',
+      cwd: await realpath(fake.dir),
+    });
+
+    const events = await collect(run.events);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toEqual({ type: 'system', threadId: 'thread-routing-fail' });
+    const err = events[1] as Extract<AgentEvent, { type: 'error' }>;
+    expect(err.type).toBe('error');
+    expect(err.terminationReason).toBe('failed');
+    expect(err.message).toContain('模型服务网络连接失败');
+    expect(err.message).toContain('处理建议');
+    expect(err.message).not.toBe('workspace routing discovery failed');
+    expect(err.rawError).toContain('workspace routing discovery failed');
+    expect(err.rawError).toContain('Connection failed: error sending request');
+    expect(err.retryable).toBe(true);
+  });
+
+  it('waits briefly for delayed stderr after turn.failed so transport root cause is not lost', async () => {
+    const fake = await createFakeCodex({
+      lines: [
+        { type: 'thread.started', thread_id: 'thread-delayed-stderr' },
+        { type: 'turn.failed', error: { message: 'workspace routing discovery failed' } },
+      ],
+      stderr:
+        '2026-12-23T03:06:12.123456Z ERROR codex_models_manager::manager: failed to refresh available models: Connection failed: error sending request\n',
+      stderrDelayMs: 30,
+      exitCode: 1,
+    });
+    cleanup.push(fake.dir);
+
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-delayed-stderr',
+      prompt: 'hello',
+      cwd: await realpath(fake.dir),
+    });
+
+    const events = await collect(run.events);
+    const err = events.find((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error');
+    expect(err).toBeDefined();
+    expect(err!.rawError).toContain('Connection failed: error sending request');
+    expect(err!.retryable).toBe(true);
+  });
+
+  it('keeps non-retryable turn.failed errors unretried and gives auth guidance on 401 stderr', async () => {
+    const denied = await createFakeCodex({
+      lines: [{ type: 'turn.failed', error: { message: 'command denied' } }],
+      exitCode: 1,
+    });
+    cleanup.push(denied.dir);
+    const deniedEvents = await collect(
+      new CodexAdapter({ binary: denied.path, profileStateDir: denied.dir }).run({
+        runId: 'run-denied',
+        prompt: 'hello',
+        cwd: await realpath(denied.dir),
+      }).events,
+    );
+    expect(deniedEvents).toEqual([
+      { type: 'error', message: 'command denied', terminationReason: 'failed' },
+    ]);
+
+    const auth = await createFakeCodex({
+      lines: [{ type: 'turn.failed', error: { message: 'workspace routing discovery failed' } }],
+      stderr: '2026-12-23T03:06:12.123456Z ERROR codex_api::client: 401 Unauthorized\n',
+      exitCode: 1,
+    });
+    cleanup.push(auth.dir);
+    const authEvents = await collect(
+      new CodexAdapter({ binary: auth.path, profileStateDir: auth.dir }).run({
+        runId: 'run-auth',
+        prompt: 'hello',
+        cwd: await realpath(auth.dir),
+      }).events,
+    );
+    const err = authEvents[0] as Extract<AgentEvent, { type: 'error' }>;
+    expect(err.type).toBe('error');
+    expect(err.message).toContain('鉴权失败');
+    expect(err.message).toContain('检查 Codex 登录状态');
+    expect(err.rawError).toContain('401 Unauthorized');
+    expect(err.retryable).toBeFalsy();
+  });
+
   it('surfaces spawn errors as stream error events', async () => {
     let run: ReturnType<CodexAdapter['run']>;
     if (process.platform === 'win32') {
@@ -455,6 +553,7 @@ async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]>
 async function createFakeCodex(options: {
   lines: unknown[];
   stderr?: string;
+  stderrDelayMs?: number;
   exitCode?: number;
   exitDelayMs?: number;
 }): Promise<FakeBinary> {
@@ -488,8 +587,14 @@ async function createFakeCodex(options: {
       '  }));',
       `  const lines = ${JSON.stringify(options.lines)};`,
       '  for (const line of lines) console.log(JSON.stringify(line));',
-      options.stderr ? `  process.stderr.write(${JSON.stringify(options.stderr)});` : '',
-      `  setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,
+      options.stderr
+        ? options.stderrDelayMs
+          ? `  setTimeout(() => { process.stderr.write(${JSON.stringify(options.stderr)}); process.exit(${options.exitCode ?? 0}); }, ${options.stderrDelayMs});`
+          : `  process.stderr.write(${JSON.stringify(options.stderr)});`
+        : '',
+      options.stderr && options.stderrDelayMs
+        ? ''
+        : `  setTimeout(() => process.exit(${options.exitCode ?? 0}), ${options.exitDelayMs ?? 0});`,
       '});',
     ].filter(Boolean).join('\n'),
     'utf8',

@@ -105,4 +105,19 @@ describe('renderProgressMarkdown', () => {
   it('returns empty string for empty finished states', () => {
     expect(renderProgressMarkdown(makeState([], { terminal: 'done', footer: null }))).toBe('');
   });
+
+  it('renders actionable error guidance and automatic retry count in text and progress markdown', () => {
+    const state = makeState([], {
+      terminal: 'error',
+      footer: null,
+      errorMsg: '模型服务网络连接失败（并非任务本身问题）。\n处理建议：请稍后重新发送刚才的消息。',
+      errorRetryAttempts: 1,
+    });
+
+    for (const rendered of [renderText(state), renderProgressMarkdown(state)]) {
+      expect(rendered).toContain('模型服务网络连接失败');
+      expect(rendered).toContain('处理建议');
+      expect(rendered).toContain('已自动重试 1 次仍未连通。');
+    }
+  });
 });

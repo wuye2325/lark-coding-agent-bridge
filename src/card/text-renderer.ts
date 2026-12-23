@@ -100,7 +100,10 @@ function terminalOrFooterLine(state: RunState): string | undefined {
     return `_⏱ ${mins} 分钟无响应,已自动终止_`;
   }
   if (state.terminal === 'error' && state.errorMsg) {
-    return `⚠️ agent 失败:${state.errorMsg}`;
+    const retryNote = state.errorRetryAttempts
+      ? `\n已自动重试 ${state.errorRetryAttempts} 次仍未连通。`
+      : '';
+    return `⚠️ agent 失败:${state.errorMsg}${retryNote}`;
   }
   if (state.terminal === 'running' && state.footer) {
     return footerLine(state.footer);

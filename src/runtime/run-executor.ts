@@ -18,6 +18,8 @@ export interface RunExecutorDeps {
   callbackRegistry?: CallbackRegistryStore;
   stopReapGraceMs?: number;
   noProgressTimeoutMs?: () => number;
+  maxTransportRetries?: number;
+  transportRetryDelayMs?: number;
 }
 
 export interface SubmitRunInput {
@@ -54,6 +56,8 @@ export interface RunExecution {
 }
 
 const DEFAULT_POST_DONE_EXIT_GRACE_MS = 2000;
+const DEFAULT_MAX_TRANSPORT_RETRIES = 1;
+const DEFAULT_TRANSPORT_RETRY_DELAY_MS = 2000;
 
 export class RunExecutor {
   private readonly agent: AgentAdapter;
@@ -65,6 +69,8 @@ export class RunExecutor {
   private readonly callbackRegistry?: CallbackRegistryStore;
   private readonly stopReapGraceMs: number;
   private readonly defaultNoProgressTimeoutMs: () => number;
+  private readonly maxTransportRetries: number;
+  private readonly transportRetryDelayMs: number;
 
   constructor(deps: RunExecutorDeps) {
     this.agent = deps.agent;
@@ -76,6 +82,8 @@ export class RunExecutor {
     this.callbackRegistry = deps.callbackRegistry;
     this.stopReapGraceMs = deps.stopReapGraceMs ?? 2000;
     this.defaultNoProgressTimeoutMs = deps.noProgressTimeoutMs ?? (() => 60 * 60_000);
+    this.maxTransportRetries = Math.max(0, deps.maxTransportRetries ?? DEFAULT_MAX_TRANSPORT_RETRIES);
+    this.transportRetryDelayMs = Math.max(0, deps.transportRetryDelayMs ?? DEFAULT_TRANSPORT_RETRY_DELAY_MS);
   }
 
   async hasSession(sessionId: string, cwd: string): Promise<boolean> {
@@ -191,6 +199,7 @@ export class RunExecutor {
     let cleaned = false;
     let stopping: Promise<void> | undefined;
     let stopRequested = false;
+    let cancelRetryWait: (() => void) | undefined;
     let progressTimer: ReturnType<typeof setTimeout> | undefined;
     let reapTimer: ReturnType<typeof setTimeout> | undefined;
     let forcedTerminal: AgentEvent | undefined;
@@ -210,6 +219,7 @@ export class RunExecutor {
     const stop = (): Promise<void> => {
       if (stopping) return stopping;
       stopRequested = true;
+      cancelRetryWait?.();
       if (progressTimer) clearTimeout(progressTimer);
       forcedTerminal ??= {
         type: 'error' as const, message: '运行已被停止', terminationReason: 'interrupted' as const,
@@ -314,37 +324,98 @@ export class RunExecutor {
       })();
       return runTopicSnapshotReady;
     };
+    const maxTransportRetries = this.maxTransportRetries;
+    const transportRetryDelayMs = this.transportRetryDelayMs;
+    const waitRetryDelay = (ms: number): Promise<void> => {
+      if (ms <= 0 || stopRequested) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer);
+          if (cancelRetryWait === done) cancelRetryWait = undefined;
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        timer.unref?.();
+        cancelRetryWait = done;
+      });
+    };
     const recoveredEvents = async function* (): AsyncGenerator<AgentEvent> {
-      let retried = false;
+      let sessionRetried = false;
+      let transportRetries = 0;
       while (true) {
         let progressed = false;
-        let retry = false;
+        let retryKind: 'session' | 'transport' | undefined;
+        let retryEvent: Extract<AgentEvent, { type: 'error' }> | undefined;
         for await (const event of run.events) {
           if (stopRequested) {
             yield forcedTerminal!;
             return;
           }
-          if (event.type === 'error' && input.sessionId && input.onSessionInvalid && !retried && !progressed
+          if (event.type === 'error' && input.sessionId && input.onSessionInvalid && !sessionRetried && !progressed
             && event.terminationReason === 'failed'
             && /No conversation found with session ID(?::|\s|$)/i.test(event.message)) {
-            retry = true;
+            retryKind = 'session';
+            break;
+          }
+          if (
+            event.type === 'error' &&
+            event.terminationReason === 'failed' &&
+            event.retryable === true &&
+            !progressed &&
+            transportRetries < maxTransportRetries
+          ) {
+            retryKind = 'transport';
+            retryEvent = event;
             break;
           }
           if (isProgressEvent(event) || (event.type === 'thinking' && event.delta.length > 0)) progressed = true;
-          yield event;
+          if (event.type === 'error' && transportRetries > 0) {
+            yield { ...event, retryAttempts: transportRetries };
+          } else {
+            yield event;
+          }
           if (isTerminalEvent(event)) return;
         }
-        if (!retry) {
+        if (!retryKind) {
           yield forcedTerminal ?? { type: 'error', message: '代理事件流结束但未返回结果', terminationReason: 'failed' };
           return;
         }
-        retried = true;
+        if (retryKind === 'session') {
+          sessionRetried = true;
+          if (!await run.waitForExit(2000)) run.destroy?.();
+          if (stopRequested) {
+            yield forcedTerminal!;
+            return;
+          }
+          await input.onSessionInvalid!();
+          if (stopRequested) {
+            yield forcedTerminal!;
+            return;
+          }
+          log.warn('run', 'session-fallback', dimensions);
+          run = agent.run({ ...runOptions, sessionId: undefined });
+          continue;
+        }
+        transportRetries++;
         if (!await run.waitForExit(2000)) run.destroy?.();
-        if (stopRequested) return;
-        await input.onSessionInvalid!();
-        if (stopRequested) return;
-        log.warn('run', 'session-fallback', dimensions);
-        run = agent.run({ ...runOptions, sessionId: undefined });
+        if (stopRequested) {
+          yield forcedTerminal!;
+          return;
+        }
+        log.warn('run', 'transport-retry', {
+          ...dimensions,
+          attempt: transportRetries,
+          maxRetries: maxTransportRetries,
+          delayMs: transportRetryDelayMs,
+          error: retryEvent!.message,
+          ...(retryEvent!.rawError ? { rawError: retryEvent!.rawError } : {}),
+        });
+        await waitRetryDelay(transportRetryDelayMs);
+        if (stopRequested) {
+          yield forcedTerminal!;
+          return;
+        }
+        run = agent.run(runOptions);
       }
     };
     const safeEvents = async function* (): AsyncGenerator<AgentEvent> {
@@ -420,6 +491,8 @@ function observeRunEvents(
             result: event.terminationReason,
             durationMs: opts.now() - opts.startedAt,
             error: event.message,
+            ...(event.rawError ? { rawError: event.rawError } : {}),
+            ...(event.retryAttempts ? { retryAttempts: event.retryAttempts } : {}),
           });
           yield event;
           return;

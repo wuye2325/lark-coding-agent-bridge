@@ -237,6 +237,27 @@ describe('Codex JSONL translator', () => {
     ]);
   });
 
+  it('records item.completed error entries as non-terminal diagnostics without emitting events', () => {
+    const t = new CodexJsonlTranslator();
+    t.translate({ type: 'thread.started', thread_id: 'thread-ws-fallback' });
+
+    expect(
+      t.translate({
+        type: 'item.completed',
+        item: {
+          id: 'item_1',
+          type: 'error',
+          message: 'Falling back from WebSockets to HTTPS transport. Connection refused (os error 61)',
+        },
+      }),
+    ).toEqual([]);
+    expect(t.terminalEmitted()).toBe(false);
+    expect(t.currentThreadId()).toBe('thread-ws-fallback');
+    expect(t.nonTerminalErrors()).toEqual([
+      'Falling back from WebSockets to HTTPS transport. Connection refused (os error 61)',
+    ]);
+  });
+
   it('tracks protocol drift while ignoring unknown and anomalous events', () => {
     const t = new CodexJsonlTranslator();
 

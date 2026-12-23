@@ -301,6 +301,38 @@ describe('COT event mapping', () => {
     expect(client.completed).toEqual(['error']);
   });
 
+  it('emits actionable Chinese network guidance in RUN_ERROR for retryable transport failures', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-network-guidance',
+      scope: 'oc_chat',
+      inputPreview: 'run',
+    });
+    await publisher.start();
+
+    const message =
+      '模型服务网络连接失败（并非任务本身问题）。\n处理建议：请稍后重新发送刚才的消息；如连续失败，请检查本机网络或代理设置。';
+    await consumeCotEvents(iterate([
+      {
+        type: 'error',
+        message,
+        rawError: 'workspace routing discovery failed\nstderr: Connection failed: error sending request',
+        retryAttempts: 1,
+        terminationReason: 'failed',
+      },
+    ]), publisher, { detail: 'brief' });
+
+    const error = client.events.find((event) => event.event_type === 'RUN_ERROR');
+    expect(JSON.parse(error?.content ?? '{}')).toMatchObject({
+      code: 'failed',
+      message,
+    });
+    expect(client.completed).toEqual(['error']);
+  });
+
   it('closes stages for interruption, timeout, and stream EOF', async () => {
     const scenarios: Array<{
       runId: string;

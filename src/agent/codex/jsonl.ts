@@ -12,6 +12,7 @@ export class CodexJsonlTranslator {
   private threadId: string | undefined;
   private terminal = false;
   private lastNonTerminalError: string | undefined;
+  private readonly recentNonTerminalErrors: string[] = [];
   private pendingAgentMessage: string | undefined;
   private readonly startedItems = new Set<string>();
   private drift: ProtocolDriftState = {
@@ -70,12 +71,26 @@ export class CodexJsonlTranslator {
     ]);
   }
 
-  fail(message: string): AgentEvent[] {
+  fail(message: string, extra?: { rawError?: string; retryable?: boolean }): AgentEvent[] {
     if (this.terminal) return [];
     this.terminal = true;
     return this.prependPendingText([
-      { type: 'error', message: truncate(message, 4096), terminationReason: 'failed' },
+      {
+        type: 'error',
+        message: truncate(message, 4096),
+        terminationReason: 'failed',
+        ...(extra?.rawError ? { rawError: truncate(extra.rawError, 4096) } : {}),
+        ...(extra?.retryable ? { retryable: true } : {}),
+      },
     ]);
+  }
+
+  nonTerminalErrors(): readonly string[] {
+    return [...this.recentNonTerminalErrors];
+  }
+
+  currentThreadId(): string | undefined {
+    return this.threadId;
   }
 
   protocolDrift(): ProtocolDriftState {
@@ -120,6 +135,11 @@ export class CodexJsonlTranslator {
   private translateItemCompleted(raw: Record<string, unknown>): AgentEvent[] {
     const item = recordValue(raw.item);
     if (!item) return [];
+    if (item.type === 'error') {
+      const message = stringValue(item.message ?? item.text);
+      if (message) this.recordNonTerminalError(message);
+      return [];
+    }
     if (item.type === 'agent_message') {
       const message = stringValue(item.text ?? item.message);
       return message ? this.queueAgentMessage(message) : [];
@@ -210,8 +230,18 @@ export class CodexJsonlTranslator {
   private translateNonTerminalError(raw: Record<string, unknown>, fallback: string): AgentEvent[] {
     const message = errorMessage(raw, fallback);
     this.lastNonTerminalError = message;
+    this.recordNonTerminalError(message);
     log.warn('jsonl', 'error_event', { message: truncate(message, 500) });
     return [];
+  }
+
+  private recordNonTerminalError(message: string): void {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    this.recentNonTerminalErrors.push(trimmed);
+    if (this.recentNonTerminalErrors.length > 20) {
+      this.recentNonTerminalErrors.shift();
+    }
   }
 }
 

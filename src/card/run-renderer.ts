@@ -111,8 +111,12 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     elements.push(calloutBox('grey', [noteMd(`<font color='grey'>已自动终止：${mins} 分钟无响应</font>`)]));
   } else if (state.terminal === 'error' && state.errorMsg) {
     const prefix = "<font color='grey'>**Agent 运行失败**</font>：";
-    const element = noteMd(`${prefix}${state.errorMsg}`);
-    agentError = { element, prefix, body: state.errorMsg };
+    const retryNote = state.errorRetryAttempts
+      ? `\n<font color='grey'>已自动重试 ${state.errorRetryAttempts} 次仍未连通。</font>`
+      : '';
+    const body = `${state.errorMsg}${retryNote}`;
+    const element = noteMd(`${prefix}${body}`);
+    agentError = { element, prefix, body };
     elements.push(calloutBox('grey', [element]));
   } else if (state.terminal === 'done' && elements.length === resultContentStart && writtenFiles.length === 0) {
     elements.push(noteMd('_（未返回内容）_'));
@@ -135,6 +139,10 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
 
   if (state.terminal !== 'running' && firstToolError) {
     footerElements.push(toolErrorPanel(firstToolError));
+  }
+
+  if (state.terminal === 'error' && state.errorDetail) {
+    footerElements.push(errorDetailPanel(state.errorDetail));
   }
 
   // Agent 身份、工作区与处理时长置于卡片底部的弱化元信息行。
@@ -473,6 +481,16 @@ function toolErrorPanel(tool: ToolEntry): object {
     expanded: false,
     tone: 'quiet',
     body: `**错误输出**\n\`\`\`\n${output}\n\`\`\``,
+  });
+}
+
+function errorDetailPanel(detail: string): object {
+  const output = truncateErrorOutput(maskEmails(detail));
+  return collapsiblePanel({
+    title: "<font color='grey'>诊断记录 · 错误详情</font>",
+    expanded: false,
+    tone: 'quiet',
+    body: `**原始错误**\n\`\`\`\n${output}\n\`\`\``,
   });
 }
 

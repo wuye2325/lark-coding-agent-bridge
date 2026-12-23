@@ -24,6 +24,8 @@ export interface RunState {
   footer: FooterStatus;
   terminal: Terminal;
   errorMsg?: string;
+  errorDetail?: string;
+  errorRetryAttempts?: number;
   /** Set when terminal === 'idle_timeout' — how long claude was idle before
    * the watchdog gave up (so the message can say "N 分钟无响应"). */
   idleTimeoutMinutes?: number;
@@ -116,6 +118,8 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         terminal,
         ...(evt.timeoutMinutes !== undefined ? { idleTimeoutMinutes: evt.timeoutMinutes } : {}),
         errorMsg: terminal === 'error' ? evt.message : state.errorMsg,
+        ...(terminal === 'error' && evt.rawError ? { errorDetail: evt.rawError } : {}),
+        ...(terminal === 'error' && evt.retryAttempts ? { errorRetryAttempts: evt.retryAttempts } : {}),
         footer: null,
       };
     }
