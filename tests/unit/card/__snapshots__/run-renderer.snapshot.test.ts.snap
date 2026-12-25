@@ -210,7 +210,7 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
             "text_size": "notation",
           },
         ],
-        "expanded": true,
+        "expanded": false,
         "header": {
           "icon": {
             "color": "grey",
@@ -280,35 +280,6 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
   "body": {
     "direction": "vertical",
     "elements": [
-      {
-        "elements": [
-          {
-            "content": "checking options",
-            "tag": "markdown",
-            "text_size": "notation",
-          },
-        ],
-        "expanded": false,
-        "header": {
-          "icon": {
-            "color": "grey",
-            "size": "14px 14px",
-            "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
-          },
-          "icon_expanded_angle": -180,
-          "icon_position": "right",
-          "padding": "2px 4px 2px 4px",
-          "title": {
-            "content": "<font color='grey'>思考过程（点击查看）</font>",
-            "tag": "markdown",
-          },
-          "vertical_align": "center",
-        },
-        "padding": "4px 4px 4px 4px",
-        "tag": "collapsible_panel",
-        "vertical_spacing": "6px",
-      },
       {
         "content": "final answer",
         "tag": "markdown",

@@ -1,3 +1,4 @@
+import { acceptedImagePaths } from '../media/batch';
 import { log } from '../core/logger';
 import { getRunNoProgressTimeoutMs } from '../config/schema';
 import type { AgentCapability } from '../agent/capability';
@@ -218,10 +219,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       reasoningEffort,
       images:
         input.capability.agentId === 'codex'
-          ? policy.attachments
-              .filter((attachment) => attachment.kind === 'image' && attachment.decision === 'accepted')
-              .map((attachment) => attachment.path)
-              .filter((path): path is string => Boolean(path))
+          ? acceptedImagePaths(policy.attachments)
           : undefined,
       stopGraceMs: input.stopGraceMs,
       ...(input.appendSystemPrompt ? { appendSystemPrompt: input.appendSystemPrompt } : {}),

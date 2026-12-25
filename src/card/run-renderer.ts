@@ -1,3 +1,4 @@
+import { extractWrittenFilesFromChanges, normalizeFileChanges } from '../agent/file-change';
 import {
   calloutBox,
   cardBody,
@@ -77,7 +78,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
 
   const resultContentStart = elements.length;
 
-  if (state.reasoning.content) {
+  if (state.terminal === 'running' && state.reasoning.content) {
     reasoningElement = reasoningPanel(state.reasoning.content, state.reasoning.active);
     elements.push(reasoningElement);
   }
@@ -195,19 +196,8 @@ export function writtenFilesFromState(state: RunState): string[] {
       }
       if (!block.tool.input || typeof block.tool.input !== 'object') continue;
       const changes = (block.tool.input as { changes?: unknown }).changes;
-      if (!Array.isArray(changes)) continue;
-      for (const item of changes) {
-        if (!item || typeof item !== 'object') continue;
-        const change = item as { path?: unknown; kind?: unknown; move_path?: unknown };
-        const kind = extractChangeKind(change.kind);
-        if (kind === 'delete') continue;
-        const movePath =
-          typeof change.move_path === 'string' && change.move_path.length > 0
-            ? change.move_path
-            : change.kind && typeof change.kind === 'object'
-              ? (change.kind as { move_path?: unknown }).move_path
-              : undefined;
-        addFile(typeof movePath === 'string' && movePath.length > 0 ? movePath : change.path);
+      for (const path of extractWrittenFilesFromChanges(normalizeFileChanges(changes))) {
+        addFile(path);
       }
       continue;
     }
@@ -225,15 +215,6 @@ export function writtenFilesFromState(state: RunState): string[] {
     addFile(path);
   }
   return files;
-}
-
-function extractChangeKind(kind: unknown): string {
-  if (typeof kind === 'string') return kind.toLowerCase();
-  if (kind && typeof kind === 'object') {
-    const type = (kind as { type?: unknown }).type;
-    if (typeof type === 'string') return type.toLowerCase();
-  }
-  return '';
 }
 
 export function firstToolErrorFromState(state: RunState): ToolEntry | undefined {
@@ -582,7 +563,7 @@ function reasoningPanel(content: string, active: boolean): object {
     : "<font color='grey'>思考过程（点击查看）</font>";
   return collapsiblePanel({
     title,
-    expanded: active,
+    expanded: false,
     tone: 'quiet',
     body: truncate(content, REASONING_MAX),
   });

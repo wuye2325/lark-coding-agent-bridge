@@ -72,7 +72,13 @@ import {
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { resolveWorkingDirectory } from '../policy/workspace';
-import { batchInstructions, landAttachmentBatch, renderAttachmentNotice, type LandedBatch } from '../media/batch';
+import {
+  acceptedImagePaths,
+  batchInstructions,
+  landAttachmentBatch,
+  renderAttachmentNotice,
+  type LandedBatch,
+} from '../media/batch';
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
@@ -1101,9 +1107,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
           );
           const steerImages =
             controls.profileConfig.agentKind === 'codex'
-              ? steerAttachments
-                  .filter((a) => a.kind === 'image' && a.decision === 'accepted' && Boolean(a.path))
-                  .map((a) => a.path!)
+              ? acceptedImagePaths(steerAttachments)
               : [];
           const latest = activeRuns.get(scope);
           const accepted =
@@ -1808,7 +1812,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           await loadTerminalActionDeclaration(state);
           await loadRunTopic(state);
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(filterForPrefs(state), 'card')) progress.ensureOpen();
           if (cardCtrl) {
             await cardCtrl.update(renderCard(filterForPrefs(state), renderOptionsForState(state)));
           }
@@ -1909,7 +1913,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           await loadTerminalActionDeclaration(state);
           await loadRunTopic(state);
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(filterForPrefs(state), 'markdown')) progress.ensureOpen();
           if (markdownCtrl) {
             await pushProgressMarkdown(markdownCtrl, state);
           }
@@ -2067,9 +2071,12 @@ function createLazyProgressStream(
  * `state` must already be `filterForPrefs`-projected, and emptiness is measured
  * with `renderText` in both reply modes so it matches the rule
  * `recallIfEmptyStreamedReply` applies: a stream we open is one that survives.
+ * Card mode also opens on running reasoning so the collapsed thinking panel is
+ * visible mid-run (and recalled/removed once the run reaches a terminal state).
  */
-function shouldOpenProgressStream(state: RunState): boolean {
+function shouldOpenProgressStream(state: RunState, mode: 'card' | 'markdown'): boolean {
   if (state.terminal !== 'running') return false;
+  if (mode === 'card' && state.reasoning.content.trim() !== '') return true;
   return renderText({ ...state, footer: null }).trim() !== '';
 }
 

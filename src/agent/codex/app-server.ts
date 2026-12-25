@@ -3,8 +3,19 @@ import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { SandboxMode } from '../../config/profile-schema';
 import { log } from '../../core/logger';
-import { spawnProcess, type SpawnedProcessByStdio } from '../../platform/spawn';
+import {
+  isWindowsCommandNotFoundLine,
+  spawnProcess,
+  type SpawnedProcessByStdio,
+} from '../../platform/spawn';
 import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
+import {
+  CodexAppServerEventTranslator,
+  errorText,
+  recordValue,
+  stringValue,
+  truncate,
+} from './app-server-protocol';
 import { enrichCodexError, isMissingCodexThreadError } from './error-diagnostics';
 
 export interface CodexAppServerOptions {
@@ -31,12 +42,6 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-interface NormalizedFileChange {
-  path: string;
-  kind: string;
-  movePath?: string;
-}
-
 class AppServerRpcError extends Error {
   constructor(message: string) {
     super(message);
@@ -46,10 +51,12 @@ class AppServerRpcError extends Error {
 
 /** Upper bound for ordinary JSON-RPC round trips (initialize/thread/turn). */
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-/** Steer and interrupt responses are ack-only; a slow one means the turn is gone. */
+/** Steer responses are ack-only; a slow one means the turn is gone. */
 const STEER_REQUEST_TIMEOUT_MS = 10_000;
-/** Cap on how long steer()/stop() wait for an in-flight turn/start ack. */
+/** Cap on how long steer() waits for an in-flight turn/start ack. */
 const TURN_START_WAIT_MS = 5_000;
+/** Cap on how long stop() waits for an in-flight turn/start ack. */
+const STOP_TURN_START_WAIT_CAP_MS = 1_000;
 /** Keep only the tail of stderr for exit/turn failure diagnostics. */
 const MAX_STDERR_BYTES = 64 * 1024;
 /** A stderr line longer than this is truncated instead of buffered forever. */
@@ -76,10 +83,8 @@ export class CodexAppServerRun implements AgentRun {
   private readonly stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
   private readonly pendingRequests = new Map<RequestId, PendingRequest>();
-  private readonly startedItems = new Set<string>();
-  private readonly streamedReasoningIds = new Set<string>();
-  private readonly pendingReasoningSeparator = new Set<string>();
   private readonly recentNonTerminalErrors: string[] = [];
+  private readonly translator: CodexAppServerEventTranslator;
 
   private nextRequestId = 1;
   private runtimeError: Error | null = null;
@@ -88,7 +93,7 @@ export class CodexAppServerRun implements AgentRun {
   private activeTurnId: string | undefined;
   /** Resolves once turn/start has been acknowledged (or rejected). */
   private turnStartPromise: Promise<void> | undefined;
-  private pendingAgentMessage: string | undefined;
+  private stopPromise: Promise<void> | undefined;
   private stopRequested = false;
   private terminating = false;
 
@@ -106,6 +111,17 @@ export class CodexAppServerRun implements AgentRun {
     }
     this.opts = opts;
     this.runId = opts.runId;
+    this.translator = new CodexAppServerEventTranslator({
+      emit: (event) => this.pushEvent(event),
+      onTurnStarted: (turnId) => {
+        this.activeTurnId = turnId;
+      },
+      onTurnCompleted: (result) => this.handleTurnCompleted(result),
+      onNonTerminalError: (message) => {
+        this.recordNonTerminalError(message);
+        log.warn('codex', 'error-notification', { message: truncate(message, 500) });
+      },
+    });
     const args = [
       'app-server',
       '-c',
@@ -140,7 +156,7 @@ export class CodexAppServerRun implements AgentRun {
       [Symbol.asyncIterator]: (): AsyncIterator<AgentEvent> => ({
         next: () => this.nextEvent(),
         return: async () => {
-          if (this.child.stdin.writable) this.child.stdin.end();
+          this.endStdinIfWritable();
           this.complete();
           return { done: true, value: undefined };
         },
@@ -201,35 +217,69 @@ export class CodexAppServerRun implements AgentRun {
     this.complete();
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     if (this.exited()) {
       this.complete();
-      return;
+      return Promise.resolve();
     }
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.performStop();
+    return this.stopPromise;
+  }
+
+  private async performStop(): Promise<void> {
     this.stopRequested = true;
-    await this.waitForTurnStart(Math.min(this.opts.stopGraceMs, TURN_START_WAIT_MS));
-    if (this.threadId && this.activeTurnId) {
+    const graceMs = Math.max(0, this.opts.stopGraceMs);
+    const deadline = Date.now() + graceMs;
+    const remainingMs = (): number => Math.max(0, deadline - Date.now());
+
+    if (!this.activeTurnId && this.turnStartPromise) {
+      const turnStartWaitMs = Math.min(
+        remainingMs(),
+        STOP_TURN_START_WAIT_CAP_MS,
+        Math.max(10, Math.floor(graceMs * 0.2)),
+      );
+      if (turnStartWaitMs > 0) {
+        await this.waitForTurnStart(turnStartWaitMs);
+      }
+    }
+
+    let sentInterrupt = false;
+    if (!this.exited() && this.threadId && this.activeTurnId) {
+      sentInterrupt = true;
+      const remaining = remainingMs();
+      const interruptWaitMs = remaining > 0 ? Math.max(1, Math.floor(remaining * 0.4)) : 0;
       void this.request(
         'turn/interrupt',
         {
           threadId: this.threadId,
           turnId: this.activeTurnId,
         },
-        STEER_REQUEST_TIMEOUT_MS,
+        Math.max(1, interruptWaitMs),
       ).catch(() => {
         /* process shutdown follows */
       });
+      if (interruptWaitMs > 0) {
+        await this.waitForExit(interruptWaitMs);
+      }
     }
-    const graceMs = this.opts.stopGraceMs;
-    if (!(await this.waitForExit(graceMs))) {
-      if (this.child.stdin.writable) this.child.stdin.end();
+
+    if (!this.exited()) {
+      this.endStdinIfWritable();
+      if (!sentInterrupt) {
+        const eofWaitMs = Math.min(remainingMs(), 100);
+        if (eofWaitMs > 0) await this.waitForExit(eofWaitMs);
+      }
+    }
+
+    if (!this.exited()) {
       log.warn('agent', 'stop-sigterm', {
         runId: this.runId,
         pid: this.child.pid ?? null,
-        graceMs,
+        graceMs: remainingMs(),
       });
       if (this.child.pid !== undefined) this.child.kill('SIGTERM');
-      if (!(await this.waitForExit(Math.min(graceMs, 1_000)))) {
+      if (!(await this.waitForExit(remainingMs()))) {
         log.warn('agent', 'stop-sigkill', {
           runId: this.runId,
           pid: this.child.pid ?? null,
@@ -238,8 +288,9 @@ export class CodexAppServerRun implements AgentRun {
         if (this.child.pid !== undefined) this.child.kill('SIGKILL');
       }
     }
+
     if (!this.completed) {
-      this.flushPendingAgentMessageAsText();
+      this.translator.flushPendingAgentMessageAsText();
       this.emitTerminal({
         type: 'done',
         threadId: this.threadId,
@@ -351,7 +402,7 @@ export class CodexAppServerRun implements AgentRun {
         clientInfo: { name: 'lark-channel-bridge', title: 'Lark Channel Bridge', version: '0.7.1' },
         capabilities: null,
       });
-      if (this.stopRequested || this.completed || this.terminating) return;
+      if (this.shouldAbortStart()) return;
       this.notify('initialized');
 
       const threadParams = {
@@ -369,7 +420,7 @@ export class CodexAppServerRun implements AgentRun {
             excludeTurns: true,
           });
         } catch (err) {
-          if (this.stopRequested || this.completed || this.terminating) return;
+          if (this.shouldAbortStart()) return;
           if (err instanceof AppServerRpcError && isMissingCodexThreadError(err.message)) {
             this.terminating = true;
             this.emitTerminal({
@@ -385,7 +436,7 @@ export class CodexAppServerRun implements AgentRun {
       } else {
         threadResult = await this.request('thread/start', threadParams);
       }
-      if (this.stopRequested || this.completed || this.terminating) return;
+      if (this.shouldAbortStart()) return;
 
       const threadId = stringValue(recordValue(recordValue(threadResult)?.thread)?.id);
       if (!threadId) throw new Error('codex app-server returned no thread id');
@@ -406,10 +457,18 @@ export class CodexAppServerRun implements AgentRun {
       });
       await this.turnStartPromise;
     } catch (err) {
-      if (this.stopRequested || this.completed || this.terminating) return;
+      if (this.shouldAbortStart()) return;
       const rawMessage = errorText(err) ?? 'unknown error';
       await this.emitEnrichedFailure(rawMessage, false, true);
     }
+  }
+
+  private shouldAbortStart(): boolean {
+    if (this.stopRequested) {
+      this.endStdinIfWritable();
+      return true;
+    }
+    return this.completed || this.terminating;
   }
 
   private handleLine(line: string): void {
@@ -436,7 +495,9 @@ export class CodexAppServerRun implements AgentRun {
       return;
     }
     if (method) {
-      this.handleNotification(method, message.params);
+      if (!this.completed && !this.terminating) {
+        this.translator.handleNotification(method, message.params);
+      }
       return;
     }
     if (id !== undefined) {
@@ -456,231 +517,27 @@ export class CodexAppServerRun implements AgentRun {
     pending.resolve(message.result);
   }
 
-  private handleNotification(method: string, params: unknown): void {
+  private handleTurnCompleted({
+    status,
+    errorMessage,
+  }: {
+    status: string | undefined;
+    errorMessage: string | undefined;
+  }): void {
     if (this.completed || this.terminating) return;
-    switch (method) {
-      case 'turn/started': {
-        const turnId = stringValue(recordValue(recordValue(params)?.turn)?.id);
-        if (turnId) this.activeTurnId = turnId;
-        return;
-      }
-      case 'item/reasoning/summaryPartAdded': {
-        const rec = recordValue(params);
-        const itemId = stringValue(rec?.itemId ?? rec?.item_id);
-        if (itemId && this.streamedReasoningIds.has(itemId)) {
-          this.pendingReasoningSeparator.add(itemId);
-        }
-        return;
-      }
-      case 'item/reasoning/summaryTextDelta':
-        this.handleReasoningSummaryDelta(params);
-        return;
-      case 'item/started':
-        this.handleItemStarted(params);
-        return;
-      case 'item/completed':
-        this.handleItemCompleted(params);
-        return;
-      case 'turn/completed':
-        this.handleTurnCompleted(params);
-        return;
-      case 'thread/tokenUsage/updated':
-        this.handleUsage(params);
-        return;
-      case 'error': {
-        const message = errorText(params) ?? 'codex error';
-        this.recordNonTerminalError(message);
-        log.warn('codex', 'error-notification', { message: truncate(message, 500) });
-        return;
-      }
-      default:
-        return;
-    }
-  }
-
-  private handleReasoningSummaryDelta(params: unknown): void {
-    const rec = recordValue(params);
-    if (!rec) return;
-    const itemId = stringValue(rec.itemId ?? rec.item_id);
-    const delta = stringValue(rec.delta ?? rec.textDelta ?? rec.text);
-    if (!delta) return;
-    this.flushPendingAgentMessageAsText();
-    const needsSeparator = itemId ? this.pendingReasoningSeparator.delete(itemId) : false;
-    if (itemId) this.streamedReasoningIds.add(itemId);
-    this.pushEvent({ type: 'thinking', delta: needsSeparator ? `\n\n${delta}` : delta });
-  }
-
-  private handleUsage(params: unknown): void {
-    const record = recordValue(params);
-    if (!record) return;
-    const usage = recordValue(record.tokenUsage) ?? recordValue(record.usage);
-    if (!usage) return;
-    const totals = recordValue(usage.total) ?? recordValue(usage.last) ?? usage;
-    const inputTokens = numberValue(totals.inputTokens ?? totals.input_tokens);
-    const outputTokens = numberValue(totals.outputTokens ?? totals.output_tokens);
-    const cachedInputTokens = numberValue(
-      totals.cachedInputTokens ?? totals.cached_input_tokens,
-    );
-    const reasoningOutputTokens = numberValue(
-      totals.reasoningOutputTokens ?? totals.reasoning_output_tokens,
-    );
-    const costUsd = numberValue(totals.costUsd ?? totals.cost_usd);
-    if (
-      inputTokens === undefined &&
-      outputTokens === undefined &&
-      cachedInputTokens === undefined &&
-      reasoningOutputTokens === undefined &&
-      costUsd === undefined
-    ) {
-      return;
-    }
-    this.pushEvent({
-      type: 'usage',
-      ...(inputTokens !== undefined ? { inputTokens } : {}),
-      ...(outputTokens !== undefined ? { outputTokens } : {}),
-      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-      ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
-      ...(costUsd !== undefined ? { costUsd } : {}),
-    });
-  }
-
-  private handleItemStarted(params: unknown): void {
-    const item = recordValue(recordValue(params)?.item);
-    if (!item) return;
-    const type = stringValue(item.type);
-    const id = stringValue(item.id);
-    if (!id) return;
-
-    if (type === 'commandExecution' || type === 'command_execution') {
-      this.flushPendingAgentMessageAsText();
-      this.startedItems.add(id);
-      this.pushEvent({
-        type: 'tool_use',
-        id,
-        name: 'command_execution',
-        input: { command: stringValue(item.command) ?? '' },
-      });
-      return;
-    }
-
-    if (type === 'fileChange' || type === 'file_change') {
-      this.flushPendingAgentMessageAsText();
-      const changes = normalizeFileChanges(item.changes);
-      this.startedItems.add(id);
-      this.pushEvent({
-        type: 'tool_use',
-        id,
-        name: 'file_change',
-        input: buildFileChangeToolInput(changes),
-      });
-    }
-  }
-
-  private handleItemCompleted(params: unknown): void {
-    const item = recordValue(recordValue(params)?.item);
-    if (!item) return;
-    const type = stringValue(item.type);
-
-    if (type === 'error') {
-      const message = stringValue(item.message ?? item.text);
-      if (message) this.recordNonTerminalError(message);
-      return;
-    }
-    if (type === 'agentMessage' || type === 'agent_message') {
-      const text = stringValue(item.text ?? item.message);
-      if (text) this.queueAgentMessage(text);
-      return;
-    }
-    if (type === 'reasoning') {
-      const id = stringValue(item.id);
-      const alreadyStreamed = id ? this.streamedReasoningIds.has(id) : false;
-      if (id) {
-        this.streamedReasoningIds.delete(id);
-        this.pendingReasoningSeparator.delete(id);
-      }
-      if (!alreadyStreamed) {
-        const summary = extractReasoningSummary(item);
-        if (summary) {
-          this.flushPendingAgentMessageAsText();
-          this.pushEvent({ type: 'thinking', delta: summary });
-        }
-      }
-      return;
-    }
-
-    const id = stringValue(item.id);
-    if (!id) return;
-
-    if (type === 'commandExecution' || type === 'command_execution') {
-      this.flushPendingAgentMessageAsText();
-      if (!this.startedItems.has(id)) {
-        this.pushEvent({
-          type: 'tool_use',
-          id,
-          name: 'command_execution',
-          input: { command: stringValue(item.command) ?? '' },
-        });
-      }
-      this.startedItems.delete(id);
-      const exitCode = numberValue(item.exitCode ?? item.exit_code);
-      const status = stringValue(item.status)?.toLowerCase();
-      const isError =
-        (exitCode !== undefined && exitCode !== 0) ||
-        status === 'failed' ||
-        status === 'declined';
-      this.pushEvent({
-        type: 'tool_result',
-        id,
-        output:
-          stringValue(item.aggregatedOutput ?? item.aggregated_output ?? item.output ?? item.stdout) ??
-          '',
-        isError,
-      });
-      return;
-    }
-
-    if (type === 'fileChange' || type === 'file_change') {
-      this.flushPendingAgentMessageAsText();
-      const changes = normalizeFileChanges(item.changes);
-      const status = stringValue(item.status)?.toLowerCase();
-      const isError = status === 'failed' || status === 'declined';
-      if (!this.startedItems.has(id)) {
-        this.pushEvent({
-          type: 'tool_use',
-          id,
-          name: 'file_change',
-          input: buildFileChangeToolInput(changes),
-        });
-      }
-      this.startedItems.delete(id);
-      const writtenFiles = isError ? [] : extractWrittenFiles(changes);
-      this.pushEvent({
-        type: 'tool_result',
-        id,
-        output: formatFileChangeOutput(changes, status),
-        isError,
-        ...(writtenFiles.length > 0 ? { writtenFiles } : {}),
-      });
-    }
-  }
-
-  private handleTurnCompleted(params: unknown): void {
-    if (this.completed || this.terminating) return;
-    const turn = recordValue(recordValue(params)?.turn);
-    const status = stringValue(turn?.status);
     if (status === 'failed') {
-      const message =
-        errorText(turn?.error) ?? this.lastNonTerminalError ?? 'codex turn failed';
+      const message = errorMessage ?? this.lastNonTerminalError ?? 'codex turn failed';
       void this.emitEnrichedFailure(message, false, false);
       return;
     }
     const interrupted = status === 'interrupted' || this.stopRequested;
     if (interrupted) {
-      this.flushPendingAgentMessageAsText();
-    } else if (this.pendingAgentMessage) {
-      const pending = this.pendingAgentMessage;
-      this.pendingAgentMessage = undefined;
-      this.pushEvent({ type: 'final_text', content: pending });
+      this.translator.flushPendingAgentMessageAsText();
+    } else {
+      const finalText = this.translator.consumePendingFinalText();
+      if (finalText) {
+        this.pushEvent({ type: 'final_text', content: finalText });
+      }
     }
     this.emitTerminal({
       type: 'done',
@@ -696,11 +553,11 @@ export class CodexAppServerRun implements AgentRun {
   ): Promise<void> {
     if (this.completed || this.terminating) return;
     this.terminating = true;
-    if (this.child.stdin.writable) this.child.stdin.end();
+    this.endStdinIfWritable();
     await waitForStderrDrain(this.child.stderr);
     if (this.completed) return;
     if (this.stopRequested) {
-      this.flushPendingAgentMessageAsText();
+      this.translator.flushPendingAgentMessageAsText();
       this.emitTerminal({
         type: 'done',
         threadId: this.threadId,
@@ -716,7 +573,7 @@ export class CodexAppServerRun implements AgentRun {
       nonTerminalErrors: this.recentNonTerminalErrors,
       isExitFallback,
     });
-    this.flushPendingAgentMessageAsText();
+    this.translator.flushPendingAgentMessageAsText();
     this.emitTerminal({
       type: 'error',
       message: truncate(enriched.message, 4096),
@@ -727,19 +584,6 @@ export class CodexAppServerRun implements AgentRun {
     if (killIfAlive && this.child.pid !== undefined && !this.exited()) {
       this.child.kill('SIGTERM');
     }
-  }
-
-  private queueAgentMessage(message: string): void {
-    if (message === this.pendingAgentMessage) return;
-    this.flushPendingAgentMessageAsText();
-    this.pendingAgentMessage = message;
-  }
-
-  private flushPendingAgentMessageAsText(): void {
-    if (!this.pendingAgentMessage) return;
-    const pending = this.pendingAgentMessage;
-    this.pendingAgentMessage = undefined;
-    this.pushEvent({ type: 'text', delta: pending });
   }
 
   private recordNonTerminalError(message: string): void {
@@ -767,7 +611,7 @@ export class CodexAppServerRun implements AgentRun {
       return;
     }
     if (this.stopRequested) {
-      this.flushPendingAgentMessageAsText();
+      this.translator.flushPendingAgentMessageAsText();
       this.emitTerminal({
         type: 'done',
         threadId: this.threadId,
@@ -829,6 +673,10 @@ export class CodexAppServerRun implements AgentRun {
     }
   }
 
+  private endStdinIfWritable(): void {
+    if (this.child.stdin.writable) this.child.stdin.end();
+  }
+
   private rejectPending(): void {
     for (const [id, pending] of this.pendingRequests) {
       clearTimeout(pending.timer);
@@ -847,7 +695,7 @@ export class CodexAppServerRun implements AgentRun {
     if (this.completed) return;
     this.queue.push(event);
     this.completed = true;
-    if (this.child.stdin.writable) this.child.stdin.end();
+    this.endStdinIfWritable();
     this.wake();
   }
 
@@ -890,132 +738,4 @@ async function waitForStderrDrain(
 ): Promise<void> {
   if (stderr.closed || stderr.readableEnded) return;
   await once(stderr, 'close', { signal: AbortSignal.timeout(timeoutMs) }).catch(() => {});
-}
-
-function normalizeFileChanges(raw: unknown): NormalizedFileChange[] {
-  if (!Array.isArray(raw)) return [];
-  const changes: NormalizedFileChange[] = [];
-  for (const entry of raw) {
-    const rec = recordValue(entry);
-    if (!rec) continue;
-    const path = stringValue(rec.path);
-    if (!path) continue;
-    const { kind, movePath } = normalizeChangeKind(rec.kind, rec.move_path ?? rec.movePath);
-    changes.push({
-      path,
-      kind,
-      ...(movePath ? { movePath } : {}),
-    });
-  }
-  return changes;
-}
-
-function normalizeChangeKind(
-  rawKind: unknown,
-  rawMovePath: unknown,
-): { kind: string; movePath?: string } {
-  const directMovePath = stringValue(rawMovePath);
-  if (typeof rawKind === 'string') {
-    return {
-      kind: rawKind.toLowerCase(),
-      ...(directMovePath ? { movePath: directMovePath } : {}),
-    };
-  }
-  const obj = recordValue(rawKind);
-  if (obj) {
-    const type = stringValue(obj.type)?.toLowerCase() ?? 'update';
-    const nestedMovePath = stringValue(obj.move_path ?? obj.movePath) ?? directMovePath;
-    return {
-      kind: type,
-      ...(nestedMovePath ? { movePath: nestedMovePath } : {}),
-    };
-  }
-  return {
-    kind: 'update',
-    ...(directMovePath ? { movePath: directMovePath } : {}),
-  };
-}
-
-function buildFileChangeToolInput(changes: readonly NormalizedFileChange[]): {
-  changes: Array<{ path: string; kind: string; move_path?: string }>;
-} {
-  return {
-    changes: changes.map((c) => ({
-      path: c.path,
-      kind: c.kind,
-      ...(c.movePath ? { move_path: c.movePath } : {}),
-    })),
-  };
-}
-
-function extractWrittenFiles(changes: readonly NormalizedFileChange[]): string[] {
-  const files: string[] = [];
-  const seen = new Set<string>();
-  for (const change of changes) {
-    if (change.kind === 'delete') continue;
-    const target = change.movePath ?? change.path;
-    if (!target || seen.has(target)) continue;
-    seen.add(target);
-    files.push(target);
-  }
-  return files;
-}
-
-function formatFileChangeOutput(changes: readonly NormalizedFileChange[], status?: string): string {
-  const lines = changes.map((change) =>
-    change.movePath
-      ? `${change.kind}: ${change.path} -> ${change.movePath}`
-      : `${change.kind}: ${change.path}`,
-  );
-  if (lines.length === 0) return status ? `status: ${status}` : '';
-  return lines.join('\n');
-}
-
-function extractReasoningSummary(item: Record<string, unknown>): string {
-  const summary = item.summary;
-  if (typeof summary === 'string') return summary.trim();
-  if (Array.isArray(summary)) {
-    return summary
-      .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
-      .map((part) => part.trim())
-      .join('\n\n');
-  }
-  const fallback = stringValue(item.text);
-  return fallback ? fallback.trim() : '';
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> | undefined {
-  return isRecord(value) ? value : undefined;
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function numberValue(value: unknown): number | undefined {
-  return typeof value === 'number' ? value : undefined;
-}
-
-function errorText(value: unknown): string | undefined {
-  if (typeof value === 'string') return value;
-  const record = recordValue(value);
-  if (!record) return undefined;
-  const direct = stringValue(record.message) ?? stringValue(record.error);
-  if (direct) return direct;
-  return errorText(record.error);
-}
-
-function truncate(value: string, max: number): string {
-  return value.length > max ? value.slice(0, max) : value;
-}
-
-function isWindowsCommandNotFoundLine(line: string): boolean {
-  return (
-    process.platform === 'win32' &&
-    /is not recognized as an internal or external command|operable program or batch file/i.test(line)
-  );
 }

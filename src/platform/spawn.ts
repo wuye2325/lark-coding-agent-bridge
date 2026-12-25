@@ -39,6 +39,13 @@ export function mergeProcessEnv(
   return out;
 }
 
+export function isWindowsCommandNotFoundLine(line: string): boolean {
+  return (
+    process.platform === 'win32' &&
+    /is not recognized as an internal or external command|operable program or batch file/i.test(line)
+  );
+}
+
 export type SpawnedProcessByStdio<
   Stdin extends Writable | null,
   Stdout extends Readable | null,

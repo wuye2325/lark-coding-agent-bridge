@@ -34,7 +34,7 @@ describe('bridge system prompt bot collaboration rules', () => {
   });
 
   it('documents agent-specific slash commands and Codex skill invocation', () => {
-    expect(BRIDGE_SYSTEM_PROMPT).toContain('Codex profile 使用非交互的 `codex exec`');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('Codex profile 通过非交互的 `codex app-server` 运行');
     expect(BRIDGE_SYSTEM_PROMPT).toContain('Codex 技能仅在用户消息中出现明确调用格式时加载');
     expect(BRIDGE_SYSTEM_PROMPT).toContain('飞书端的格式见 `/help`');
     expect(BRIDGE_SYSTEM_PROMPT).toContain('`/skills` 选择器仅在 Codex 交互终端中使用');

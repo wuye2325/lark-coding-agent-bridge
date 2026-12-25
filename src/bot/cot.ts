@@ -563,35 +563,32 @@ function cotToolIcon(name: string): string {
 const FILE_BODY_TOOL_NAMES = new Set(['Write', 'Edit', 'NotebookEdit', 'file_change']);
 const FILE_BODY_ARG_KEYS = new Set(['content', 'old_string', 'new_string', 'new_source', 'diff']);
 
+function summarizeLargeFileArgField(key: string, value: unknown): unknown {
+  if (FILE_BODY_ARG_KEYS.has(key) && typeof value === 'string') {
+    const bytes = Buffer.byteLength(value, 'utf8');
+    return bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES ? `[omitted ${bytes} bytes]` : value;
+  }
+  return value;
+}
+
+function summarizeRecordFields(record: Record<string, unknown>): Record<string, unknown> {
+  const summarized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    summarized[key] = summarizeLargeFileArgField(key, value);
+  }
+  return summarized;
+}
+
 function formatCotToolArgs(toolName: string, input: unknown): string {
   let payload = input;
   if (FILE_BODY_TOOL_NAMES.has(toolName) && input && typeof input === 'object' && !Array.isArray(input)) {
-    const summarized: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
-      if (FILE_BODY_ARG_KEYS.has(key) && typeof value === 'string') {
-        const bytes = Buffer.byteLength(value, 'utf8');
-        summarized[key] = bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES
-          ? `[omitted ${bytes} bytes]`
-          : value;
-      } else if (toolName === 'file_change' && key === 'changes' && Array.isArray(value)) {
-        summarized[key] = value.map((item) => {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-          const entry: Record<string, unknown> = {};
-          for (const [ek, ev] of Object.entries(item as Record<string, unknown>)) {
-            if (FILE_BODY_ARG_KEYS.has(ek) && typeof ev === 'string') {
-              const bytes = Buffer.byteLength(ev, 'utf8');
-              entry[ek] = bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES
-                ? `[omitted ${bytes} bytes]`
-                : ev;
-            } else {
-              entry[ek] = ev;
-            }
-          }
-          return entry;
-        });
-      } else {
-        summarized[key] = value;
-      }
+    const summarized = summarizeRecordFields(input as Record<string, unknown>);
+    if (toolName === 'file_change' && Array.isArray(summarized.changes)) {
+      summarized.changes = summarized.changes.map((item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? summarizeRecordFields(item as Record<string, unknown>)
+          : item,
+      );
     }
     payload = summarized;
   }

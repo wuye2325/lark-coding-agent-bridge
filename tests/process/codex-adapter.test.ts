@@ -24,6 +24,8 @@ interface FakeServerRecord {
   cwd: string;
   env: Record<string, string | undefined>;
   requests: FakeServerRequest[];
+  stdinEndedAt?: number;
+  sigtermAt?: number;
 }
 
 interface FakeScenario {
@@ -42,6 +44,8 @@ interface FakeScenario {
   stderrDelayMs?: number;
   serverRequest?: { id: string | number; method: string; params?: Record<string, unknown> };
   ignoreInterrupt?: boolean;
+  ignoreSigterm?: boolean;
+  hangInitialize?: boolean;
   keepAlive?: boolean;
 }
 
@@ -636,14 +640,14 @@ describe('CodexAdapter app-server process contract', () => {
     });
     cleanup.push(fake.dir);
 
-    const events = await collect(
-      new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
-        runId: 'run-srv-req',
-        prompt: 'approve',
-        cwd: await realpath(fake.dir),
-      }).events,
-    );
+    const run = new CodexAdapter({ binary: fake.path, profileStateDir: fake.dir }).run({
+      runId: 'run-srv-req',
+      prompt: 'approve',
+      cwd: await realpath(fake.dir),
+    });
+    const events = await collect(run.events);
     expect(events.at(-1)).toEqual({ type: 'done', threadId: 'thread-srv-req', terminationReason: 'normal' });
+    await run.waitForExit(1_000);
     const record = await readRecord(fake.recordPath);
     expect(record.requests).toContainEqual(
       expect.objectContaining({
@@ -721,11 +725,92 @@ describe('CodexAdapter app-server process contract', () => {
     });
     expect(warnSpy).toHaveBeenCalledWith('agent', 'codex-ignore-user-config-unsupported', expect.any(Object));
     expect(warnSpy).toHaveBeenCalledWith('agent', 'codex-ignore-rules-unsupported', expect.any(Object));
-    const events = await collect(
-      adapter.run({ runId: 'r-warn', prompt: 'hi', cwd: await realpath(fake.dir) }).events,
-    );
+    const warnRun = adapter.run({ runId: 'r-warn', prompt: 'hi', cwd: await realpath(fake.dir) });
+    const events = await collect(warnRun.events);
+    await warnRun.waitForExit(1_000);
     expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
   });
+
+  it('ends stdin and exits promptly when stop() arrives before thread/start completes', async () => {
+    const fake = await createFakeAppServer({
+      hangInitialize: true,
+    });
+    cleanup.push(fake.dir);
+    const run = new CodexAdapter({
+      binary: fake.path,
+      profileStateDir: fake.dir,
+      stopGraceMs: 2_000,
+    }).run({
+      runId: 'run-stop-startup',
+      prompt: 'early stop',
+      cwd: await realpath(fake.dir),
+    });
+    const iter = run.events[Symbol.asyncIterator]();
+    await vi.waitFor(async () => {
+      const rec = await readRecord(fake.recordPath).catch(() => undefined);
+      expect(rec?.requests.some((r) => r.method === 'initialize')).toBe(true);
+    });
+
+    const start = Date.now();
+    await run.stop();
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(1_000);
+    expect(await iter.next()).toEqual({
+      done: false,
+      value: { type: 'done', threadId: undefined, terminationReason: 'interrupted' },
+    });
+    await iter.return?.();
+    const record = await readRecord(fake.recordPath);
+    expect(record.stdinEndedAt).toBeTypeOf('number');
+    expect(record.requests.some((r) => r.method === 'turn/interrupt')).toBe(false);
+  });
+
+  it('keeps stop() within a single stopGraceMs budget without truncating SIGTERM grace to 1s', async () => {
+    const fake = await createFakeAppServer({
+      threadId: 'thread-stop-budget',
+      turnId: 'turn-stop-budget-1',
+      skipTurnComplete: true,
+      ignoreInterrupt: true,
+      ignoreSigterm: true,
+      keepAlive: true,
+    });
+    cleanup.push(fake.dir);
+    const run = new CodexAdapter({
+      binary: fake.path,
+      profileStateDir: fake.dir,
+      stopGraceMs: 2_200,
+    }).run({
+      runId: 'run-stop-budget',
+      prompt: 'stop budget',
+      cwd: await realpath(fake.dir),
+    });
+    const iter = run.events[Symbol.asyncIterator]();
+    expect(await iter.next()).toEqual({
+      done: false,
+      value: { type: 'system', threadId: 'thread-stop-budget' },
+    });
+
+    const stopStart = Date.now();
+    await run.stop();
+    const totalElapsed = Date.now() - stopStart;
+
+    expect(await iter.next()).toEqual({
+      done: false,
+      value: { type: 'done', threadId: 'thread-stop-budget', terminationReason: 'interrupted' },
+    });
+    await iter.return?.();
+    expect(await run.waitForExit(1_000)).toBe(true);
+
+    const record = await readRecord(fake.recordPath);
+    expect(record.sigtermAt).toBeTypeOf('number');
+    const sigtermWaitMs = Date.now() - record.sigtermAt!;
+    // Total budget stays within stopGraceMs (far below RunExecutor's stopGraceMs + 2s reapTimer).
+    expect(totalElapsed).toBeGreaterThanOrEqual(2_000);
+    expect(totalElapsed).toBeLessThan(3_200);
+    // SIGTERM gets the remaining ~1.3s instead of being truncated at 1s.
+    expect(sigtermWaitMs).toBeGreaterThanOrEqual(1_100);
+  }, 10_000);
 
   it('surfaces spawn errors and requires cwd before spawning', async () => {
     expect(() =>
@@ -770,12 +855,17 @@ async function createFakeAppServer(scenario: FakeScenario): Promise<FakeBinary> 
       `const scenario = ${JSON.stringify(scenario)};`,
       `const recordPath = ${JSON.stringify(recordPath)};`,
       'const requests = [];',
+      'let stdinEndedAt;',
+      'let sigtermAt;',
+      'if (scenario.keepAlive) setInterval(() => {}, 10_000);',
       'const flush = () => {',
       '  const tmp = recordPath + ".tmp";',
       '  writeFileSync(tmp, JSON.stringify({',
       '    argv: process.argv.slice(2),',
       '    cwd: process.cwd(),',
       '    requests,',
+      '    stdinEndedAt,',
+      '    sigtermAt,',
       '    env: {',
       '      LARK_CHANNEL: process.env.LARK_CHANNEL,',
       '      LARK_CHANNEL_PROFILE: process.env.LARK_CHANNEL_PROFILE,',
@@ -799,7 +889,9 @@ async function createFakeAppServer(scenario: FakeScenario): Promise<FakeBinary> 
       '  requests.push(msg);',
       '  flush();',
       '  if (msg.method === "initialize") {',
-      '    send({ id: msg.id, result: { serverInfo: { name: "fake-codex" } } });',
+      '    if (!scenario.hangInitialize) {',
+      '      send({ id: msg.id, result: { serverInfo: { name: "fake-codex" } } });',
+      '    }',
       '  } else if (msg.method === "thread/start") {',
       '    send({ id: msg.id, result: { thread: { id: threadId } } });',
       '  } else if (msg.method === "thread/resume") {',
@@ -827,7 +919,14 @@ async function createFakeAppServer(scenario: FakeScenario): Promise<FakeBinary> 
       '    }',
       '  }',
       '});',
+      'if (scenario.ignoreSigterm) {',
+      '  process.on("SIGTERM", () => {',
+      '    sigtermAt = Date.now();',
+      '    flush();',
+      '  });',
+      '}',
       'process.stdin.on("end", () => {',
+      '  stdinEndedAt = Date.now();',
       '  flush();',
       '  if (scenario.stderrOnClose) {',
       '    setTimeout(() => { process.stderr.write(scenario.stderrOnClose); process.exit(scenario.exitCode ?? 0); }, scenario.stderrDelayMs ?? 0);',

@@ -28,6 +28,17 @@ type BatchAttachment = Pick<
   'decision' | 'rejectionReason' | 'path' | 'kind' | 'mime' | 'size' | 'originalName' | 'hash'
 >;
 
+export function acceptedImagePaths(
+  attachments: readonly { kind: string; decision: string; path?: string }[],
+): string[] {
+  return attachments
+    .filter(
+      (a): a is { kind: string; decision: string; path: string } =>
+        a.kind === 'image' && a.decision === 'accepted' && typeof a.path === 'string' && a.path.length > 0,
+    )
+    .map((a) => a.path);
+}
+
 /**
  * One line about attachments that were dropped, so a drop is never silent.
  * Empty when everything was accepted or only skip-type items were left out.

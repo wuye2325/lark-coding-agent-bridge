@@ -22,12 +22,21 @@ describe('run card renderer snapshots', () => {
   });
 
   it('renders active and completed thinking', () => {
-    expectCard(stateFrom([{ type: 'thinking', delta: 'checking options' }])).toMatchSnapshot();
-    expectCard(stateFrom([
+    const active = renderCard(stateFrom([{ type: 'thinking', delta: 'checking options' }]));
+    const activeJson = JSON.stringify(active);
+    expect(activeJson).toContain('思考中…');
+    expect(activeJson).toContain('"expanded":false');
+    expect(normalizeCard(active)).toMatchSnapshot();
+
+    const completed = renderCard(stateFrom([
       { type: 'thinking', delta: 'checking options' },
       { type: 'text', delta: 'final answer' },
       { type: 'done', terminationReason: 'normal' },
-    ])).toMatchSnapshot();
+    ]));
+    const completedJson = JSON.stringify(completed);
+    expect(completedJson).not.toContain('思考过程');
+    expect(completedJson).not.toContain('checking options');
+    expect(normalizeCard(completed)).toMatchSnapshot();
   });
 
   it('renders tool running, done, and error states', () => {
