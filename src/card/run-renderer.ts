@@ -181,8 +181,36 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
 export function writtenFilesFromState(state: RunState): string[] {
   const files: string[] = [];
   const seen = new Set<string>();
+  const addFile = (path: unknown): void => {
+    if (typeof path !== 'string' || path.length === 0 || seen.has(path)) return;
+    seen.add(path);
+    files.push(path);
+  };
   for (const block of state.blocks) {
     if (block.kind !== 'tool' || block.tool.status !== 'done') continue;
+    if (block.tool.name === 'file_change') {
+      if (Array.isArray(block.tool.writtenFiles)) {
+        for (const path of block.tool.writtenFiles) addFile(path);
+        continue;
+      }
+      if (!block.tool.input || typeof block.tool.input !== 'object') continue;
+      const changes = (block.tool.input as { changes?: unknown }).changes;
+      if (!Array.isArray(changes)) continue;
+      for (const item of changes) {
+        if (!item || typeof item !== 'object') continue;
+        const change = item as { path?: unknown; kind?: unknown; move_path?: unknown };
+        const kind = extractChangeKind(change.kind);
+        if (kind === 'delete') continue;
+        const movePath =
+          typeof change.move_path === 'string' && change.move_path.length > 0
+            ? change.move_path
+            : change.kind && typeof change.kind === 'object'
+              ? (change.kind as { move_path?: unknown }).move_path
+              : undefined;
+        addFile(typeof movePath === 'string' && movePath.length > 0 ? movePath : change.path);
+      }
+      continue;
+    }
     if (block.tool.name !== 'Edit' && block.tool.name !== 'Write' && block.tool.name !== 'NotebookEdit') {
       continue;
     }
@@ -194,11 +222,18 @@ export function writtenFilesFromState(state: RunState): string[] {
     const path = targetPaths.find(
       (value): value is string => typeof value === 'string' && value.length > 0,
     );
-    if (path === undefined || seen.has(path)) continue;
-    seen.add(path);
-    files.push(path);
+    addFile(path);
   }
   return files;
+}
+
+function extractChangeKind(kind: unknown): string {
+  if (typeof kind === 'string') return kind.toLowerCase();
+  if (kind && typeof kind === 'object') {
+    const type = (kind as { type?: unknown }).type;
+    if (typeof type === 'string') return type.toLowerCase();
+  }
+  return '';
 }
 
 export function firstToolErrorFromState(state: RunState): ToolEntry | undefined {

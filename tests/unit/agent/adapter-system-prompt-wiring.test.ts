@@ -89,16 +89,47 @@ describe('CodexAdapter system prompt wiring', () => {
     });
   }
 
-  it('prefixes stdin with the identity-aware bridge system prompt after setBotIdentity', async () => {
+  function wireHandshake(child: FakeChild): Promise<string> {
+    return new Promise<string>((resolve) => {
+      let buf = '';
+      child.stdin.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        let nl = buf.indexOf('\n');
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line) as {
+              id?: number;
+              method?: string;
+              params?: { input?: Array<{ type?: string; text?: string }> };
+            };
+            if (msg.method === 'initialize') {
+              child.stdout.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+            } else if (msg.method === 'thread/start') {
+              child.stdout.write(`${JSON.stringify({ id: msg.id, result: { thread: { id: 't1' } } })}\n`);
+            } else if (msg.method === 'turn/start') {
+              resolve(msg.params?.input?.[0]?.text ?? '');
+              child.stdout.write(`${JSON.stringify({ id: msg.id, result: { turn: { id: 'turn1' } } })}\n`);
+              child.stdout.write(`${JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn1', status: 'completed' } } })}\n`);
+            }
+          }
+          nl = buf.indexOf('\n');
+        }
+      });
+    });
+  }
+
+  it('prefixes turn/start text with the identity-aware bridge system prompt after setBotIdentity', async () => {
     const child = fakeChild();
     spawnMock.spawnProcess.mockReturnValue(child);
+    const firstTurnText = wireHandshake(child);
     const adapter = codexAdapter();
     adapter.setBotIdentity({ openId: 'ou_bot_self', name: 'Bridge' });
 
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
-    const stdin = await readAll(child.stdin);
-    expect(stdin).toBe(
+    expect(await firstTurnText).toBe(
       prefixBridgeSystemPrompt('hi', { openId: 'ou_bot_self', name: 'Bridge' }),
     );
   });
@@ -106,12 +137,12 @@ describe('CodexAdapter system prompt wiring', () => {
   it('falls back to the base system prompt when no identity was set', async () => {
     const child = fakeChild();
     spawnMock.spawnProcess.mockReturnValue(child);
+    const firstTurnText = wireHandshake(child);
     const adapter = codexAdapter();
 
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
-    const stdin = await readAll(child.stdin);
-    expect(stdin).toBe(prefixBridgeSystemPrompt('hi', undefined));
+    expect(await firstTurnText).toBe(prefixBridgeSystemPrompt('hi', undefined));
   });
 });
 
@@ -135,12 +166,4 @@ async function readFirstUserMessageText(stream: PassThrough): Promise<string> {
   expect(parsed.type).toBe('user');
   expect(parsed.message?.role).toBe('user');
   return parsed.message?.content?.[0]?.text ?? '';
-}
-
-async function readAll(stream: PassThrough): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(chunk as Buffer);
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }

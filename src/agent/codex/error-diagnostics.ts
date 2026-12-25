@@ -46,6 +46,7 @@ const RETRYABLE_TRANSPORT_PATTERNS: readonly RegExp[] = [
   /\b(?:timed?\s*out|request timeout|connect timeout|gateway timeout|deadline exceeded)\b/i,
   /\b(?:502|503|504|520|521|522|523|524)\b|\b(?:bad gateway|service unavailable|internal server error)\b|status(?:\s+code)?\s*[:=]?\s*5\d\d/i,
   /network\s+(?:error|unreachable|disconnected|failure)|dns\s+(?:error|lookup|resolution)/i,
+  /server overloaded/i,
 ];
 
 const MAX_CAUSE_CHARS = 240;
@@ -130,6 +131,19 @@ export function isRetryableCodexTransportError(texts: readonly (string | undefin
   if (!combined) return false;
   if (NON_RETRYABLE_RE.test(combined)) return false;
   return RETRYABLE_TRANSPORT_PATTERNS.some((pattern) => pattern.test(combined));
+}
+
+const MISSING_THREAD_NON_SESSION_RE =
+  /\b(?:401|403|429)\b|unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication failed|login required|token expired|invalid[_ ]grant|model[_ ]not[_ ]found/i;
+const MISSING_THREAD_RE =
+  /no rollout found|rollout.*not found|thread.*not found|conversation not found|no saved session|session.*not found|unknown thread|missing thread|invalid thread/i;
+
+export function isMissingCodexThreadError(message: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  if (isRetryableCodexTransportError([trimmed])) return false;
+  if (MISSING_THREAD_NON_SESSION_RE.test(trimmed)) return false;
+  return MISSING_THREAD_RE.test(trimmed);
 }
 
 export function enrichCodexError(input: EnrichCodexErrorInput): EnrichedCodexError {

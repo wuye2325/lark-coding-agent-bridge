@@ -120,6 +120,10 @@ describe('configFormCard busyMessageMode picker', () => {
     expect(JSON.stringify(configSavedCard({ ...base, busyMessageMode: 'steer' }))).toContain(
       '**运行中收到新消息**:`实时插话（steer）`',
     );
+
+    const codexForm = JSON.stringify(configFormCard({ ...base, agentKind: 'codex' }));
+    expect(codexForm).toContain('排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮');
+    expect(codexForm).not.toContain('当前仅 Claude 支持实时插话');
   });
 });
 

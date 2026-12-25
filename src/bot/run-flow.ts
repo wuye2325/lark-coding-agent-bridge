@@ -158,7 +158,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
 
   const resetSession = async (): Promise<void> => {
     input.sessionCatalog?.archiveActive({
-      scopeId: input.scopeId, agentId: 'claude',
+      scopeId: input.scopeId, agentId: input.capability.agentId,
       cwdRealpath: workspace.cwdRealpath, policyFingerprint: policy.policyFingerprint,
     });
     input.sessions.clear(input.scopeId);
@@ -210,8 +210,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       policy,
       sessionId,
       threadId,
+      onSessionInvalid: resetSession,
       ...(input.capability.agentId === 'claude' ? {
-        onSessionInvalid: resetSession,
         noProgressTimeoutMs: getRunNoProgressTimeoutMs({ preferences: input.profileConfig.preferences }),
       } : {}),
       model: modelArg,
@@ -270,11 +270,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
 }
 
 export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
-  if (
-    input.event.type === 'error' &&
-    input.event.missingSessionId &&
-    input.capability.agentId === 'claude'
-  ) {
+  if (input.event.type === 'error' && input.event.missingSessionId) {
     const { scopeId, sessions, sessionCatalog, policy } = input;
     const { missingSessionId } = input.event;
     const identity = {
@@ -283,12 +279,22 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
       cwdRealpath: policy.cwdRealpath,
       policyFingerprint: policy.policyFingerprint,
     };
+    const active = sessionCatalog?.activeFor(identity);
     // The catalog and legacy fallback can diverge. Never clear a newer session.
-    if (sessionCatalog?.activeFor(identity)?.sessionId === missingSessionId) {
-      sessionCatalog.archiveActive(identity);
+    if (input.capability.agentId === 'claude') {
+      if (active?.agentId === 'claude' && active.sessionId === missingSessionId) {
+        sessionCatalog?.archiveActive(identity);
+      }
+      if (sessions.resumeFor(scopeId, policy.cwdRealpath) === missingSessionId) {
+        sessions.clear(scopeId);
+      }
+      return;
     }
-    if (sessions.resumeFor(scopeId, policy.cwdRealpath) === missingSessionId) {
-      sessions.clear(scopeId);
+    if (input.capability.agentId === 'codex') {
+      if (active?.agentId === 'codex' && active.threadId === missingSessionId) {
+        sessionCatalog?.archiveActive(identity);
+      }
+      return;
     }
     return;
   }

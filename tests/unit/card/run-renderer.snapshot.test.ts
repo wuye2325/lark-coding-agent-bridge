@@ -836,6 +836,76 @@ describe('run card renderer snapshots', () => {
     expect(card).toContain(sensitivePath);
     expect(text).toContain(sensitivePath);
   });
+
+  it('includes deduplicated successful file_change writes while excluding deletes and failures', () => {
+    const state = stateFrom([
+      {
+        type: 'tool_use',
+        id: 'fc-ok',
+        name: 'file_change',
+        input: {
+          changes: [
+            { path: 'src/a.ts', kind: 'add' },
+            { path: 'src/old.ts', kind: { type: 'update', move_path: 'src/moved.ts' } },
+            { path: 'src/deleted.ts', kind: 'delete' },
+          ],
+        },
+      },
+      {
+        type: 'tool_result',
+        id: 'fc-ok',
+        output: 'add: src/a.ts',
+        isError: false,
+        writtenFiles: ['src/a.ts', 'src/moved.ts'],
+      },
+      {
+        type: 'tool_use',
+        id: 'fc-dup',
+        name: 'file_change',
+        input: { changes: [{ path: 'src/a.ts', kind: 'update' }] },
+      },
+      {
+        type: 'tool_result',
+        id: 'fc-dup',
+        output: 'update: src/a.ts',
+        isError: false,
+        writtenFiles: ['src/a.ts'],
+      },
+      {
+        type: 'tool_use',
+        id: 'fc-fail',
+        name: 'file_change',
+        input: { changes: [{ path: 'src/failed.ts', kind: 'update' }] },
+      },
+      {
+        type: 'tool_result',
+        id: 'fc-fail',
+        output: 'declined',
+        isError: true,
+      },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+
+    const card = JSON.stringify(renderCard(state));
+    expect(card).toContain('写入文件清单');
+    expect(card).toContain('src/a.ts');
+    expect(card).toContain('src/moved.ts');
+    expect(card).not.toContain('（3 个文件）');
+    expect(card).toContain('（2 个文件）');
+  });
+
+  it('displays late-arriving file_change writtenFiles in both the tool line and manifest when initial changes are empty', () => {
+    const state = stateFrom([
+      { type: 'tool_use', id: 'fc-late', name: 'file_change', input: { changes: [] } },
+      { type: 'tool_result', id: 'fc-late', output: 'update: src/late.ts', isError: false, writtenFiles: ['src/late.ts'] },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+
+    const card = JSON.stringify(renderCard(state));
+    expect(card).toContain('file_change — src/late.ts');
+    expect(card).toContain('写入文件清单');
+    expect(card).toContain('（1 个文件）');
+  });
 });
 
 function stateFrom(events: AgentEvent[]): RunState {

@@ -1,8 +1,21 @@
 import type { NormalizedMessage } from '@larksuite/channel';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../../../src/agent/types.js';
+import { codexCapability } from '../../../src/agent/capability.js';
+import type {
+  AgentAdapter,
+  AgentEvent,
+  AgentRun,
+  AgentRunOptions,
+  AgentSteerOptions,
+} from '../../../src/agent/types.js';
+import { ActiveRuns } from '../../../src/bot/active-runs.js';
+import { startRunFlow } from '../../../src/bot/run-flow.js';
+import { ProcessPool } from '../../../src/bot/process-pool.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { RunExecutor } from '../../../src/runtime/run-executor.js';
+import { SessionCatalog } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { createTmpProfile } from '../../helpers/tmp-profile.js';
@@ -554,5 +567,264 @@ describe('Claude 原生实时插话（steer）集成', () => {
     const idx3 = startedRuns[1]!.prompt.indexOf('切换后的消息');
     expect(idx2).toBeGreaterThanOrEqual(0);
     expect(idx3).toBeGreaterThan(idx2);
+  });
+
+  it('forwards STEER_INSTRUCTION and accepted image paths for Codex steer, with Get reaction and rejection fallback', async () => {
+    const firstTurnGate = deferred<void>();
+    const steers: Array<{ prompt: string; opts?: AgentSteerOptions }> = [];
+    const startedRuns: AgentRunOptions[] = [];
+    let allowSteer = true;
+
+    const agent: AgentAdapter = {
+      id: 'codex',
+      displayName: 'Codex CLI',
+      async isAvailable() { return true; },
+      run(opts: AgentRunOptions): AgentRun {
+        startedRuns.push(opts);
+        const turnIndex = startedRuns.length;
+        return {
+          runId: opts.runId,
+          steer(prompt: string, steerOpts?: AgentSteerOptions) {
+            if (!allowSteer) return false;
+            steers.push({ prompt, opts: steerOpts });
+            return true;
+          },
+          events: (async function* (): AsyncGenerator<AgentEvent> {
+            yield { type: 'system', threadId: `thread-${turnIndex}` };
+            if (turnIndex === 1) await firstTurnGate.promise;
+            yield { type: 'final_text', content: `codex-done-${turnIndex}` };
+            yield { type: 'done', threadId: `thread-${turnIndex}`, terminationReason: 'normal' };
+          })(),
+          async stop() { firstTurnGate.resolve(); },
+          async waitForExit() { return true; },
+        };
+      },
+    };
+
+    const tmp = await createTmpProfile('codex-steer-int-');
+    const base = createDefaultProfileConfig({
+      agentKind: 'codex',
+      accounts: { app: { id: 'cli_test', secret: 'secret', tenant: 'feishu' } },
+      access: { allowedUsers: ['ou_user'], allowedChats: ['oc_chat'] },
+      preferences: { busyMessageMode: 'steer' },
+      codex: { binaryPath: 'codex' },
+    });
+    const cfg = { ...base, workspaces: { ...base.workspaces, default: tmp.workspace } };
+    const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
+    const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
+    const handlers: { message?: (message: NormalizedMessage) => Promise<void> | void } = {};
+    const addReaction = vi.fn(async (_msgId: string, emoji: string) => `r_${emoji}`);
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+
+    sdk.channel = {
+      botIdentity: { openId: 'ou_bot', name: 'Bridge' },
+      on(next: typeof handlers) { Object.assign(handlers, next); },
+      async connect() {},
+      async disconnect() {},
+      async getChatMode() { return 'group'; },
+      async getAppInfo() { return { ownerId: 'ou_owner' }; },
+      async listChats() { return []; },
+      async send() { return { messageId: 'om_sent' }; },
+      addReaction,
+      async removeReaction() {},
+      async downloadResourceToFile(_messageId: string, _key: string, _type: string, dest: string) {
+        await writeFile(dest, pngBytes);
+        return { contentType: 'image/png' };
+      },
+      rawClient: {
+        request: vi.fn(async () => ({ data: { items: [] } })),
+        im: { v1: { messageReaction: {
+          create: vi.fn(async () => ({ data: { reaction_id: 'reaction_1' } })),
+          delete: vi.fn(async () => ({})),
+        } } },
+      },
+    };
+
+    const bridge = await startChannel({
+      cfg,
+      agent,
+      sessions,
+      workspaces,
+      appPaths: {
+        mediaDir: join(tmp.profile, 'media'),
+        secretsFile: join(tmp.profile, 'secrets.json'),
+        keystoreSaltFile: join(tmp.profile, 'keystore-salt'),
+      },
+      controls: {
+        profile: 'test',
+        profileConfig: cfg,
+        cfg,
+        ownerRefreshState: 'unknown',
+        async refreshOwner() {},
+        async restart() {},
+        async exit() {},
+        configPath: join(tmp.profile, 'config.json'),
+        processId: 'test',
+      },
+    });
+    cleanups.push(async () => {
+      firstTurnGate.resolve();
+      await bridge.disconnect();
+      await Promise.all([sessions.flush(), workspaces.flush()]);
+      await tmp.cleanup();
+    });
+
+    const deliver = (messageId: string, content: string, resources: NormalizedMessage['resources'] = []) =>
+      handlers.message?.({
+        messageId,
+        content,
+        resources,
+        chatId: 'oc_chat',
+        chatType: 'p2p',
+        senderId: 'ou_user',
+        senderName: 'User',
+        rawContentType: resources.length > 0 ? 'image' : 'text',
+        mentions: [],
+        mentionedBot: false,
+        mentionAll: false,
+        createTime: Date.now(),
+      } as unknown as NormalizedMessage);
+
+    await deliver('om_c1', '开始 Codex 长任务');
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+
+    await deliver('om_c_img', '参考这张图调整', [
+      { type: 'image', fileKey: 'img_key_1', mime: 'image/png', name: 'shot.png' },
+    ] as unknown as NormalizedMessage['resources']);
+    await vi.waitFor(() => expect(steers).toHaveLength(1));
+    expect(steers[0]!.prompt).toContain('这是一条在任务执行过程中的实时插话（steer）');
+    expect(steers[0]!.prompt).toContain('参考这张图调整');
+    expect(steers[0]!.opts?.images).toHaveLength(1);
+    expect(steers[0]!.opts?.images?.[0]).toContain(join(tmp.profile, 'media'));
+    await vi.waitFor(() => expect(addReaction).toHaveBeenCalledWith('om_c_img', 'Get'));
+
+    allowSteer = false;
+    await deliver('om_c_rej', '拒绝后排队');
+    expect(steers).toHaveLength(1);
+    firstTurnGate.resolve();
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(2));
+    expect(startedRuns[1]!.prompt).toContain('拒绝后排队');
+  });
+
+  it('archives stale Codex thread, notifies the user, and retries with a fresh thread on missingSessionId', async () => {
+    const tmp = await createTmpProfile('codex-missing-thread-');
+    const base = createDefaultProfileConfig({
+      agentKind: 'codex',
+      accounts: { app: { id: 'cli_test', secret: 'secret', tenant: 'feishu' } },
+      access: { allowedUsers: ['ou_user'], allowedChats: ['oc_chat'] },
+      codex: { binaryPath: 'codex' },
+    });
+    const cfg = { ...base, workspaces: { ...base.workspaces, default: tmp.workspace } };
+    const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
+    const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
+    const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
+    const notices: string[] = [];
+    const seenThreadIds: Array<string | undefined> = [];
+    let attempt = 0;
+
+    const agent: AgentAdapter = {
+      id: 'codex',
+      displayName: 'Codex CLI',
+      async isAvailable() { return true; },
+      run(opts: AgentRunOptions): AgentRun {
+        seenThreadIds.push(opts.threadId);
+        attempt++;
+        const current = attempt;
+        return {
+          runId: opts.runId,
+          events: (async function* (): AsyncGenerator<AgentEvent> {
+            if (current === 1) {
+              yield {
+                type: 'error',
+                message: 'no rollout found for thread id thread-stale',
+                terminationReason: 'failed',
+                missingSessionId: 'thread-stale',
+              };
+              return;
+            }
+            yield { type: 'system', threadId: 'thread-new' };
+            yield { type: 'final_text', content: 'recovered' };
+            yield { type: 'done', threadId: 'thread-new', terminationReason: 'normal' };
+          })(),
+          async stop() {},
+          async waitForExit() { return true; },
+        };
+      },
+    };
+    const executor = new RunExecutor({
+      agent,
+      pool: new ProcessPool(() => 1),
+      activeRuns: new ActiveRuns(),
+    });
+    cleanups.push(async () => {
+      await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush()]);
+      await tmp.cleanup();
+    });
+
+    const firstFlow = await startRunFlow({
+      scopeId: 'oc_chat',
+      scope: { source: 'im', chatId: 'oc_chat', actorId: 'ou_user' },
+      prompt: 'seed',
+      attachments: [],
+      access: { ok: true, reason: 'allowed-user' },
+      capability: codexCapability(cfg),
+      profileConfig: cfg,
+      profileDir: tmp.profile,
+      sessions,
+      sessionCatalog,
+      workspaces,
+      executor,
+      now: Date.now(),
+      onSessionReset: async (msg) => { notices.push(msg); },
+    });
+    expect(firstFlow.ok).toBe(true);
+    if (!firstFlow.ok) return;
+    // Consume seeded run (which hits missingSessionId when we pre-seed catalog below).
+    for await (const _e of firstFlow.execution.subscribe()) { /* drain */ }
+
+    attempt = 0;
+    seenThreadIds.length = 0;
+    notices.length = 0;
+    sessionCatalog.upsertActive({
+      scopeId: 'oc_chat',
+      agentId: 'codex',
+      cwdRealpath: firstFlow.cwdRealpath,
+      policyFingerprint: firstFlow.policy.policyFingerprint,
+      threadId: 'thread-stale',
+    });
+
+    const flow = await startRunFlow({
+      scopeId: 'oc_chat',
+      scope: { source: 'im', chatId: 'oc_chat', actorId: 'ou_user' },
+      prompt: 'continue',
+      attachments: [],
+      access: { ok: true, reason: 'allowed-user' },
+      capability: codexCapability(cfg),
+      profileConfig: cfg,
+      profileDir: tmp.profile,
+      sessions,
+      sessionCatalog,
+      workspaces,
+      executor,
+      now: Date.now(),
+      onSessionReset: async (msg) => { notices.push(msg); },
+    });
+    expect(flow.ok).toBe(true);
+    if (!flow.ok) return;
+    const events: AgentEvent[] = [];
+    for await (const evt of flow.execution.subscribe()) events.push(evt);
+
+    expect(seenThreadIds).toEqual(['thread-stale', undefined]);
+    expect(notices).toEqual(['旧会话已失效，已开启新会话；关键背景可能需要补充。']);
+    expect(sessionCatalog.activeFor({
+      scopeId: 'oc_chat',
+      agentId: 'codex',
+      cwdRealpath: flow.cwdRealpath,
+      policyFingerprint: flow.policy.policyFingerprint,
+    })).toBeUndefined();
+    expect(events.at(-1)).toEqual({ type: 'done', threadId: 'thread-new', terminationReason: 'normal' });
   });
 });

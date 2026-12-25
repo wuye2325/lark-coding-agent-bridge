@@ -14,7 +14,14 @@ const BODY_TOTAL_MAX = 2500;
 
 export function toolHeaderText(tool: ToolEntry): string {
   const icon = tool.status === 'done' ? '✅' : tool.status === 'error' ? '❌' : '⏳';
-  const summary = summarizeInput(tool.name, tool.input);
+  let summary = summarizeInput(tool.name, tool.input);
+  if (!summary && tool.name === 'file_change' && tool.writtenFiles && tool.writtenFiles.length > 0) {
+    const first = tool.writtenFiles[0]!;
+    const raw = tool.writtenFiles.length === 1
+      ? shortenPath(first)
+      : `${shortenPath(first)} 等 ${tool.writtenFiles.length} 个文件`;
+    summary = raw.length > HEADER_SUMMARY_MAX ? `${raw.slice(0, HEADER_SUMMARY_MAX)}…` : raw;
+  }
   return summary ? `${icon} **${tool.name}** — ${summary}` : `${icon} **${tool.name}**`;
 }
 
@@ -72,6 +79,19 @@ function summarizeInput(name: string, input: unknown): string {
     case 'Agent':
     case 'Task':
       return pick('description') || pick('subagent_type');
+    case 'file_change': {
+      const changes = Array.isArray(rec.changes)
+        ? rec.changes.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        : [];
+      const paths = changes
+        .map((item) => (typeof item.path === 'string' ? item.path.replace(/\s+/g, ' ').trim() : ''))
+        .filter(Boolean);
+      if (paths.length === 0) return pick('file_path') || pick('path');
+      const summary = paths.length === 1
+        ? shortenPath(paths[0]!)
+        : `${shortenPath(paths[0]!)} 等 ${paths.length} 个文件`;
+      return summary.length > HEADER_SUMMARY_MAX ? `${summary.slice(0, HEADER_SUMMARY_MAX)}…` : summary;
+    }
     default:
       return pick('command') || pick('file_path') || pick('path') || pick('query');
   }
@@ -94,6 +114,26 @@ function renderInput(tool: ToolEntry): string {
     case 'NotebookEdit': {
       const fp = str('file_path');
       return fp ? `**File** \`${fp}\`` : '';
+    }
+    case 'file_change': {
+      const changes = Array.isArray(rec.changes) ? rec.changes : [];
+      const lines: string[] = [];
+      for (const item of changes.slice(0, 20)) {
+        if (!item || typeof item !== 'object') continue;
+        const change = item as { path?: unknown; kind?: unknown };
+        const path = typeof change.path === 'string' ? change.path.trim() : '';
+        if (!path) continue;
+        const rawKind =
+          typeof change.kind === 'string'
+            ? change.kind
+            : change.kind && typeof change.kind === 'object' && typeof (change.kind as { type?: unknown }).type === 'string'
+              ? String((change.kind as { type: string }).type)
+              : 'update';
+        lines.push(`- \`${path}\` (${rawKind})`);
+      }
+      if (lines.length === 0) return '';
+      if (changes.length > 20) lines.push(`- _…另有 ${changes.length - 20} 个文件_`);
+      return lines.join('\n');
     }
     case 'Grep': {
       const lines: string[] = [];

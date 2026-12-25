@@ -141,6 +141,9 @@ const CODEX_COT_PROGRESS_INSTRUCTION =
   '本轮启用了 COT。开始处理时，先通过 assistant 中间输出提供一条简短、面向用户的进度说明，由 Bridge 展示在 COT 气泡中，概括正在核对或准备采取的动作；' +
   '不要输出内部推理，也不要复述用户问题。若任务有多步或调用工具，只在关键状态变化时再更新；最后仍需正常回答用户。';
 
+const STEER_INSTRUCTION =
+  '这是一条在任务执行过程中的实时插话（steer）。请结合当前进度调整方向，不要把它当成一个全新的独立任务重新开始。';
+
 // Lark SDK logs API errors at error level even when the caller catches them.
 // These specific codes are EXPECTED in our flow (wiki-node lookup that
 // usually misses, fileComment.get that we deliberately let fall back to
@@ -1093,9 +1096,15 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
             quotes,
             [],
             channel.botIdentity,
-            undefined,
+            [STEER_INSTRUCTION],
             controls.profileConfig.agentKind,
           );
+          const steerImages =
+            controls.profileConfig.agentKind === 'codex'
+              ? steerAttachments
+                  .filter((a) => a.kind === 'image' && a.decision === 'accepted' && Boolean(a.path))
+                  .map((a) => a.path!)
+              : [];
           const latest = activeRuns.get(scope);
           const accepted =
             latest &&
@@ -1104,7 +1113,10 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
             latest.run.steer &&
             !pending.has(scope) &&
             getBusyMessageMode(controls.cfg) === 'steer'
-              ? await latest.run.steer(builtSteer.prompt)
+              ? await latest.run.steer(
+                  builtSteer.prompt,
+                  steerImages.length > 0 ? { images: steerImages } : undefined,
+                )
               : false;
           if (accepted) {
             void addSteerReaction(channel, emsg.messageId);

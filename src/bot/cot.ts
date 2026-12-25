@@ -552,7 +552,7 @@ function cotToolIcon(name: string): string {
   const lower = String(name ?? '').toLowerCase();
   if (lower.includes('search') || lower.includes('grep') || lower.includes('rg')) return 'search';
   if (lower.includes('read')) return 'read';
-  if (lower.includes('write') || lower.includes('edit')) return 'write';
+  if (lower.includes('write') || lower.includes('edit') || lower.includes('file_change') || lower.includes('filechange')) return 'write';
   if (lower.includes('doc')) return 'doc';
   if (lower.includes('calendar')) return 'calendar';
   if (lower.includes('task')) return 'task';
@@ -560,8 +560,8 @@ function cotToolIcon(name: string): string {
   return 'default';
 }
 
-const FILE_BODY_TOOL_NAMES = new Set(['Write', 'Edit', 'NotebookEdit']);
-const FILE_BODY_ARG_KEYS = new Set(['content', 'old_string', 'new_string', 'new_source']);
+const FILE_BODY_TOOL_NAMES = new Set(['Write', 'Edit', 'NotebookEdit', 'file_change']);
+const FILE_BODY_ARG_KEYS = new Set(['content', 'old_string', 'new_string', 'new_source', 'diff']);
 
 function formatCotToolArgs(toolName: string, input: unknown): string {
   let payload = input;
@@ -573,6 +573,22 @@ function formatCotToolArgs(toolName: string, input: unknown): string {
         summarized[key] = bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES
           ? `[omitted ${bytes} bytes]`
           : value;
+      } else if (toolName === 'file_change' && key === 'changes' && Array.isArray(value)) {
+        summarized[key] = value.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const entry: Record<string, unknown> = {};
+          for (const [ek, ev] of Object.entries(item as Record<string, unknown>)) {
+            if (FILE_BODY_ARG_KEYS.has(ek) && typeof ev === 'string') {
+              const bytes = Buffer.byteLength(ev, 'utf8');
+              entry[ek] = bytes > COT_TOOL_ARG_FIELD_SUMMARY_BYTES
+                ? `[omitted ${bytes} bytes]`
+                : ev;
+            } else {
+              entry[ek] = ev;
+            }
+          }
+          return entry;
+        });
       } else {
         summarized[key] = value;
       }

@@ -356,9 +356,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
       tag: 'markdown',
       content:
         '**运行中收到新消息**\n' +
-        (opts.agentKind === 'claude'
-          ? '_排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮_'
-          : '_当前仅 Claude 支持实时插话，Codex 固定排队等待_'),
+        '_排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮_',
     },
     {
       tag: 'select_static',

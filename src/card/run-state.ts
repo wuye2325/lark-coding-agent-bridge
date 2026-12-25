@@ -8,6 +8,7 @@ export interface ToolEntry {
   input: unknown;
   status: ToolStatus;
   output?: string;
+  writtenFiles?: string[];
 }
 
 export type Block =
@@ -100,6 +101,9 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
             ...b.tool,
             status: evt.isError ? ('error' as const) : ('done' as const),
             output: evt.output,
+            ...(!evt.isError && evt.writtenFiles && evt.writtenFiles.length > 0
+              ? { writtenFiles: [...evt.writtenFiles] }
+              : {}),
           },
         };
       });

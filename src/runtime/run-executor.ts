@@ -340,6 +340,7 @@ export class RunExecutor {
       });
     };
     const recoveredEvents = async function* (): AsyncGenerator<AgentEvent> {
+      let activeRunOptions = runOptions;
       let sessionRetried = false;
       let transportRetries = 0;
       while (true) {
@@ -351,9 +352,19 @@ export class RunExecutor {
             yield forcedTerminal!;
             return;
           }
-          if (event.type === 'error' && input.sessionId && input.onSessionInvalid && !sessionRetried && !progressed
-            && event.terminationReason === 'failed'
-            && /No conversation found with session ID(?::|\s|$)/i.test(event.message)) {
+          const isMissingSession =
+            Boolean(event.type === 'error' && event.missingSessionId) ||
+            (event.type === 'error' &&
+              /No conversation found with session ID(?::|\s|$)/i.test(event.message));
+          if (
+            event.type === 'error' &&
+            (activeRunOptions.sessionId || activeRunOptions.threadId) &&
+            input.onSessionInvalid &&
+            !sessionRetried &&
+            !progressed &&
+            event.terminationReason === 'failed' &&
+            isMissingSession
+          ) {
             retryKind = 'session';
             break;
           }
@@ -393,7 +404,8 @@ export class RunExecutor {
             return;
           }
           log.warn('run', 'session-fallback', dimensions);
-          run = agent.run({ ...runOptions, sessionId: undefined });
+          activeRunOptions = { ...activeRunOptions, sessionId: undefined, threadId: undefined };
+          run = agent.run(activeRunOptions);
           continue;
         }
         transportRetries++;
@@ -415,7 +427,7 @@ export class RunExecutor {
           yield forcedTerminal!;
           return;
         }
-        run = agent.run(runOptions);
+        run = agent.run(activeRunOptions);
       }
     };
     const safeEvents = async function* (): AsyncGenerator<AgentEvent> {

@@ -9,7 +9,7 @@ export type AgentEvent =
   | { type: 'final_text'; content: string }
   | { type: 'thinking'; delta: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
-  | { type: 'tool_result'; id: string; output: string; isError: boolean }
+  | { type: 'tool_result'; id: string; output: string; isError: boolean; writtenFiles?: string[] }
   | {
       type: 'usage';
       inputTokens?: number;
@@ -49,7 +49,8 @@ export interface AgentRunOptions {
   model?: string;
   /**
    * Reasoning-effort override (low/medium/high/xhigh/max), forwarded via
-   * `--effort <level>` for Claude Code or `-c model_reasoning_effort=...` for Codex.
+   * `--effort <level>` for Claude Code or `turn/start.effort` /
+   * `-c model_reasoning_effort=...` for Codex app-server.
    */
   reasoningEffort?: string;
   images?: readonly string[];

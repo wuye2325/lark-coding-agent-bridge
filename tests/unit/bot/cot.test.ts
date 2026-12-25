@@ -780,6 +780,51 @@ describe('COT event mapping', () => {
       expect(Buffer.byteLength(evt.content, 'utf8')).toBeLessThanOrEqual(1024);
     }
   });
+
+  it('renders file_change with write icon, path summary, and omits oversized diffs under UTF-8 budget', async () => {
+    const client = new FakeCotClient();
+    const publisher = new CotPublisher({
+      client,
+      chatId: 'oc_chat',
+      originMessageId: 'om_origin',
+      runId: 'run-file-change',
+      scope: 'oc_chat',
+      inputPreview: 'edit files',
+    });
+    await publisher.start();
+
+    const hugeDiff = '修改内容'.repeat(1000);
+    await consumeCotEvents(iterate([
+      {
+        type: 'tool_use',
+        id: 'fc-1',
+        name: 'file_change',
+        input: {
+          changes: [
+            { path: 'src/a.ts', kind: 'update', diff: hugeDiff },
+            { path: 'src/b.ts', kind: 'add', diff: hugeDiff },
+          ],
+        },
+      },
+      { type: 'tool_result', id: 'fc-1', output: 'update: src/a.ts\nadd: src/b.ts', isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]), publisher, { detail: 'detailed' });
+
+    const start = JSON.parse(
+      client.events.find((evt) => evt.event_type === 'TOOL_CALL_START')?.content ?? '{}',
+    ) as { icon?: string; title?: string };
+    expect(start.icon).toBe('write');
+    expect(start.title).toContain('src/a.ts 等 2 个文件');
+
+    const args = JSON.parse(
+      client.events.find((evt) => evt.event_type === 'TOOL_CALL_ARGS')?.content ?? '{}',
+    ) as { delta?: string };
+    expect(args.delta).toContain('omitted');
+    expect(args.delta).not.toContain(hugeDiff.slice(0, 100));
+    for (const evt of client.events) {
+      expect(Buffer.byteLength(evt.content, 'utf8')).toBeLessThanOrEqual(3500);
+    }
+  });
 });
 
 class FakeCotClient {

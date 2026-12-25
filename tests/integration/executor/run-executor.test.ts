@@ -597,6 +597,43 @@ describe('RunExecutor', () => {
     expect(h.activeRuns.get('scope-1')).toBeUndefined();
     expect(h.pool.snapshot()).toMatchObject({ active: 0, waiting: 0 });
   });
+
+  it('triggers onSessionInvalid on Codex missingSessionId and clears threadId for subsequent transport retries', async () => {
+    const onSessionInvalid = vi.fn(async () => {});
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      events: [
+        [{
+          type: 'error',
+          message: 'no rollout found for thread id thread-stale',
+          terminationReason: 'failed',
+          missingSessionId: 'thread-stale',
+        }],
+        [{
+          type: 'error',
+          message: '模型服务网络连接失败',
+          terminationReason: 'failed',
+          retryable: true,
+        }],
+        [{ type: 'done', threadId: 'thread-fresh', terminationReason: 'normal' }],
+      ],
+    });
+    const h = await createHarness({ agent, maxTransportRetries: 1, transportRetryDelayMs: 0 });
+    const execution = await h.executor.submit({
+      scopeId: 'scope-codex-missing',
+      policy: policy(h.tmp.workspace),
+      threadId: 'thread-stale',
+      onSessionInvalid,
+    });
+
+    const events = await collect(execution.subscribe()) as AgentEvent[];
+    expect(onSessionInvalid).toHaveBeenCalledTimes(1);
+    expect(agent.runOptions).toHaveLength(3);
+    expect(agent.runOptions[0]?.threadId).toBe('thread-stale');
+    expect(agent.runOptions[1]?.threadId).toBeUndefined();
+    expect(agent.runOptions[2]?.threadId).toBeUndefined();
+    expect(events).toEqual([{ type: 'done', threadId: 'thread-fresh', terminationReason: 'normal' }]);
+  });
 });
 
 async function createHarness(options: {
