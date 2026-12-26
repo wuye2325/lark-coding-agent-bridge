@@ -6,6 +6,18 @@
 
 关于能实现的效果，详情可以阅读[飞书文档](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e)
 
+## 分支说明与增强亮点
+
+本仓库基于上游 MIT 协议项目 [`zarazhangrui/lark-coding-agent-bridge`](https://github.com/zarazhangrui/lark-coding-agent-bridge) 持续维护，感谢原作者的开源贡献。完整变更见 [`CHANGELOG.md`](./CHANGELOG.md)。
+
+相较上游的主要增强：
+
+- **Antigravity CLI（`agy`）一等公民支持**：接入 per-run `agy acp` 协议，支持原生系统提示与思考原文、实时插话、`agy models` 动态折叠目录、子代理日志增量追踪、原生 `/resume` 历史会话及 `/usage` 配额诊断。
+- **Codex CLI 升级**：切换为 per-run `codex app-server`，支持实时插话、`fileChange` 与 reasoning summary、动态读取本机模型与思考档位目录，以及传输失败根因透出和无进展前重试。
+- **Claude Code 增强**：支持原生 `stream-json` 实时插话（steer）、`--effort` 思考强度、`claude -p initialize` 动态模型目录探测（含 `settings.json` `mtime` 失效以适配 CC Switch 与 `modelPicker` 兼容）以及真实末次请求上下文口径校准。
+- **可观测性与可靠性**：CardKit 2.0 结果卡片展示三家终态上下文窗口占比，流式卡片支持首字前 10 秒长静默报时，无进展超时按响应沉默（默认 15 分钟）与工具执行（默认 60 分钟）两层分段并对三家统一兜底。
+- **重启收尾与群聊体验**：异常退出或重启后自动停止残留 CoT 动效、更新假死卡片并清理 `Typing` 表情；支持群聊默认话题内回复、首轮开话题隔离交接与斜杠命令直通。
+
 ## 主要功能
 
 - 在飞书私聊直接发消息，或在群里 `@bot`，把任务转给本机 Claude Code / Codex CLI / Antigravity CLI（`agy`）。
@@ -68,6 +80,15 @@ lark-channel-bridge callback bind --id <callback_id> --message-id <message_id>
 npm i -g lark-channel-bridge
 # 或
 pnpm add -g lark-channel-bridge
+```
+
+如需使用本分支的最新增强，可从本仓库源码构建安装：
+
+```bash
+git clone https://github.com/wuye2325/lark-coding-agent-bridge.git
+cd lark-coding-agent-bridge
+pnpm install && pnpm build
+npm i -g .
 ```
 
 ## 首次启动

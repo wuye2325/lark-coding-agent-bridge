@@ -64,7 +64,7 @@
 
 ## 真实飞书客户端展示验收：已完成
 
-2026-10-24 在本机测试机器人上完成真机验收。代码为 `52a7784`（含 `99ad8df` 全部 issue-8 实现），运行方式为前台 `lark-channel-bridge run --agent claude`，机器人「测试」（`cli_aa5137da4eb85d3f`），飞书 Linux 桌面客户端，个人版私聊。
+2026-10-24 在本机测试机器人上完成真机验收。代码为 `52a7784`（含 `99ad8df` 全部 issue-8 实现），运行方式为前台 `lark-channel-bridge run --agent claude`，机器人「测试」（`cli_xxxxxxxxxxxxxxxx`），飞书 Linux 桌面客户端，个人版私聊。
 
 | 用例 | 结果 | 证据 |
 | --- | --- | --- |

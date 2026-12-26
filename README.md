@@ -6,6 +6,18 @@ A lightweight bot that bridges Feishu / Lark messenger with your local Claude Co
 
 For a product walkthrough, see the [Feishu document](https://larkcommunity.feishu.cn/docx/OaRIdFIRFoLM3xxTmKwcetHqn5e).
 
+## Fork highlights
+
+This repository is actively maintained on top of the MIT-licensed upstream project [`zarazhangrui/lark-coding-agent-bridge`](https://github.com/zarazhangrui/lark-coding-agent-bridge). Full details are listed in [`CHANGELOG.md`](./CHANGELOG.md).
+
+Key additions beyond upstream:
+
+- **First-class Antigravity CLI (`agy`) support**: per-run `agy acp` transport with native system prompt and thinking output, mid-run steering, dynamic `agy models` discovery, incremental subagent transcript tracking, native `/resume` history, and `/usage` quota diagnostics.
+- **Codex CLI upgrade**: per-run `codex app-server` transport with steering, `fileChange` and reasoning summaries, dynamic local model and effort discovery, stderr root-cause preservation, and pre-progress transport retry.
+- **Claude Code enhancements**: native `stream-json` steering, `--effort` support, dynamic `claude -p initialize` model catalog probing (with `settings.json` `mtime` invalidation for CC Switch and `modelPicker` support), and calibrated last-request context usage.
+- **Observability and reliability**: CardKit 2.0 result cards displaying context window utilization across all three agents, 10s silent-wait elapsed indicator in streaming card mode, and unified tiered no-progress timeouts (15m response silence / 60m tool execution).
+- **Restart cleanup and group chat routing**: automatic cleanup of dangling CoT bubbles, stale cards, and `Typing` reactions after crash/restart; default reply-in-thread for group chats with first-turn topic isolation and slash-command passthrough.
+
 ## What it does
 
 - Forwards Feishu / Lark messages to local Claude Code, Codex CLI, or Antigravity CLI (`agy`). Send a DM directly, or `@bot` in a group.
@@ -32,6 +44,15 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 npm i -g lark-channel-bridge
 # or
 pnpm add -g lark-channel-bridge
+```
+
+To install the latest enhancements from this fork:
+
+```bash
+git clone https://github.com/wuye2325/lark-coding-agent-bridge.git
+cd lark-coding-agent-bridge
+pnpm install && pnpm build
+npm i -g .
 ```
 
 ## First run

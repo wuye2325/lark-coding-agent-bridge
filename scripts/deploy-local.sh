@@ -15,7 +15,7 @@ if [[ -f "$local_config" ]] && command -v node >/dev/null 2>&1; then
 fi
 restart_script="${LARK_BRIDGE_RESTART_SCRIPT:-$cfg_restart}"
 restart_profiles="${LARK_BRIDGE_PROFILES:-$cfg_profiles}"
-launchd_service="${LARK_BRIDGE_LAUNCHD_SERVICE:-ai.lark-channel-bridge.bot.zhigao}"
+launchd_service="${LARK_BRIDGE_LAUNCHD_SERVICE:-ai.lark-channel-bridge.bot.claude}"
 
 case "${1:-}" in
   '') ;;

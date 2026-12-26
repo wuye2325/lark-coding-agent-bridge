@@ -22,10 +22,9 @@ __pycache__/
 .idea/
 .vscode/
 
-# Local maintenance scripts and unreleased changelog are not part of the package
+# Local maintenance scripts are not part of the package
 scripts/
 # 工作区技能自带的脚本需要入库
 !.agents/skills/*/scripts/
-CHANGELOG.md
 tests-smoke/
 backups/

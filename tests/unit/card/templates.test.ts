@@ -11,7 +11,7 @@ import {
 describe('CardKit 2.0 command card templates', () => {
   it('renders statusCard in CardKit 2.0 with header ud_icon, bisect summary, and small icon buttons', () => {
     const card = statusCard({
-      profileName: 'zhigao',
+      profileName: 'claude',
       cwd: '/Users/dev/project',
       sessionId: 'sess-1234567890',
       sessionStale: true,
