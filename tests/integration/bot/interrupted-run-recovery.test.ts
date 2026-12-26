@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentAdapter, AgentEvent } from '../../../src/agent/types.js';
 import { RESTART_INTERRUPTED_NOTICE } from '../../../src/bot/interrupted-runs.js';
+import { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { log } from '../../../src/core/logger.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
@@ -232,7 +234,11 @@ describe('中断运行重启恢复集成测试', () => {
       }
     });
 
+    const failSpy = vi.spyOn(log, 'fail');
     await bridge1.disconnect();
+    expect(
+      failSpy.mock.calls.some(([phase, err]) => phase === 'run-topic' || String(err).includes('callback registry 已关闭')),
+    ).toBe(false);
     const afterDisconnect = JSON.parse(await readFile(activeRunsFile, 'utf8')) as {
       runs: Array<{ status: string; cardMessageId?: string }>;
     };
@@ -482,6 +488,22 @@ describe('中断运行重启恢复集成测试', () => {
     expect(channel2.sent).toHaveLength(0);
     expect(channel2.updatedCards).toHaveLength(0);
     expect(channel2.removedReactions).toHaveLength(0);
+  });
+
+  it('CallbackRegistryStore 关闭后 getRunTopic 返回 undefined 不抛错', async () => {
+    const { tmp } = await createProfileFixture('markdown');
+    const registry = new CallbackRegistryStore(join(tmp.profile, 'callback-registry.json'));
+    const token = await registry.beginRun({
+      runId: 'run-closed-topic',
+      scope: 'oc_dm',
+      chatId: 'oc_dm',
+      operatorOpenId: 'ou_user',
+      agentId: 'claude',
+      policyFingerprint: 'fp-1',
+    });
+    await registry.setRunTopic(token, '关闭前主题');
+    await registry.close();
+    await expect(registry.getRunTopic(token)).resolves.toBeUndefined();
   });
 });
 

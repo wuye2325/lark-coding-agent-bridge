@@ -759,10 +759,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         sessions.flush(),
         sessionCatalog?.flush(),
         callbackNonceStore?.flush(),
-        callbackRegistry?.close(),
         workspaces.flush(),
         interruptedRuns?.flush(),
       ]);
+      await callbackRegistry?.close().catch((err) => {
+        log.fail('disconnect', err, { step: 'callback-registry-close' });
+      });
       if (stopAllResult.status === 'rejected') {
         log.fail('disconnect', stopAllResult.reason, { step: 'stopAll' });
       }

@@ -170,6 +170,7 @@ export class CallbackRegistryStore {
   }
 
   async getRunTopic(token: string): Promise<string | undefined> {
+    if (this.closed) return undefined;
     return this.transaction((state) => {
       const context = this.activeRun(state, token);
       return state.runTopics[context.runId];
