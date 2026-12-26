@@ -240,4 +240,97 @@ describe('AntigravitySubagentTracker', () => {
     await tracker.poll();
     expect(tracker.hasActive()).toBe(false);
   });
+
+  it('discovers subagent from parent transcript when ACP rawOutput is empty and skips history', async () => {
+    const dataDir = makeDir();
+    const parentId = 'parent-1';
+    const oldSubId = 'old-sub-1';
+    const newSubId = 'new-sub-2';
+    const parentLog = join(dataDir, 'brain', parentId, '.system_generated', 'logs', 'transcript.jsonl');
+    const oldSubLog = join(dataDir, 'brain', oldSubId, '.system_generated', 'logs', 'transcript.jsonl');
+    const newSubLog = join(dataDir, 'brain', newSubId, '.system_generated', 'logs', 'transcript.jsonl');
+
+    const { mkdirSync } = await import('node:fs');
+    const { dirname } = await import('node:path');
+    for (const p of [parentLog, oldSubLog, newSubLog]) {
+      mkdirSync(dirname(p), { recursive: true });
+    }
+
+    // Prior turn already recorded an old subagent that must NOT be replayed.
+    writeFileSync(
+      parentLog,
+      JSON.stringify({
+        step_index: 10,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Created the following subagent:\n${JSON.stringify({
+          conversationId: oldSubId,
+          logAbsoluteUri: pathToFileURL(oldSubLog).href,
+        })}`,
+      }) + '\n',
+    );
+    writeFileSync(
+      oldSubLog,
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'write_file', args: { Path: '"/tmp/old-should-skip.txt"' } }],
+      }) + '\n',
+    );
+
+    const events: AgentEvent[] = [];
+    const tracker = new AntigravitySubagentTracker((e) => events.push(e), {
+      env: { ANTIGRAVITY_APP_DATA_DIR: dataDir },
+    });
+
+    await tracker.attachParentSession(parentId);
+    // Real agy 1.6.4 sends empty rawOutput on ACP tool_call_update.
+    expect(tracker.registerDispatch({ Role: 'Smoke Test Writer' }, '')).toBe(true);
+    expect(tracker.hasActive()).toBe(true);
+
+    // Parent transcript receives the new subagent receipt; child writes a file.
+    appendFileSync(
+      parentLog,
+      JSON.stringify({
+        step_index: 67,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Created the following subagent:\n${JSON.stringify({
+          conversationId: newSubId,
+          logAbsoluteUri: pathToFileURL(newSubLog).href,
+        })}`,
+      }) + '\n',
+    );
+    writeFileSync(
+      newSubLog,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'write_file', args: { Path: '"/tmp/agy-subagent-smoke.txt"', Content: '"subagent ok\\n"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Created file.' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: 'done' }),
+      ].join('\n') + '\n',
+    );
+
+    await tracker.poll();
+
+    expect(events).toEqual([
+      {
+        type: 'tool_use',
+        id: `subagent:${newSubId}:1:0`,
+        name: '[子代理·Smoke Test Writer] write_file',
+        input: { Path: '/tmp/agy-subagent-smoke.txt', Content: 'subagent ok' },
+      },
+      {
+        type: 'tool_result',
+        id: `subagent:${newSubId}:1:0`,
+        output: 'Created file.',
+        isError: false,
+        writtenFiles: ['/tmp/agy-subagent-smoke.txt'],
+      },
+    ]);
+    expect(tracker.hasActive()).toBe(false);
+  });
 });

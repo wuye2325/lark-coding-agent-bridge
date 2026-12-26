@@ -107,6 +107,23 @@ export class IncrementalLineReader {
     return this.cursors.size;
   }
 
+  /**
+   * Position the cursor at the current end of `filePath` (or offset 0 if it
+   * does not exist yet) so subsequent reads ignore historical lines.
+   */
+  async seekToEnd(filePath: string): Promise<void> {
+    let byteOffset = 0;
+    try {
+      const info = await stat(filePath);
+      if (info.isFile()) byteOffset = info.size;
+    } catch {
+      byteOffset = 0;
+    }
+    this.cursors.delete(filePath);
+    this.cursors.set(filePath, { byteOffset, partialLine: '' });
+    this.evictOldestIfNeeded();
+  }
+
   async readNewLines(filePath: string): Promise<string[]> {
     let info;
     try {
@@ -177,6 +194,9 @@ export class AntigravitySubagentTracker {
   private readonly reader: IncrementalLineReader;
   private readonly tracked = new Map<string, TrackedSubagent>();
   private readonly env: NodeJS.ProcessEnv;
+  private readonly pendingRoles: string[] = [];
+  private parentLogPath: string | undefined;
+  private pendingParentDiscoveries = 0;
   private disposed = false;
 
   constructor(
@@ -187,25 +207,40 @@ export class AntigravitySubagentTracker {
     this.env = opts.env ?? process.env;
   }
 
+  /**
+   * Bind the parent session's `transcript.jsonl` and seek past historical
+   * turns so `agy 1.6.4` subagent dispatches (whose ACP `tool_call_update`
+   * omits `rawOutput`) can be discovered incrementally without replaying old
+   * subagents from prior turns.
+   */
+  async attachParentSession(sessionId: string): Promise<void> {
+    if (this.disposed) return;
+    const trimmed = sessionId.trim();
+    if (!isSafeAntigravityId(trimmed)) return;
+    const logPath = resolveTranscriptPath(trimmed, this.env);
+    if (!logPath) return;
+    this.parentLogPath = logPath;
+    await this.reader.seekToEnd(logPath);
+  }
+
   registerDispatch(rawInput: unknown, rawOutput: string): boolean {
     if (this.disposed) return false;
     const info = extractSubagentDispatch(rawInput, rawOutput, this.env);
-    if (!info || !info.logPath) return false;
-    if (this.tracked.has(info.conversationId)) return false;
-
-    this.tracked.set(info.conversationId, {
-      conversationId: info.conversationId,
-      role: info.role,
-      logPath: info.logPath,
-      pendingTools: [],
-      sentToParent: false,
-      done: false,
-    });
+    if (info && info.logPath) {
+      return this.trackSubagent(info.conversationId, info.role, info.logPath);
+    }
+    // agy 1.6.4 acp omits rawOutput/conversationId on invoke_subagent updates;
+    // discover the newly created subagent from the parent transcript instead.
+    if (!this.parentLogPath) return false;
+    const role = extractRoleFromInput(rawInput);
+    if (role) this.pendingRoles.push(role);
+    this.pendingParentDiscoveries += 1;
     return true;
   }
 
   hasActive(): boolean {
     if (this.disposed) return false;
+    if (this.pendingParentDiscoveries > 0 && Boolean(this.parentLogPath)) return true;
     for (const sub of this.tracked.values()) {
       if (!sub.done) return true;
     }
@@ -214,6 +249,13 @@ export class AntigravitySubagentTracker {
 
   async poll(): Promise<void> {
     if (this.disposed) return;
+    if (this.parentLogPath && this.pendingParentDiscoveries > 0) {
+      const parentLines = await this.reader.readNewLines(this.parentLogPath);
+      for (const line of parentLines) {
+        if (this.disposed) return;
+        this.processParentLine(line);
+      }
+    }
     for (const sub of this.tracked.values()) {
       if (sub.done) continue;
       const lines = await this.reader.readNewLines(sub.logPath);
@@ -228,6 +270,55 @@ export class AntigravitySubagentTracker {
   dispose(): void {
     this.disposed = true;
     this.tracked.clear();
+    this.pendingRoles.length = 0;
+    this.pendingParentDiscoveries = 0;
+  }
+
+  private trackSubagent(conversationId: string, role: string, logPath: string): boolean {
+    if (this.tracked.has(conversationId)) return false;
+    this.tracked.set(conversationId, {
+      conversationId,
+      role,
+      logPath,
+      pendingTools: [],
+      sentToParent: false,
+      done: false,
+    });
+    return true;
+  }
+
+  private processParentLine(line: string): void {
+    let row: Record<string, unknown>;
+    try {
+      const rec = recordValue(JSON.parse(line) as unknown);
+      if (!rec) return;
+      row = rec;
+    } catch {
+      return;
+    }
+
+    const stepType = stringValue(row.type);
+    if (stepType === 'PLANNER_RESPONSE') {
+      if (this.pendingRoles.length === 0 && Array.isArray(row.tool_calls)) {
+        for (const call of row.tool_calls) {
+          const tc = recordValue(call);
+          if (stringValue(tc?.name)?.toLowerCase() !== 'invoke_subagent') continue;
+          const fallbackRole = extractRoleFromInput(tc?.args);
+          if (fallbackRole) this.pendingRoles.push(fallbackRole);
+        }
+      }
+      return;
+    }
+
+    if (stepType !== 'GENERIC') return;
+    const content = stringValue(row.content);
+    if (!content) return;
+    const dispatch = extractSubagentDispatch({}, content, this.env);
+    if (!dispatch || !dispatch.logPath) return;
+
+    const role = this.pendingRoles.shift() ?? dispatch.role;
+    this.pendingParentDiscoveries = Math.max(0, this.pendingParentDiscoveries - 1);
+    this.trackSubagent(dispatch.conversationId, role, dispatch.logPath);
   }
 
   private processLine(sub: TrackedSubagent, line: string): void {
@@ -351,6 +442,22 @@ function unwrapJsonString(value: unknown): string | undefined {
     }
   }
   return trimmed || undefined;
+}
+
+function resolveTranscriptPath(conversationId: string, env: NodeJS.ProcessEnv): string | undefined {
+  const dirs = resolveAntigravityDataDirs(env);
+  for (const dir of dirs) {
+    const candidate = join(dir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (existsSync(candidate)) return candidate;
+  }
+  return dirs[0]
+    ? join(dirs[0], 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+    : undefined;
+}
+
+function extractRoleFromInput(rawInput: unknown): string | undefined {
+  const inputRec = recordValue(rawInput);
+  return unwrapJsonString(inputRec?.Role) ?? unwrapJsonString(inputRec?.TypeName);
 }
 
 function unwrapArgsObject(raw: unknown): unknown {

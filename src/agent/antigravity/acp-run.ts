@@ -494,6 +494,7 @@ export class AntigravityAcpRun implements AgentRun {
       }
       this.sessionId = sessionId;
       this.configOptions = parseAcpConfigOptions(resultRec?.configOptions);
+      await this.subagentTracker.attachParentSession(sessionId);
 
       const appliedPromptHash = shouldSendSystemPrompt
         ? this.opts.systemPromptHash
@@ -855,21 +856,27 @@ export class AntigravityAcpRun implements AgentRun {
   }
 
   private ensureSubagentPolling(): void {
-    if (this.subagentPollTimer || this.completed || this.terminating) return;
+    if (this.completed || this.terminating) return;
+    this.triggerSubagentPoll();
+    if (this.subagentPollTimer) return;
     const intervalMs = this.opts.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS;
     this.subagentPollTimer = setInterval(() => {
-      if (this.subagentPollInFlight || this.completed || this.terminating) return;
-      this.subagentPollInFlight = this.subagentTracker
-        .poll()
-        .catch(() => {})
-        .finally(() => {
-          this.subagentPollInFlight = undefined;
-          if (!this.subagentTracker.hasActive()) {
-            this.stopSubagentPolling();
-          }
-        });
+      this.triggerSubagentPoll();
     }, intervalMs);
     this.subagentPollTimer.unref?.();
+  }
+
+  private triggerSubagentPoll(): void {
+    if (this.subagentPollInFlight || this.completed || this.terminating) return;
+    this.subagentPollInFlight = this.subagentTracker
+      .poll()
+      .catch(() => {})
+      .finally(() => {
+        this.subagentPollInFlight = undefined;
+        if (!this.subagentTracker.hasActive()) {
+          this.stopSubagentPolling();
+        }
+      });
   }
 
   private async drainSubagents(): Promise<void> {

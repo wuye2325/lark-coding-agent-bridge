@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -171,6 +171,54 @@ if (args[0] === 'acp') {
         return;
       }
       activePromptId = msg.id;
+      if (process.env.MOCK_DISPATCH_SUBAGENT_PARENT_DISCOVERY) {
+        const parentLog = process.env.MOCK_DISPATCH_SUBAGENT_PARENT_DISCOVERY;
+        const childLog = process.env.MOCK_DISPATCH_SUBAGENT_CHILD_LOG;
+        // Real agy 1.6.4 omits rawOutput/content on ACP invoke_subagent updates.
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'sub-dispatch-parent',
+              name: 'invoke_subagent',
+              rawInput: { Role: 'Smoke Writer', TypeName: 'self' },
+              status: 'completed',
+              kind: 'other',
+              title: 'Run invoke_subagent',
+            },
+          },
+        });
+        setTimeout(() => {
+          fs.appendFileSync(
+            parentLog,
+            JSON.stringify({
+              step_index: 2,
+              type: 'GENERIC',
+              status: 'DONE',
+              content: 'Created the following subagent:\\n' + JSON.stringify({
+                conversationId: 'sub-parent-1',
+                logAbsoluteUri: 'file://' + childLog,
+              }),
+            }) + '\\n',
+          );
+          fs.appendFileSync(
+            childLog,
+            JSON.stringify({
+              step_index: 1,
+              type: 'PLANNER_RESPONSE',
+              tool_calls: [{ name: 'write_file', args: { Path: '"/tmp/from-parent.txt"', Content: '"ok"' } }],
+            }) + '\\n' +
+            JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Created file.' }) + '\\n' +
+            JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: 'done' }) + '\\n',
+          );
+        }, 40);
+        setTimeout(() => {
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }, 160);
+        return;
+      }
       if (process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT) {
         const transcriptPath = process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT;
         send({
@@ -298,6 +346,8 @@ afterEach(() => {
   delete process.env.MOCK_HANG_PROMPT;
   delete process.env.MOCK_STEER_HANDOFF;
   delete process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT;
+  delete process.env.MOCK_DISPATCH_SUBAGENT_PARENT_DISCOVERY;
+  delete process.env.MOCK_DISPATCH_SUBAGENT_CHILD_LOG;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -521,5 +571,45 @@ describe('AntigravityAdapter process tests', () => {
       writtenFiles: ['/tmp/sub-out.txt'],
     });
     expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+  });
+
+  it('discovers subagent via parent transcript when agy 1.6.4 omits rawOutput on ACP update', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const parentLog = join(dir, 'brain', 'sess-new-1', '.system_generated', 'logs', 'transcript.jsonl');
+    const childLog = join(dir, 'brain', 'sub-parent-1', '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(join(dir, 'brain', 'sess-new-1', '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(dir, 'brain', 'sub-parent-1', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(parentLog, '');
+    writeFileSync(childLog, '');
+
+    process.env.MOCK_DISPATCH_SUBAGENT_PARENT_DISCOVERY = parentLog;
+    process.env.MOCK_DISPATCH_SUBAGENT_CHILD_LOG = childLog;
+    const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+    try {
+      const binary = writeMockAgy(dir, logPath);
+      const adapter = new AntigravityAdapter({ binaryPath: binary });
+      const events: AgentEvent[] = [];
+      for await (const e of adapter.run({ runId: 'r-sub-parent', cwd: dir, prompt: 'delegate' }).events) {
+        events.push(e);
+      }
+      expect(events).toContainEqual({
+        type: 'tool_use',
+        id: 'subagent:sub-parent-1:1:0',
+        name: '[子代理·Smoke Writer] write_file',
+        input: { Path: '/tmp/from-parent.txt', Content: 'ok' },
+      });
+      expect(events).toContainEqual({
+        type: 'tool_result',
+        id: 'subagent:sub-parent-1:1:0',
+        output: 'Created file.',
+        isError: false,
+        writtenFiles: ['/tmp/from-parent.txt'],
+      });
+    } finally {
+      if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+      else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    }
   });
 });
