@@ -15,9 +15,12 @@ status: accepted
 
 ## Consequences
 
-- `agy acp` 不支持 `--settings` 启动参数，不再在 Bridge 侧写死覆写 Orchestrator 的 planner/executor 组合；新建 profile 默认选中原生 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`），其 planner/executor 遵循用户本机 `agy` 配置，且因 Orchestrator 不支持独立思考档位，运行时不向其下发 `thought_level`；若当前账号动态目录不含该模型，则回退为**跟随默认**（不下发 `model` 覆写并记录告警），避免非付费账号开箱即报错。
+- `agy acp` 不支持 `--settings` 启动参数，不再在 Bridge 侧写死覆写 Orchestrator 的 planner/executor 组合；新建 profile 默认选中原生 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`），其 planner/executor 遵循用户本机 `agy` 配置，且因 Orchestrator 不支持独立思考程度，运行时不向其下发 `thought_level`；若当前账号动态目录不含该模型，则回退为**跟随默认**（不下发 `model` 覆写并记录告警），避免非付费账号开箱即报错。
 - `agy` 会把每次 `_meta.antigravity.systemPrompt.append` 保留在会话历史中：首轮 `session/new` 注入 `BRIDGE_SYSTEM_PROMPT`，续聊 `session/resume` 仅在系统提示或动态附加指令有变更时再附带 `_meta.antigravity.systemPrompt.append`，避免多轮重复堆叠。
 - 实测 `agy 1.6.4` 对不存在的 `sessionId` 执行 `session/resume` 时返回 `-32603`（`Failed to read session <id>...`）而非文档所述的 `-32002`（`Session not found`），适配器必须同时识别两类错误码/文案并结合磁盘 `<sessionId>.db` 预检触发 `missingSessionId` 自动恢复，同时将 `-32000`（未登录）与网络传输错误严格排除。
 - 非 `full` 模式下若 `agy acp` 发出 `session/request_permission`，在尚未接入远程审批卡前由客户端按权限策略返回结构化拒绝/取消响应，不返回 `-32601` 导致异常中断。
 - 二进制探测必须按文件头魔数/包装脚本识别过滤 Antigravity IDE 同名 `agy` bash shim（含 `ELECTRON_RUN_AS_NODE` 或 `cli.js`）；数据目录按 `ANTIGRAVITY_APP_DATA_DIR`、`JETSKI_APP_DATA_DIR`、`ANTIGRAVITY_GEMINI_DIR` 与 `~/.gemini/antigravity-cli` 顺序发现，不做 per-profile home 隔离。
 - `agy 1.6.3+` 的 `invoke_subagent` 调用在派发后约 10ms 即报告 launch 完成，子代理内部工具流不实时回传主 ACP 通道；首期 **CoT 过程消息**按「已派发子代理」语义展示，不误判子代理已完成（子代理磁盘日志增量追踪留待 `#28` 跟进）。
+- 图片附件在首轮 `session/prompt` 与运行中**实时插话（steer）**中均优先发送 ACP 原生 `image` content block（base64，单图受安全大小阈值与 MIME 校验保护）；超限、读取失败或格式不受支持时自动回退 `<user_input>.attachments` 本地路径，确保不丢图。
+- **写入文件清单**采用适配器归一化方案：泛化 `run-renderer.ts` 读取任意已完成工具的 `tool_result.writtenFiles`，路径抽取统一收口在 `AntigravityAdapter` 内（优先 ACP `kind === 'edit'` + `locations[].path`，兜底兼容 `write_file`/`edit_file` 及旧工具名参数），渲染层不再硬编码 `agy` 私有工具名。
+- `antigravity` 首期直接复用现有**无进展超时**（`noProgressTimeoutMs`，与 `claude` 一致），后续随 `#29` 统一演进为分层超时。

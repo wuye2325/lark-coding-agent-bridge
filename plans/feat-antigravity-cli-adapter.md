@@ -8,7 +8,7 @@
 
 - **统一 stdio JSON-RPC 协议**：`agy acp` 通过 `initialize` → `session/new|resume` → `session/set_mode` / `session/set_config_option` → `session/prompt` 驱动单轮对话；原生支持运行中再次 `session/prompt` 实时插话（steer）与 `session/cancel` 停止；关闭 stdin 后约 600ms 干净退出（`code=0`）。
 - **原生系统提示与思考原文**：`initialize` 宣告 `agentCapabilities._meta.antigravity.systemPrompt.append === true`，首轮 `session/new` 与跨进程 `session/resume` 均生效；流式通知原生推送 `agent_thought_chunk`（thinking 原文）、`agent_message_chunk`、`tool_call` / `tool_call_update` 与 `usage_update`（`used`、`size`、`turnUsage`）。
-- **原生双下拉模型与思考程度**：`agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）返回账号实际可用的全部 `<id>\t<label>` 条目，按模型族折叠后与 ACP `configOptions` 的 `model`（如 `gemini-4-neon`、`gemini-pro-orchestrator-neon`、`claude-opus-5-5`）和 `thought_level`（`low`/`medium`/`high`/`xhigh`，Orchestrator 无档位）100% 一一对应。
+- **原生双下拉模型与思考程度**：`agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）返回账号实际可用的全部 `<id>\t<label>` 条目，按模型族折叠后与 ACP `configOptions` 的 `model`（如 `gemini-4-neon`、`gemini-pro-orchestrator-neon`、`claude-opus-5-5`）和 `thought_level`（`low`/`medium`/`high`/`xhigh`，Orchestrator 无独立思考程度）100% 一一对应。
 - **原生多模态与权限映射**：`promptCapabilities` 原生支持 `image`、`audio`、`embeddedContext`；权限三档对应 `full`（`--dangerously-skip-permissions`）、`workspace`（`--sandbox` + `mode: "accept-edits"`）、`read-only`（`mode: "plan"`）。
 
 借鉴 `yetone/alma` 生产实践并经实测确认的关键避坑点：
@@ -30,15 +30,15 @@
   - 将 ACP `session/update` 翻译为 `AgentEvent`：
     - `agent_message_chunk` → `text`
     - `agent_thought_chunk` → `thinking`
-    - `tool_call` / `tool_call_update` → `tool_use` / `tool_result`（兼容 `write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit` 等提取**写入文件清单**；识别 `invoke_subagent` 派发语义）
+    - `tool_call` / `tool_call_update` → `tool_use` / `tool_result`（在适配器内归一化提取**写入文件清单**并写入 `tool_result.writtenFiles`：优先 ACP `kind === 'edit'` + `locations[].path`，兜底兼容 `write_file`、`edit_file`、`write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit`；识别 `invoke_subagent` 派发语义）
     - `usage_update` / `session/prompt` 返回 `usage` → `usage`（`inputTokens`、`outputTokens`、`cachedReadTokens` → `cachedInputTokens`、`thoughtTokens` → `reasoningOutputTokens`）
   - 识别缺失会话错误（`-32002` / `Session not found` / `-32603` + `/Failed to read session/i`）与未登录错误（`-32000` / `Authentication required`）。
 - 新增 `src/agent/antigravity/acp-run.ts`：
   - 参照 `src/agent/codex/app-server.ts` 实现 per-run `AntigravityAcpRun`（实现 `AgentRun`，含 `steer()`、`stop()`、`destroy()`、`waitForExit()`）：
     - 按 `AccessMode` 构造 `agy acp` 启动参数（`full` 加 `--dangerously-skip-permissions`、`workspace` 加 `--sandbox`、`read-only` 不加跳过标志）。
-    - 握手序列：`initialize` → `session/new` 或 `session/resume`（携带 `_meta.antigravity.systemPrompt.append`）→ 按需 `session/set_mode`（`workspace` → `accept-edits`，`read-only` → `plan`）→ 校验目标模型/档位在 `configOptions` 中可用后再调用 `session/set_config_option("model", ...)` 与 `session/set_config_option("thought_level", ...)`（若目标模型不在账号 `configOptions.model` 内，记录告警并跳过下发、回退本机默认）→ `session/prompt`（支持文本与图片内联或路径回退）。
+    - 握手序列：`initialize` → `session/new` 或 `session/resume`（携带 `_meta.antigravity.systemPrompt.append`）→ 按需 `session/set_mode`（`workspace` → `accept-edits`，`read-only` → `plan`）→ 校验目标模型与思考程度在 `configOptions` 中可用后再调用 `session/set_config_option("model", ...)` 与 `session/set_config_option("thought_level", ...)`（若目标模型不在账号 `configOptions.model` 内，记录告警并跳过下发、回退本机默认）→ `session/prompt`（优先发送 ACP 原生 `image` content block base64，单图受大小阈值与 MIME 校验保护，超限或不支持格式自动回退 `<user_input>.attachments` 本地路径）。
     - 处理服务端回调 `session/request_permission`：非 `full` 模式下返回结构化拒绝/取消响应，不返回 `-32601`。
-    - `steer(prompt, opts)`：在活跃 turn 上再次发送 `session/prompt` 实时插话；`stop()`：先发 `session/cancel` 通知，宽限期后关闭 stdin / 强杀兜底。
+    - `steer(prompt, opts)`：在活跃 turn 上再次发送 `session/prompt` **实时插话（steer）**（图片同样遵循原生优先 + 阈值回退策略）；`stop()`：先发 `session/cancel` 通知，宽限期后关闭 stdin / 强杀兜底。
 - 新增 `src/agent/antigravity/adapter.ts`：
   - 实现 `AgentAdapter`（`id = 'antigravity'`，`displayName = 'Antigravity CLI'`）。
   - `checkAvailability()`：探针注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，校验 `agy --version` 与 `agy login --status`。
@@ -50,7 +50,7 @@
 - 新增 `src/agent/antigravity-catalog.ts`（参照 `src/agent/codex-catalog.ts`）：
   - 执行 `agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`），解析 `id\tlabel` 行，按后缀 `-none/-low/-medium/-high/-xhigh/-max` 或标签 `(High)` 折叠为模型族 `{ slug: baseId, label, efforts }`（如 `gemini-4-neon` + `['low','medium','high','xhigh']`；`gemini-pro-orchestrator-neon` + `[]`）。
   - 维护内存 + 磁盘 stale-while-revalidate 缓存（5 分钟 TTL，失败保留上次成功结果，冷启动非阻塞预热，离线回退精简静态兜底清单）。
-  - 提供 `resolveAntigravityModels()`、`resolveAntigravityReasoningLevels()`、`resolveAntigravityEffortForModel()`（模型无 effort 档位如 Orchestrator 时返回 `undefined`，运行时不下发 `thought_level`）。
+  - 提供 `resolveAntigravityModels()`、`resolveAntigravityReasoningLevels()`、`resolveAntigravityEffortForModel()`（模型无独立思考程度如 Orchestrator 时返回 `undefined`，运行时不下发 `thought_level`）。
 - 更新 `src/agent/claude-models.ts` 与 `src/agent/models.ts`：
   - 将 `'antigravity'` 接入统一的 `resolveAvailableModels` / `resolveReasoningLevels` / `resolveEffortForModel` 分发链路，并保留已存 `selectedModel` / `selectedEffort`。
 - `src/agent/capability.ts`：新增 `antigravityCapability`（`agentId: 'antigravity'`、`sessionKind: 'antigravity-conversation'`、`promptInjection: 'append-system-prompt'`、`supportsNativeHistory: false`）。
@@ -64,15 +64,17 @@
 - `src/session/catalog.ts`、`src/bot/session-catalog-identity.ts`、`src/bot/run-flow.ts`：
   - 支持 `agentId: 'antigravity'` 会话存取与 `hasSession` 预检，并记录已应用系统提示指纹以支持 `session/resume` 仅变更重发。
 - `src/bot/channel.ts`、`src/runtime/agent-runtime.ts`、`src/runtime/profile-discovery.ts`、`src/runtime/profile-runtime.ts`、`src/runtime/run-executor.ts`、`src/runtime/supervisor.ts`：
-  - 在 `createRuntimeAgent` 创建 `AntigravityAdapter`，并将实时插话（steer）开关与事件流接入。
+  - 在 `createRuntimeAgent` 创建 `AntigravityAdapter`，并将**实时插话（steer）**（含图片路径透传）与事件流接入。
+  - 首期直接复用现有**无进展超时**（`noProgressTimeoutMs`，与 `claude` 一致，后续随 `#29` 统一演进）。
   - 斜杠命令直通保持仅限 `agentKind === 'claude'`。
 
 ### 4. 卡片渲染、工具识别与 `/config` 双下拉 — `src/card/`、`src/commands/`
 
 - `src/card/run-renderer.ts`、`src/card/tool-render.ts`：
-  - 识别 `agy` 工具名（`write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit`、`view_file`、`run_command`、`grep_search`、`find_by_name`、`list_dir`、`invoke_subagent`），确保 **CoT 过程消息**工具/思考摘要与**结果卡片**的**写入文件清单**正确展示。
+  - 泛化 `writtenFilesFromState`：任意已完成工具只要 `tool_result.writtenFiles` 非空即计入**写入文件清单**，不再在渲染层硬编码 `agy` 私有工具名。
+  - `tool-render.ts` 兼容 `agy` 工具摘要展示（`read_file`/`view_file`、`write_file`/`write_to_file`、`edit_file`/`replace_file_content`/`multi_replace_file_content`、`sed_file`、`notebook_edit`、`run_command`、`grep_search`、`find_by_name`、`list_dir`、`invoke_subagent`）。
 - `src/card/config-card.ts`、`src/commands/index.ts`：
-  - 为 `antigravity` 复用 Codex 同款动态「模型 + **思考程度（reasoning effort）**」双下拉联动（选中不支持 effort 的模型如 Orchestrator 时，提示或忽略 effort 参数）。
+  - 为 `antigravity` 复用 Codex 同款动态「模型 + **思考程度（reasoning effort）**」双下拉联动（选中不支持独立思考程度的模型如 Orchestrator 时，提示或忽略 effort 参数）。
 
 ### 5. CLI 与 Web 控制台 — `src/cli/`、`src/ui/`、`web/`
 
@@ -102,7 +104,7 @@
 | `src/agent/bridge-system-prompt.ts` | modify | 补充 Antigravity 运行约定文案 |
 | `src/config/profile-schema.ts` | modify | 扩展 `AgentKind`、`antigravity` 配置块与默认模型 `gemini-pro-orchestrator-neon` |
 | `src/runtime/agent-runtime.ts`、`src/bot/run-flow.ts` | modify | 接入适配器、会话恢复与系统提示变更判定 |
-| `src/card/run-renderer.ts`、`src/card/tool-render.ts`、`src/card/config-card.ts` | modify | 工具/写入清单/thinking 渲染与双下拉联动 |
+| `src/card/run-renderer.ts`、`src/card/tool-render.ts`、`src/card/config-card.ts` | modify | 泛化 `writtenFiles` 读取、工具摘要渲染与双下拉联动 |
 | `src/cli/agent-detection.ts` | modify | 探测真实 `agy` 二进制并跳过 IDE shim |
 | `web/src/views/OnboardWizard.tsx`、`ProfileDetail.tsx` | modify | Web 向导与详情页支持 `antigravity` |
 | `tests/process/antigravity-adapter.test.ts` | add | ACP 进程级回归测试 |
