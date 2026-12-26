@@ -402,6 +402,11 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
             '`/skills` 选择器仅在 Codex 交互终端可用。',
         ]
       : []),
+    ...(agentKind === 'antigravity'
+      ? [
+          '- Antigravity 历史会话：`/resume` 可列出当前工作区全部顶层 `agy` 会话（含本机终端会话）。',
+        ]
+      : []),
   ];
 
   const adminLines = [
@@ -415,7 +420,9 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
     '- `/exit <id|#>` — 关掉指定 bot（用 `/ps` 看 id/序号）',
     '- `/reconnect` — 强制重连 WebSocket（网络抖动后 bot 没反应时用）',
     `- \`/doctor [描述]\` — 把日志和描述交给 ${escapedAgentName} 自助诊断`,
-    '- `/usage` — 查看账号配额剩余与重置时间（仅 Antigravity，管理员）',
+    ...(agentKind === 'antigravity'
+      ? ['- `/usage` — 查看账号配额剩余与重置时间（仅管理员）']
+      : []),
     '- `/help` — 本帮助',
   ];
 

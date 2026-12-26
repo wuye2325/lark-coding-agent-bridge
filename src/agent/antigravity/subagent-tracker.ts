@@ -9,7 +9,7 @@ import {
   stringValue,
   truncate,
 } from './acp-protocol';
-import { resolveAntigravityDataDirs } from './binary';
+import { isSafeAntigravityId, resolveAntigravityDataDirs } from './binary';
 
 export interface SubagentDispatchInfo {
   conversationId: string;
@@ -39,7 +39,6 @@ interface FileCursor {
 
 const DEFAULT_MAX_READER_ENTRIES = 64;
 const MAX_SUBAGENT_OUTPUT_CHARS = 1000;
-const SAFE_CONVERSATION_ID = /^[A-Za-z0-9._-]+$/;
 
 /**
  * Extract subagent conversationId, transcript path, and human-readable role
@@ -52,7 +51,7 @@ export function extractSubagentDispatch(
 ): SubagentDispatchInfo | undefined {
   const payload = parseEmbeddedJson(rawOutput);
   const conversationId = stringValue(payload?.conversationId)?.trim();
-  if (!conversationId || !SAFE_CONVERSATION_ID.test(conversationId) || conversationId.includes('..')) {
+  if (!conversationId || !isSafeAntigravityId(conversationId)) {
     return undefined;
   }
 
@@ -297,6 +296,11 @@ export class AntigravitySubagentTracker {
 
       if (!isError && pending.name === 'send_message') {
         sub.sentToParent = true;
+        if (sub.pendingTools.length === 0) {
+          this.finishSubagent(sub);
+        }
+      } else if (sub.sentToParent && sub.pendingTools.length === 0) {
+        this.finishSubagent(sub);
       }
     }
   }
@@ -354,15 +358,7 @@ function unwrapArgsObject(raw: unknown): unknown {
   if (!rec) return raw ?? {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
-    if (typeof v === 'string' && v.startsWith('"') && v.endsWith('"')) {
-      try {
-        out[k] = JSON.parse(v) as unknown;
-        continue;
-      } catch {
-        // Keep raw value.
-      }
-    }
-    out[k] = v;
+    out[k] = typeof v === 'string' ? (unwrapJsonString(v) ?? v) : v;
   }
   return out;
 }

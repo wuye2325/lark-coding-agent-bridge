@@ -214,4 +214,30 @@ describe('AntigravitySubagentTracker', () => {
     await tracker.poll();
     expect(tracker.hasActive()).toBe(false);
   });
+
+  it('stops tracking immediately once send_message succeeds with no pending tools', async () => {
+    const dir = makeDir();
+    const logPath = join(dir, 'send-msg.jsonl');
+    const events: AgentEvent[] = [];
+    const tracker = new AntigravitySubagentTracker((e) => events.push(e));
+
+    writeFileSync(
+      logPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'send_message', args: { Recipient: '"parent"', Message: '"done"' } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Message sent.' }),
+      ].join('\n') + '\n',
+    );
+
+    tracker.registerDispatch(
+      { Role: 'Reporter' },
+      JSON.stringify({ conversationId: 'sub-msg', logAbsoluteUri: pathToFileURL(logPath).href }),
+    );
+    await tracker.poll();
+    expect(tracker.hasActive()).toBe(false);
+  });
 });

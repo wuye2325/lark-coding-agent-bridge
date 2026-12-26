@@ -301,8 +301,12 @@ function extractLocationPaths(raw: unknown): string[] {
   return out;
 }
 
-export function extractWrittenFilesFromInput(toolName: string, rawInput: unknown): string[] {
-  if (!WRITE_TOOL_NAMES.has(toolName.toLowerCase())) return [];
+export function extractWrittenFilesFromInput(
+  toolName: string,
+  rawInput: unknown,
+  forceInclude = false,
+): string[] {
+  if (!forceInclude && !WRITE_TOOL_NAMES.has(toolName.toLowerCase())) return [];
   const rec = recordValue(rawInput);
   if (!rec) return [];
   const files: string[] = [];
@@ -322,41 +326,20 @@ function extractWrittenFiles(tool: AcpToolState): string[] {
   const kind = tool.kind?.toLowerCase();
   if (kind === 'delete') return [];
 
-  const files: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: unknown): void => {
-    if (typeof value !== 'string') return;
-    const trimmed = value.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    files.push(trimmed);
-  };
-
+  const isEditOrMove = kind === 'edit' || kind === 'move';
   // Prefer ACP-standardized edit/move locations. Only fall back to rawInput
   // path keys when locations is empty so absolute/relative duplicates aren't
   // counted twice for the same file.
-  if (kind === 'edit' || kind === 'move') {
-    for (const loc of tool.locations) add(loc);
-    if (files.length > 0) return files;
+  if (isEditOrMove && tool.locations.length > 0) {
+    return [...new Set(tool.locations.map((loc) => loc.trim()).filter(Boolean))];
   }
 
-  const normalizedName = tool.name.toLowerCase();
-  if (WRITE_TOOL_NAMES.has(normalizedName) || kind === 'edit' || kind === 'move') {
-    for (const file of extractWrittenFilesFromInput(tool.name, tool.rawInput)) {
-      add(file);
-    }
-    if (kind === 'edit' || kind === 'move') {
-      const rec = recordValue(tool.rawInput);
-      if (rec) {
-        for (const key of WRITE_PATH_KEYS) add(rec[key]);
-      }
-    }
-    if (files.length === 0) {
-      for (const loc of tool.locations) add(loc);
-    }
+  const fromInput = extractWrittenFilesFromInput(tool.name, tool.rawInput, isEditOrMove);
+  if (fromInput.length > 0) return fromInput;
+  if (isEditOrMove) {
+    return [...new Set(tool.locations.map((loc) => loc.trim()).filter(Boolean))];
   }
-
-  return files;
+  return [];
 }
 
 function formatSubagentDispatchOutput(toolName: string, output: string, isError: boolean): string {

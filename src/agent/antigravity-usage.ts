@@ -277,7 +277,13 @@ function formatResetTime(iso: string, now: number): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
   const diffMs = ts - now;
-  const local = new Date(ts).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  const local = new Date(ts).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
   if (diffMs <= 0) return `即将重置（${local}）`;
   const totalMinutes = Math.ceil(diffMs / 60_000);
   if (totalMinutes < 60) return `${totalMinutes} 分钟后，${local}`;

@@ -232,6 +232,17 @@ export function resolveAntigravityDataDirs(env: NodeJS.ProcessEnv = process.env)
 const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 
 /**
+ * Validate an Antigravity conversation/session identifier against path
+ * traversal (`..`, `.`, slashes, etc.).
+ */
+export function isSafeAntigravityId(id: string): boolean {
+  const trimmed = id.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+  if (trimmed.includes('..')) return false;
+  return SAFE_SESSION_ID.test(trimmed);
+}
+
+/**
  * Check whether `conversations/<sessionId>.db` exists in any configured
  * Antigravity data directory. Rejects path traversal inputs.
  */
@@ -240,10 +251,7 @@ export function antigravitySessionExists(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   const trimmed = sessionId.trim();
-  if (!trimmed || trimmed === '.' || trimmed === '..' || !SAFE_SESSION_ID.test(trimmed)) {
-    return false;
-  }
-  if (trimmed.includes('..')) return false;
+  if (!isSafeAntigravityId(trimmed)) return false;
   for (const dir of resolveAntigravityDataDirs(env)) {
     if (existsSync(join(dir, 'conversations', `${trimmed}.db`))) {
       return true;

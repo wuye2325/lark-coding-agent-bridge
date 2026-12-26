@@ -116,8 +116,8 @@ describe('Antigravity Phase 2 commands', () => {
     await expect(h.run('/status', { chatMode: 'p2p' })).resolves.toBe(true);
     expect(JSON.stringify(h.channel.sent.at(-1)?.content)).not.toContain('92%');
 
-    // Cache hit in p2p -> shows summary.
-    setCachedAntigravityUsageForTests(SAMPLE_USAGE, 'antigravity');
+    // Cache hit in p2p -> shows summary (shared account cache across profiles).
+    setCachedAntigravityUsageForTests(SAMPLE_USAGE);
     await expect(h.run('/status', { chatMode: 'p2p' })).resolves.toBe(true);
     expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('Gemini 5h 92% / 周 80%');
 

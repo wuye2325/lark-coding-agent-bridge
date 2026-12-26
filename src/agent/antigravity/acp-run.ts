@@ -101,7 +101,7 @@ export class AntigravityAcpRun implements AgentRun {
   private readonly translator: AntigravityAcpEventTranslator;
   private readonly subagentTracker: AntigravitySubagentTracker;
   private subagentPollTimer: ReturnType<typeof setInterval> | undefined;
-  private subagentPolling = false;
+  private subagentPollInFlight: Promise<void> | undefined;
 
   private nextRequestId = 1;
   private sessionId: string | undefined;
@@ -596,9 +596,7 @@ export class AntigravityAcpRun implements AgentRun {
 
       if (this.completed) return;
 
-      this.stopSubagentPolling();
-      await this.subagentTracker.poll();
-      this.subagentTracker.dispose();
+      await this.drainSubagents();
 
       const stopReason = stringValue(recordValue(this.lastPromptResult)?.stopReason);
       const finalText = this.translator.consumeFinalText();
@@ -625,6 +623,7 @@ export class AntigravityAcpRun implements AgentRun {
         return;
       }
       this.terminating = true;
+      await this.drainSubagents();
       const message = err instanceof Error ? err.message : String(err);
       const rpcCode = err instanceof AcpRpcError ? err.code : undefined;
       const isAuth = isAntigravityAuthError(rpcCode, message);
@@ -859,19 +858,29 @@ export class AntigravityAcpRun implements AgentRun {
     if (this.subagentPollTimer || this.completed || this.terminating) return;
     const intervalMs = this.opts.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS;
     this.subagentPollTimer = setInterval(() => {
-      if (this.subagentPolling || this.completed || this.terminating) return;
-      this.subagentPolling = true;
-      void this.subagentTracker
+      if (this.subagentPollInFlight || this.completed || this.terminating) return;
+      this.subagentPollInFlight = this.subagentTracker
         .poll()
         .catch(() => {})
         .finally(() => {
-          this.subagentPolling = false;
+          this.subagentPollInFlight = undefined;
           if (!this.subagentTracker.hasActive()) {
             this.stopSubagentPolling();
           }
         });
     }, intervalMs);
     this.subagentPollTimer.unref?.();
+  }
+
+  private async drainSubagents(): Promise<void> {
+    this.stopSubagentPolling();
+    if (this.subagentPollInFlight) {
+      await this.subagentPollInFlight;
+    }
+    if (this.subagentTracker.hasActive()) {
+      await this.subagentTracker.poll().catch(() => {});
+    }
+    this.subagentTracker.dispose();
   }
 
   private stopSubagentPolling(): void {

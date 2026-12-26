@@ -3,18 +3,16 @@ import { existsSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { resolveAntigravityDataDirs } from '../agent/antigravity/binary';
+import { isSafeAntigravityId, resolveAntigravityDataDirs } from '../agent/antigravity/binary';
 import { log } from '../core/logger';
 
 const execFileAsync = promisify(execFile);
 
-const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 const DEFAULT_LIMIT = 5;
-const SQL_SCAN_LIMIT = 200;
 const CLI_TIMEOUT_MS = 5_000;
 const CLI_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
-const SUMMARY_QUERY_SQL = `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 AND non_top_level = 0 AND killed = 0 AND step_count > 0 ORDER BY last_modified_time DESC LIMIT ${SQL_SCAN_LIMIT}`;
+const SUMMARY_QUERY_SQL = `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 AND non_top_level = 0 AND killed = 0 AND step_count > 0 ORDER BY last_modified_time DESC`;
 
 export interface AntigravitySessionHistoryEntry {
   sessionId: string;
@@ -65,15 +63,17 @@ export async function listAntigravitySessionHistory(
   const dataDirs = opts.dataDirs ?? resolveAntigravityDataDirs(opts.env);
   const driver = opts.sqliteDriver ?? 'auto';
   const byId = new Map<string, AntigravitySessionHistoryEntry>();
+  let foundDbCount = 0;
 
   for (const dataDir of dataDirs) {
     const dbPath = join(dataDir, 'conversation_summaries.db');
     if (!existsSync(dbPath)) continue;
+    foundDbCount += 1;
 
     const rows = await querySummaryRows(dbPath, driver);
     for (const raw of rows) {
       const sessionId = typeof raw.conversation_id === 'string' ? raw.conversation_id.trim() : '';
-      if (!sessionId || !SAFE_SESSION_ID.test(sessionId) || sessionId.includes('..')) continue;
+      if (!isSafeAntigravityId(sessionId)) continue;
       if (!existsSync(join(dataDir, 'conversations', `${sessionId}.db`))) continue;
       if (!matchesWorkspace(raw.workspace_uris, targetCwd)) continue;
 
@@ -94,6 +94,10 @@ export async function listAntigravitySessionHistory(
         });
       }
     }
+  }
+
+  if (foundDbCount === 0) {
+    log.warn('session', 'antigravity-history-db-missing', { dataDirs });
   }
 
   return [...byId.values()]

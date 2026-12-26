@@ -1062,7 +1062,7 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
       : undefined;
   const cachedQuota =
     isAntigravity && ctx.chatMode === 'p2p'
-      ? getCachedAntigravityUsage(ctx.controls.profile)
+      ? getCachedAntigravityUsage()
       : undefined;
   const card = statusCard({
     profileName: ctx.controls.profile,
@@ -1411,6 +1411,14 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
     );
     return;
   }
+  // In group / topic chats other members would see the result card. Ack
+  // immediately in-channel before any slow quota probe, then deliver the
+  // actual analysis privately to the operator's open_id.
+  const isP2p = ctx.chatMode === 'p2p';
+  if (!isP2p) {
+    await reply(ctx, '🔍 已收到诊断请求，分析结果将私信发给你。');
+  }
+
   const runtimeAccess = runtimeAccessStatus(ctx.controls.profileConfig);
   const quotaCheck =
     ctx.controls.profileConfig.agentKind === 'antigravity'
@@ -1426,14 +1434,6 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
       ...(quotaCheck ? { quotaCheck } : {}),
       echoCheck,
     });
-
-  // In group / topic chats other members would see the result card. Ack
-  // in-channel, deliver the actual analysis privately to the operator's
-  // open_id (Lark auto-opens the p2p chat with the bot).
-  const isP2p = ctx.chatMode === 'p2p';
-  if (!isP2p) {
-    await reply(ctx, '🔍 已收到诊断请求，分析结果将私信发给你。');
-  }
 
   doctorInFlightProfiles.add(profileKey);
   let execution: Awaited<ReturnType<RunExecutor['submit']>>;
@@ -1591,6 +1591,17 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
   return state.terminal;
 }
 
+function runAntigravityUsageQuery(
+  ctx: CommandContext,
+  force: boolean,
+): Promise<AntigravityUsageResult> {
+  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
+  return provider({
+    binary: ctx.controls.profileConfig.antigravity?.binaryPath,
+    force,
+  });
+}
+
 async function handleUsage(_args: string, ctx: CommandContext): Promise<void> {
   if (ctx.controls.profileConfig.agentKind !== 'antigravity') {
     await reply(ctx, '当前仅 Antigravity CLI 支持 `/usage` 账号配额查询。');
@@ -1602,12 +1613,7 @@ async function handleUsage(_args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, '🔍 正在查询账号配额，结果将私信发给你。');
   }
 
-  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
-  const result = await provider({
-    binary: ctx.controls.profileConfig.antigravity?.binaryPath,
-    cacheKey: ctx.controls.profile,
-    force: true,
-  });
+  const result = await runAntigravityUsageQuery(ctx, true);
   const text = result.ok
     ? formatAntigravityUsageReport(result.snapshot)
     : `查询 Antigravity 账号配额失败：${result.error}`;
@@ -1620,12 +1626,8 @@ async function handleUsage(_args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function resolveAntigravityQuotaCheck(ctx: CommandContext): Promise<string> {
-  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
   try {
-    const result = await provider({
-      binary: ctx.controls.profileConfig.antigravity?.binaryPath,
-      cacheKey: ctx.controls.profile,
-    });
+    const result = await runAntigravityUsageQuery(ctx, false);
     return result.ok ? formatAntigravityUsageSummary(result.snapshot) : `unavailable (${result.error})`;
   } catch (err) {
     return `unavailable (${err instanceof Error ? err.message : String(err)})`;
