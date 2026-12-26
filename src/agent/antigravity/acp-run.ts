@@ -21,6 +21,7 @@ import {
   truncate,
   type AcpConfigOption,
 } from './acp-protocol';
+import { AntigravitySubagentTracker } from './subagent-tracker';
 
 export interface AntigravityAcpRunOptions {
   binary: string;
@@ -31,6 +32,7 @@ export interface AntigravityAcpRunOptions {
   sessionId?: string;
   images?: readonly string[];
   imageInlineMaxBytes?: number;
+  subagentPollIntervalMs?: number;
   prompt: string;
   /** Full system prompt to append via `_meta.antigravity.systemPrompt.append`. */
   systemPrompt?: string;
@@ -65,6 +67,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const SESSION_INIT_TIMEOUT_MS = 45_000;
 const STEER_REJECT_WINDOW_MS = 150;
 const DEFAULT_IMAGE_INLINE_MAX_BYTES = 4 * 1024 * 1024;
+const DEFAULT_SUBAGENT_POLL_INTERVAL_MS = 1_000;
 const MAX_STDERR_BYTES = 64 * 1024;
 const MAX_STDERR_LINE_CHARS = 8_192;
 const STDERR_DRAIN_TIMEOUT_MS = 250;
@@ -95,6 +98,9 @@ export class AntigravityAcpRun implements AgentRun {
   private readonly stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
   private readonly translator: AntigravityAcpEventTranslator;
+  private readonly subagentTracker: AntigravitySubagentTracker;
+  private subagentPollTimer: ReturnType<typeof setInterval> | undefined;
+  private subagentPolling = false;
 
   private nextRequestId = 1;
   private sessionId: string | undefined;
@@ -121,7 +127,16 @@ export class AntigravityAcpRun implements AgentRun {
     this.sessionReadyPromise = new Promise<void>((resolve) => {
       this.resolveSessionReady = resolve;
     });
-    this.translator = new AntigravityAcpEventTranslator((event) => this.pushEvent(event));
+    this.subagentTracker = new AntigravitySubagentTracker((event) => this.pushEvent(event), {
+      env: opts.env,
+    });
+    this.translator = new AntigravityAcpEventTranslator((event) => this.pushEvent(event), {
+      onSubagentDispatched: ({ rawInput, rawOutput }) => {
+        if (this.subagentTracker.registerDispatch(rawInput, rawOutput)) {
+          this.ensureSubagentPolling();
+        }
+      },
+    });
 
     const args = buildAcpArgs(opts.accessMode);
     this.child = spawnProcess(opts.binary, args, {
@@ -580,6 +595,10 @@ export class AntigravityAcpRun implements AgentRun {
 
       if (this.completed) return;
 
+      this.stopSubagentPolling();
+      await this.subagentTracker.poll();
+      this.subagentTracker.dispose();
+
       const stopReason = stringValue(recordValue(this.lastPromptResult)?.stopReason);
       const finalText = this.translator.consumeFinalText();
       if (finalText) {
@@ -830,9 +849,37 @@ export class AntigravityAcpRun implements AgentRun {
     }
   }
 
+  private ensureSubagentPolling(): void {
+    if (this.subagentPollTimer || this.completed || this.terminating) return;
+    const intervalMs = this.opts.subagentPollIntervalMs ?? DEFAULT_SUBAGENT_POLL_INTERVAL_MS;
+    this.subagentPollTimer = setInterval(() => {
+      if (this.subagentPolling || this.completed || this.terminating) return;
+      this.subagentPolling = true;
+      void this.subagentTracker
+        .poll()
+        .catch(() => {})
+        .finally(() => {
+          this.subagentPolling = false;
+          if (!this.subagentTracker.hasActive()) {
+            this.stopSubagentPolling();
+          }
+        });
+    }, intervalMs);
+    this.subagentPollTimer.unref?.();
+  }
+
+  private stopSubagentPolling(): void {
+    if (this.subagentPollTimer) {
+      clearInterval(this.subagentPollTimer);
+      this.subagentPollTimer = undefined;
+    }
+  }
+
   private complete(): void {
     if (this.completed) return;
     this.completed = true;
+    this.stopSubagentPolling();
+    this.subagentTracker.dispose();
     while (this.waiters.length > 0) {
       this.waiters.shift()?.({ value: undefined, done: true });
     }

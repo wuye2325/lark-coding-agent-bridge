@@ -101,6 +101,10 @@ export function isAntigravityAuthError(
   return /authentication required|not signed in|not logged in|please log in|sign in/i.test(message);
 }
 
+export interface AntigravityAcpEventTranslatorOptions {
+  onSubagentDispatched?: (info: { rawInput: unknown; rawOutput: string }) => void;
+}
+
 /**
  * Stateful translator for `agy acp` `session/update` notifications and
  * `session/prompt` usage payloads.
@@ -109,7 +113,10 @@ export class AntigravityAcpEventTranslator {
   private readonly tools = new Map<string, AcpToolState>();
   private trailingText = '';
 
-  constructor(private readonly emit: (event: AgentEvent) => void) {}
+  constructor(
+    private readonly emit: (event: AgentEvent) => void,
+    private readonly opts: AntigravityAcpEventTranslatorOptions = {},
+  ) {}
 
   handleSessionUpdate(params: unknown): void {
     const rec = recordValue(params);
@@ -219,6 +226,9 @@ export class AntigravityAcpEventTranslator {
     tool.finished = true;
     const isError = status === 'failed' || status === 'error' || status === 'cancelled';
     const rawOutput = formatToolOutput(update.rawOutput, update.content);
+    if (!isError && tool.name.toLowerCase() === 'invoke_subagent') {
+      this.opts.onSubagentDispatched?.({ rawInput: tool.rawInput, rawOutput });
+    }
     const output = formatSubagentDispatchOutput(tool.name, rawOutput, isError);
     const writtenFiles = isError ? [] : extractWrittenFiles(tool);
 
@@ -275,6 +285,23 @@ function extractLocationPaths(raw: unknown): string[] {
   return out;
 }
 
+export function extractWrittenFilesFromInput(toolName: string, rawInput: unknown): string[] {
+  if (!WRITE_TOOL_NAMES.has(toolName.toLowerCase())) return [];
+  const rec = recordValue(rawInput);
+  if (!rec) return [];
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const key of WRITE_PATH_KEYS) {
+    const val = rec[key];
+    if (typeof val !== 'string') continue;
+    const trimmed = val.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    files.push(trimmed);
+  }
+  return files;
+}
+
 function extractWrittenFiles(tool: AcpToolState): string[] {
   const kind = tool.kind?.toLowerCase();
   if (kind === 'delete') return [];
@@ -299,9 +326,14 @@ function extractWrittenFiles(tool: AcpToolState): string[] {
 
   const normalizedName = tool.name.toLowerCase();
   if (WRITE_TOOL_NAMES.has(normalizedName) || kind === 'edit' || kind === 'move') {
-    const rec = recordValue(tool.rawInput);
-    if (rec) {
-      for (const key of WRITE_PATH_KEYS) add(rec[key]);
+    for (const file of extractWrittenFilesFromInput(tool.name, tool.rawInput)) {
+      add(file);
+    }
+    if (kind === 'edit' || kind === 'move') {
+      const rec = recordValue(tool.rawInput);
+      if (rec) {
+        for (const key of WRITE_PATH_KEYS) add(rec[key]);
+      }
     }
     if (files.length === 0) {
       for (const loc of tool.locations) add(loc);

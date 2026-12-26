@@ -171,6 +171,57 @@ if (args[0] === 'acp') {
         return;
       }
       activePromptId = msg.id;
+      if (process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT) {
+        const transcriptPath = process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT;
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'sub-dispatch-1',
+              name: 'invoke_subagent',
+              rawInput: { Role: 'Writer Bot' },
+              status: 'completed',
+              rawOutput: JSON.stringify({
+                conversationId: 'sub-proc-1',
+                logAbsoluteUri: 'file://' + transcriptPath,
+              }),
+            },
+          },
+        });
+        setTimeout(() => {
+          fs.appendFileSync(
+            transcriptPath,
+            JSON.stringify({
+              step_index: 1,
+              type: 'PLANNER_RESPONSE',
+              thinking: 'hidden thought',
+              tool_calls: [{ name: 'write_file', args: { Path: '/tmp/sub-out.txt', Content: 'ok' } }],
+            }) + '\\n' +
+            JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Created file.' }) + '\\n' +
+            JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: 'done' }) + '\\n',
+          );
+        }, 40);
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'parent done' },
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { stopReason: 'end_turn' },
+          });
+        }, 160);
+        return;
+      }
       if (process.env.MOCK_REQ_PERMISSION === '1') {
         send({
           jsonrpc: '2.0',
@@ -246,6 +297,7 @@ afterEach(() => {
   delete process.env.MOCK_REQ_PERMISSION;
   delete process.env.MOCK_HANG_PROMPT;
   delete process.env.MOCK_STEER_HANDOFF;
+  delete process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -438,5 +490,36 @@ describe('AntigravityAdapter process tests', () => {
     }
     expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
     expect(readLog(logPath)[0]?.disableAutoUpdate).toBe('true');
+  });
+
+  it('tails dispatched subagent transcript and surfaces prefixed tool events with writtenFiles', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    writeFileSync(transcriptPath, '');
+    process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT = transcriptPath;
+
+    const binary = writeMockAgy(dir, logPath);
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({ runId: 'r-sub', cwd: dir, prompt: 'delegate' }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'thinking')).toBe(false);
+    expect(events).toContainEqual({
+      type: 'tool_use',
+      id: 'subagent:sub-proc-1:1:0',
+      name: '[子代理·Writer Bot] write_file',
+      input: { Path: '/tmp/sub-out.txt', Content: 'ok' },
+    });
+    expect(events).toContainEqual({
+      type: 'tool_result',
+      id: 'subagent:sub-proc-1:1:0',
+      output: 'Created file.',
+      isError: false,
+      writtenFiles: ['/tmp/sub-out.txt'],
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
   });
 });
