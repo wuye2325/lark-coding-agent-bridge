@@ -408,9 +408,12 @@ async function registryCallbackContext(
   });
   if (!identity) return undefined;
   const entry = deps.sessionCatalog?.activeFor(identity);
-  const agentSessionId = identity.agentId === 'claude'
-    ? entry?.sessionId ?? deps.sessions.resumeFor(scope, identity.cwdRealpath)
-    : entry?.threadId;
+  const agentSessionId =
+    identity.agentId === 'claude'
+      ? entry?.sessionId ?? deps.sessions.resumeFor(scope, identity.cwdRealpath)
+      : identity.agentId === 'antigravity'
+        ? entry?.sessionId
+        : entry?.threadId;
   if (!agentSessionId) return undefined;
   return {
     scope, chatId: deps.evt.chatId, operatorOpenId: deps.evt.operator.openId,

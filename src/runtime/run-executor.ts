@@ -168,7 +168,7 @@ export class RunExecutor {
         runOptions.callbackToken = await this.callbackRegistry.beginRun({
           runId, scope: input.scopeId, ...input.callbackContext,
           policyFingerprint: input.policy.policyFingerprint,
-          agentSessionId: input.callbackContext.agentId === 'claude' ? input.sessionId : input.threadId,
+          agentSessionId: callbackAgentSessionId(input.callbackContext.agentId, input),
         });
       }
       if (this.activeRuns.newRunsPaused()) {
@@ -454,7 +454,9 @@ export class RunExecutor {
     const observed = observeRunEvents(safeEvents(), {
       dimensions, startedAt, now: this.now,
       onSystem: async (event) => {
-        const sessionId = input.callbackContext?.agentId === 'claude' ? event.sessionId : event.threadId;
+        const sessionId = input.callbackContext
+          ? callbackAgentSessionId(input.callbackContext.agentId, event)
+          : undefined;
         if (sessionId && runOptions.callbackToken) {
           await this.callbackRegistry?.setRunSession(runOptions.callbackToken, sessionId);
         }
@@ -628,4 +630,17 @@ function isProgressEvent(event: AgentEvent): boolean {
   return event.type === 'tool_use' || event.type === 'tool_result'
     || (event.type === 'text' && event.delta.length > 0)
     || (event.type === 'final_text' && event.content.length > 0);
+}
+
+function callbackAgentSessionId(
+  agentId: 'claude' | 'codex' | 'antigravity',
+  ids: { sessionId?: string; threadId?: string },
+): string | undefined {
+  switch (agentId) {
+    case 'claude':
+    case 'antigravity':
+      return ids.sessionId;
+    case 'codex':
+      return ids.threadId;
+  }
 }

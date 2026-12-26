@@ -109,7 +109,7 @@ describe('p2p 话题内卡片回调端到端续接', () => {
     expect(runOptions[1]?.prompt).toContain('请输出差异清单');
   });
 
-  it.each(['claude', 'codex'] as const)(
+  it.each(['claude', 'codex', 'antigravity'] as const)(
     'p2p 话题内 %s 的 __bridge_cb 交互卡片按钮按一致 policyFingerprint 回调并续接原会话',
     async (agentKind) => {
       let registrationId = '';
@@ -126,7 +126,9 @@ describe('p2p 话题内卡片回调端到端续接', () => {
           await registry.bind(opts.callbackToken, reg.id, 'om_interactive_card');
         }
         return [
-          { type: 'system', sessionId: 'sess-p2p-cb', threadId: 'thread-p2p-cb' },
+          agentKind === 'codex'
+            ? { type: 'system', threadId: 'thread-p2p-cb' }
+            : { type: 'system', sessionId: 'sess-p2p-cb' },
           { type: 'final_text', content: `回复 ${runIdx}` },
           { type: 'done', terminationReason: 'normal' },
         ];
@@ -148,14 +150,14 @@ describe('p2p 话题内卡片回调端到端续接', () => {
       await waitFor(() => channel.sent.length >= 2);
       expect(runOptions).toHaveLength(2);
       expect(runOptions[1]).toMatchObject(
-        agentKind === 'claude' ? { sessionId: 'sess-p2p-cb' } : { threadId: 'thread-p2p-cb' },
+        agentKind === 'codex' ? { threadId: 'thread-p2p-cb' } : { sessionId: 'sess-p2p-cb' },
       );
       const userInput = runOptions[1]!.prompt.match(/<user_input>\s*([\s\S]*?)\s*<\/user_input>/)![1]!;
       expect(JSON.parse(userInput).text).toBe('[card-click] {"choice":"a"}');
     },
   );
 
-  it.each(['claude', 'codex'] as const)(
+  it.each(['claude', 'codex', 'antigravity'] as const)(
     'p2p 主会话发起但卡片落入话题时，%s 交互卡回调与结果卡后续动作均回退并续接原 chatId 会话',
     async (agentKind) => {
       let registrationId = '';
@@ -176,7 +178,9 @@ describe('p2p 话题内卡片回调端到端续接', () => {
           await registry.bind(opts.callbackToken, reg.id, 'om_root_interactive_card');
         }
         return [
-          { type: 'system', sessionId: 'sess-p2p-root', threadId: 'thread-p2p-root' },
+          agentKind === 'codex'
+            ? { type: 'system', threadId: 'thread-p2p-root' }
+            : { type: 'system', sessionId: 'sess-p2p-root' },
           { type: 'final_text', content: `主会话回复 ${runIdx}` },
           { type: 'done', terminationReason: 'normal' },
         ];
@@ -203,7 +207,7 @@ describe('p2p 话题内卡片回调端到端续接', () => {
       await waitFor(() => channel.sent.length >= 2);
       expect(runOptions).toHaveLength(2);
       expect(runOptions[1]).toMatchObject(
-        agentKind === 'claude' ? { sessionId: 'sess-p2p-root' } : { threadId: 'thread-p2p-root' },
+        agentKind === 'codex' ? { threadId: 'thread-p2p-root' } : { sessionId: 'sess-p2p-root' },
       );
       const userInput = runOptions[1]!.prompt.match(/<user_input>\s*([\s\S]*?)\s*<\/user_input>/)![1]!;
       expect(JSON.parse(userInput).text).toBe('[card-click] {"choice":"a"}');
@@ -223,7 +227,7 @@ describe('p2p 话题内卡片回调端到端续接', () => {
       await waitFor(() => channel.sent.length >= 3);
       expect(runOptions).toHaveLength(3);
       expect(runOptions[2]).toMatchObject(
-        agentKind === 'claude' ? { sessionId: 'sess-p2p-root' } : { threadId: 'thread-p2p-root' },
+        agentKind === 'codex' ? { threadId: 'thread-p2p-root' } : { sessionId: 'sess-p2p-root' },
       );
       expect(runOptions[2]?.prompt).toContain('请回复你记得的本轮暗号');
     },
@@ -231,7 +235,7 @@ describe('p2p 话题内卡片回调端到端续接', () => {
 });
 
 async function setupBridge(
-  agentKind: 'claude' | 'codex',
+  agentKind: 'claude' | 'codex' | 'antigravity',
   onRun: (
     opts: Parameters<AgentAdapter['run']>[0],
     runIdx: number,
@@ -245,6 +249,7 @@ async function setupBridge(
     accounts: { app: { id: 'cli_test', secret: 'secret', tenant: 'feishu' } },
     access: { allowedUsers: ['ou_user'] },
     ...(agentKind === 'codex' ? { codex: { binaryPath: '/usr/local/bin/codex' } } : {}),
+    ...(agentKind === 'antigravity' ? { antigravity: { binaryPath: '/usr/local/bin/agy' } } : {}),
     preferences: { messageReply: 'card', showToolCalls: false, cotMessages: 'off' },
   });
   const profileConfig = {
