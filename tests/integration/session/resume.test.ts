@@ -14,7 +14,7 @@ import { SpawnFailed } from '../../../src/runtime/errors.js';
 import { RunExecutor } from '../../../src/runtime/run-executor.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { claudeSessionExists } from '../../../src/session/history.js';
-import { getRunNoProgressTimeoutMs } from '../../../src/config/schema.js';
+import { getRunNoProgressTimeoutMs, getRunResponseSilenceTimeoutMs } from '../../../src/config/schema.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
@@ -46,6 +46,9 @@ describe('agent-aware run-flow resume', () => {
     expect(getRunNoProgressTimeoutMs({ preferences: cfg.preferences })).toBe(90 * 60_000);
     expect(cfg.preferences.runIdleTimeoutMinutes).toBe(120);
     expect(getRunNoProgressTimeoutMs({ preferences: { runNoProgressTimeoutMinutes: 0 } })).toBe(3600_000);
+    expect(getRunResponseSilenceTimeoutMs({ preferences: {} })).toBe(15 * 60_000);
+    expect(getRunResponseSilenceTimeoutMs({ preferences: { runNoProgressTimeoutMinutes: 90 } })).toBe(90 * 60_000);
+    expect(getRunResponseSilenceTimeoutMs({ preferences: { runNoProgressTimeoutMinutes: 0 } })).toBe(15 * 60_000);
   });
 
   it('resumes Claude only when scope, agent, cwd, and policy fingerprint match', async () => {

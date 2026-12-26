@@ -482,7 +482,12 @@ describe('CodexAdapter app-server process contract', () => {
         },
         {
           method: 'thread/tokenUsage/updated',
-          params: { usage: { last: { input_tokens: 120, output_tokens: 30, cached_input_tokens: 60, reasoning_output_tokens: 15, cost_usd: 0.12 } } },
+          params: {
+            usage: {
+              last: { input_tokens: 120, output_tokens: 30, cached_input_tokens: 60, reasoning_output_tokens: 15, cost_usd: 0.12 },
+              modelContextWindow: 258_000,
+            },
+          },
         },
         { method: 'turn/completed', params: { turn: { id: 't1', status: 'completed' } } },
       ],
@@ -503,7 +508,16 @@ describe('CodexAdapter app-server process contract', () => {
       { type: 'tool_use', id: 'cmd-1', name: 'command_execution', input: { command: 'echo ok' } },
       { type: 'tool_result', id: 'cmd-1', output: 'ok', isError: false },
       { type: 'usage', inputTokens: 100, outputTokens: 20, cachedInputTokens: 50, reasoningOutputTokens: 10 },
-      { type: 'usage', inputTokens: 120, outputTokens: 30, cachedInputTokens: 60, reasoningOutputTokens: 15, costUsd: 0.12 },
+      {
+        type: 'usage',
+        inputTokens: 120,
+        outputTokens: 30,
+        cachedInputTokens: 60,
+        reasoningOutputTokens: 15,
+        lastRequestContextTokens: 120,
+        contextWindowTokens: 258_000,
+        costUsd: 0.12,
+      },
       { type: 'final_text', content: 'All done.' },
       { type: 'done', threadId: 'thread-msg', terminationReason: 'normal' },
     ]);

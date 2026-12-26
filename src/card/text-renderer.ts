@@ -97,6 +97,12 @@ function terminalOrFooterLine(state: RunState): string | undefined {
   }
   if (state.terminal === 'idle_timeout') {
     const mins = state.idleTimeoutMinutes ?? 0;
+    if (state.timeoutStage === 'tool') {
+      return `_⏱ 工具执行 ${mins} 分钟无响应，已自动终止_`;
+    }
+    if (state.timeoutStage === 'response') {
+      return `_⏱ 模型 ${mins} 分钟无响应，已自动终止_`;
+    }
     return `_⏱ ${mins} 分钟无响应,已自动终止_`;
   }
   if (state.terminal === 'error' && state.errorMsg) {

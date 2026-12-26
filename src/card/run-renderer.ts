@@ -43,6 +43,7 @@ export interface RunCardRenderOptions {
   firstToolError?: ToolEntry;
   showToolDetails?: boolean;
   interruptedNotice?: string;
+  contextUsage?: { used: number; limit?: number };
 }
 
 interface MarkdownElement {
@@ -111,7 +112,13 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     elements.push(calloutBox('grey', [noteMd(`<font color='grey'>${notice}</font>`)]));
   } else if (state.terminal === 'idle_timeout') {
     const mins = state.idleTimeoutMinutes ?? 0;
-    elements.push(calloutBox('grey', [noteMd(`<font color='grey'>已自动终止：${mins} 分钟无响应</font>`)]));
+    const detail =
+      state.timeoutStage === 'tool'
+        ? `已自动终止：工具执行 ${mins} 分钟无响应`
+        : state.timeoutStage === 'response'
+          ? `已自动终止：模型 ${mins} 分钟无响应`
+          : `已自动终止：${mins} 分钟无响应`;
+    elements.push(calloutBox('grey', [noteMd(`<font color='grey'>${detail}</font>`)]));
   } else if (state.terminal === 'error' && state.errorMsg) {
     const prefix = "<font color='grey'>**Agent 运行失败**</font>：";
     const retryNote = state.errorRetryAttempts
@@ -129,7 +136,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   const footerElements: object[] = [];
 
   if (state.terminal === 'running') {
-    if (state.footer) footerElements.push(footerStatus(state.footer));
+    if (state.footer) footerElements.push(footerStatus(state.footer, state.silentWaitSeconds));
     footerElements.push(stopButton(options));
   } else if (state.terminal === 'done' && options.terminalActionsMode !== 'off') {
     footerElements.push(...terminalActionElements(options.terminalActions, options.signTerminalAction));
@@ -455,8 +462,32 @@ function runMetaElement(
   if (state.terminal !== 'running' && options.durationMs !== undefined) {
     parts.push(`处理时长 ${formatDuration(options.durationMs)}`);
   }
+  if (state.terminal !== 'running' && options.contextUsage && options.contextUsage.used > 0) {
+    const { used, limit } = options.contextUsage;
+    if (limit && limit > 0) {
+      const pct = Math.min(999, Math.round((used / limit) * 100));
+      parts.push(`上下文 ${pct}% (${formatCompactTokens(used)}/${formatCompactTokens(limit)})`);
+    } else {
+      parts.push(`上下文 ${formatCompactTokens(used)}`);
+    }
+  }
   const content = parts.filter(Boolean).join(' · ');
   return content ? noteMd(`<font color='grey'>${content}</font>`) : undefined;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (tokens >= 10_000) return `${Math.round(tokens / 1_000)}K`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  return `${Math.round(tokens)}`;
+}
+
+function formatWaitDuration(seconds: number): string {
+  const sec = Math.max(1, Math.floor(seconds));
+  if (sec < 60) return `${sec}s`;
+  const minutes = Math.floor(sec / 60);
+  const rest = sec % 60;
+  return `${minutes} 分 ${String(rest).padStart(2, '0')} 秒`;
 }
 
 function runningStage(state: RunState): string {
@@ -651,10 +682,12 @@ function stopButton(options: RunCardRenderOptions): object {
   };
 }
 
-function footerStatus(status: Exclude<FooterStatus, null>): object {
+function footerStatus(status: Exclude<FooterStatus, null>, silentWaitSeconds?: number): object {
   const text =
     status === 'thinking'
-      ? '🧠 正在思考'
+      ? silentWaitSeconds && silentWaitSeconds > 0
+        ? `🧠 正在思考 · ${formatWaitDuration(silentWaitSeconds)}`
+        : '🧠 正在思考'
       : status === 'tool_running'
         ? '🧰 正在调用工具'
         : '✍️ 正在输出';

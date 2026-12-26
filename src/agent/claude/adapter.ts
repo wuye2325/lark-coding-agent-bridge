@@ -23,7 +23,7 @@ import {
   type AgentRun,
   type AgentRunOptions,
 } from '../types';
-import { translateEvent } from './stream-json';
+import { createClaudeStreamState, translateEvent } from './stream-json';
 
 export interface ClaudeAdapterOptions {
   binary?: string;
@@ -285,6 +285,7 @@ function createEventStream(
       // A failed --resume can still emit a result. Consumers stop at the first
       // terminal event, so check stderr before yielding it as a successful run.
       let initialized = false;
+      const streamState = createClaudeStreamState();
       async function missingResumeError(): Promise<AgentEvent | undefined> {
         if (!resumeId || initialized) return;
         // The two pipes can drain in either order. Never block indefinitely on
@@ -318,7 +319,7 @@ function createEventStream(
           } catch {
             continue;
           }
-          for (const event of translateEvent(parsed)) {
+          for (const event of translateEvent(parsed, streamState)) {
             if (event.type === 'system') initialized = true;
             if ((event.type === 'done' || event.type === 'error') && resumeId && !initialized) {
               yield (await missingResumeError()) ?? event;

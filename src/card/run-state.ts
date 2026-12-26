@@ -30,6 +30,10 @@ export interface RunState {
   /** Set when terminal === 'idle_timeout' — how long claude was idle before
    * the watchdog gave up (so the message can say "N 分钟无响应"). */
   idleTimeoutMinutes?: number;
+  /** Which inactivity phase triggered a no-progress timeout. */
+  timeoutStage?: 'response' | 'tool';
+  /** Elapsed seconds waiting for first visible output (card mode only). */
+  silentWaitSeconds?: number;
 }
 
 export const initialState: RunState = {
@@ -56,6 +60,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           blocks: [...state.blocks.slice(0, -1), next],
           reasoning: { ...state.reasoning, active: false },
           footer: 'streaming',
+          silentWaitSeconds: undefined,
         };
       }
       return {
@@ -63,17 +68,19 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         blocks: [...state.blocks, { kind: 'text', content: evt.delta, streaming: true }],
         reasoning: { ...state.reasoning, active: false },
         footer: 'streaming',
+        silentWaitSeconds: undefined,
       };
     }
 
     case 'final_text':
-      return { ...state, finalText: evt.content };
+      return { ...state, finalText: evt.content, silentWaitSeconds: undefined };
 
     case 'thinking': {
       return {
         ...state,
         reasoning: { content: state.reasoning.content + evt.delta, active: true },
         footer: 'thinking',
+        silentWaitSeconds: undefined,
       };
     }
 
@@ -89,6 +96,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         blocks: [...closeStreamingText(state.blocks), { kind: 'tool', tool }],
         reasoning: { ...state.reasoning, active: false },
         footer: 'tool_running',
+        silentWaitSeconds: undefined,
       };
     }
 
@@ -107,7 +115,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           },
         };
       });
-      return { ...state, blocks };
+      return { ...state, blocks, silentWaitSeconds: undefined };
     }
 
     case 'error': {
@@ -121,10 +129,12 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         ...state,
         terminal,
         ...(evt.timeoutMinutes !== undefined ? { idleTimeoutMinutes: evt.timeoutMinutes } : {}),
+        ...(terminal === 'idle_timeout' && evt.timeoutStage ? { timeoutStage: evt.timeoutStage } : {}),
         errorMsg: terminal === 'error' ? evt.message : state.errorMsg,
         ...(terminal === 'error' && evt.rawError ? { errorDetail: evt.rawError } : {}),
         ...(terminal === 'error' && evt.retryAttempts ? { errorRetryAttempts: evt.retryAttempts } : {}),
         footer: null,
+        silentWaitSeconds: undefined,
       };
     }
 
@@ -141,6 +151,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         reasoning: { ...state.reasoning, active: false },
         terminal,
         footer: null,
+        silentWaitSeconds: undefined,
       };
     }
 
@@ -156,6 +167,7 @@ export function markInterrupted(state: RunState): RunState {
     reasoning: { ...state.reasoning, active: false },
     terminal: 'interrupted',
     footer: null,
+    silentWaitSeconds: undefined,
   };
 }
 
@@ -167,6 +179,7 @@ export function markIdleTimeout(state: RunState, minutes: number): RunState {
     terminal: 'idle_timeout',
     footer: null,
     idleTimeoutMinutes: minutes,
+    silentWaitSeconds: undefined,
   };
 }
 
@@ -178,5 +191,6 @@ export function finalizeIfRunning(state: RunState): RunState {
     reasoning: { ...state.reasoning, active: false },
     terminal: 'done',
     footer: null,
+    silentWaitSeconds: undefined,
   };
 }

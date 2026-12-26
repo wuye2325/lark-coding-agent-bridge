@@ -332,3 +332,10 @@ export function getRunNoProgressTimeoutMs(cfg: Pick<AppConfig, 'preferences'>): 
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 60 * 60_000;
   return Math.min(1440, Math.max(1, Math.floor(raw))) * 60_000;
 }
+
+/** 响应沉默期无进展超时：显式配置了 runNoProgressTimeoutMinutes 时沿用其值（1–1440），否则默认 15 分钟。 */
+export function getRunResponseSilenceTimeoutMs(cfg: Pick<AppConfig, 'preferences'>): number {
+  const raw = cfg.preferences?.runNoProgressTimeoutMinutes;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 15 * 60_000;
+  return Math.min(1440, Math.max(1, Math.floor(raw))) * 60_000;
+}

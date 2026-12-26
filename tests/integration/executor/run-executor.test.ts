@@ -407,6 +407,68 @@ describe('RunExecutor', () => {
     await next.stop();
   });
 
+  it('响应沉默期与工具执行期分段计时，tool_result 返回后切回响应沉默期', async () => {
+    const control = controlledAgent();
+    const h = await createHarness({ agent: control.agent, poolCap: 1 });
+    vi.useFakeTimers();
+    const execution = await h.executor.submit({
+      scopeId: 'scope-tiered',
+      policy: policy(h.tmp.workspace),
+      responseSilenceTimeoutMs: 15 * 60_000,
+      noProgressTimeoutMs: 60 * 60_000,
+    });
+    const events = collect(execution.subscribe());
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 进入工具执行期后，超过 15 分钟沉默阈值不误杀
+    control.emit({ type: 'tool_use', id: 'tool-slow', name: 'Bash', input: {} });
+    await vi.advanceTimersByTimeAsync(45 * 60_000);
+    expect(control.run.stop).not.toHaveBeenCalled();
+
+    // 工具返回后切回 15 分钟响应沉默期
+    control.emit({ type: 'tool_result', id: 'tool-slow', output: 'done', isError: false });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+
+    const result = await events as AgentEvent[];
+    expect(result).toContainEqual(
+      expect.objectContaining({
+        type: 'error',
+        terminationReason: 'timeout',
+        timeoutStage: 'response',
+        timeoutMinutes: 15,
+      }),
+    );
+    const state = result.reduce(reduce, initialState);
+    expect(renderText(state)).toContain('模型 15 分钟无响应');
+  });
+
+  it('工具执行期满阈值报 timeoutStage=tool，且 Codex 默认同样启用无进展兜底', async () => {
+    const control = controlledAgent();
+    const codexAgent = { ...control.agent, id: 'codex' };
+    const h = await createHarness({ agent: codexAgent, poolCap: 1 });
+    vi.useFakeTimers();
+    const execution = await h.executor.submit({
+      scopeId: 'scope-codex-tool',
+      policy: policy(h.tmp.workspace),
+    });
+    const events = collect(execution.subscribe());
+    await vi.advanceTimersByTimeAsync(0);
+    control.emit({ type: 'tool_use', id: 'cmd-hang', name: 'Bash', input: {} });
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+
+    const result = await events as AgentEvent[];
+    expect(result).toContainEqual(
+      expect.objectContaining({
+        type: 'error',
+        terminationReason: 'timeout',
+        timeoutStage: 'tool',
+        timeoutMinutes: 60,
+      }),
+    );
+    const state = result.reduce(reduce, initialState);
+    expect(renderText(state)).toContain('工具执行 60 分钟无响应');
+  });
+
   it('不响应停止的事件流也会被强制结束，重复停止不泄漏名额', async () => {
     const control = controlledAgent(true);
     const h = await createHarness({ agent: control.agent, poolCap: 1 });

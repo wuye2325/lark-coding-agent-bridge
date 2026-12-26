@@ -18,6 +18,7 @@ export interface RunExecutorDeps {
   callbackRegistry?: CallbackRegistryStore;
   stopReapGraceMs?: number;
   noProgressTimeoutMs?: () => number;
+  responseSilenceTimeoutMs?: () => number;
   maxTransportRetries?: number;
   transportRetryDelayMs?: number;
 }
@@ -35,6 +36,7 @@ export interface SubmitRunInput {
   lastSystemPromptHash?: string;
   nowait?: boolean;
   noProgressTimeoutMs?: number;
+  responseSilenceTimeoutMs?: number;
   onSessionInvalid?: () => Promise<void>;
   callbackContext?: Pick<CallbackRunContext, 'chatId' | 'operatorOpenId' | 'agentId'>;
   observability?: {
@@ -70,6 +72,7 @@ export class RunExecutor {
   private readonly callbackRegistry?: CallbackRegistryStore;
   private readonly stopReapGraceMs: number;
   private readonly defaultNoProgressTimeoutMs: () => number;
+  private readonly defaultResponseSilenceTimeoutMs: () => number;
   private readonly maxTransportRetries: number;
   private readonly transportRetryDelayMs: number;
 
@@ -83,6 +86,7 @@ export class RunExecutor {
     this.callbackRegistry = deps.callbackRegistry;
     this.stopReapGraceMs = deps.stopReapGraceMs ?? 2000;
     this.defaultNoProgressTimeoutMs = deps.noProgressTimeoutMs ?? (() => 60 * 60_000);
+    this.defaultResponseSilenceTimeoutMs = deps.responseSilenceTimeoutMs ?? (() => 15 * 60_000);
     this.maxTransportRetries = Math.max(0, deps.maxTransportRetries ?? DEFAULT_MAX_TRANSPORT_RETRIES);
     this.transportRetryDelayMs = Math.max(0, deps.transportRetryDelayMs ?? DEFAULT_TRANSPORT_RETRY_DELAY_MS);
   }
@@ -284,22 +288,30 @@ export class RunExecutor {
       await revokeCallback();
       throw new RunRejected('run-already-active', err instanceof Error ? err.message : String(err));
     }
-    const noProgressTimeoutMs = input.noProgressTimeoutMs
-      ?? (this.agent.id === 'claude' || this.agent.id === 'antigravity'
-        ? this.defaultNoProgressTimeoutMs()
-        : undefined);
+    const toolTimeoutMs = input.noProgressTimeoutMs ?? this.defaultNoProgressTimeoutMs();
+    const responseTimeoutMs =
+      input.responseSilenceTimeoutMs ??
+      (input.noProgressTimeoutMs !== undefined
+        ? input.noProgressTimeoutMs
+        : this.defaultResponseSilenceTimeoutMs());
+    const inFlightTools = new Set<string>();
     const armProgress = (): void => {
       if (progressTimer) clearTimeout(progressTimer);
-      if (cleaned || stopRequested || !noProgressTimeoutMs) return;
+      if (cleaned || stopRequested) return;
+      const stage: 'response' | 'tool' = inFlightTools.size > 0 ? 'tool' : 'response';
+      const timeoutMs = stage === 'tool' ? toolTimeoutMs : responseTimeoutMs;
+      if (!timeoutMs) return;
       progressTimer = setTimeout(() => {
         forcedTerminal = {
-          type: 'error', terminationReason: 'timeout',
-          message: '连续无进展，已自动终止',
-          timeoutMinutes: noProgressTimeoutMs! / 60_000,
+          type: 'error',
+          terminationReason: 'timeout',
+          timeoutStage: stage,
+          message: stage === 'tool' ? '工具执行连续无进展，已自动终止' : '模型连续无响应，已自动终止',
+          timeoutMinutes: timeoutMs / 60_000,
         };
-        log.warn('run', 'no-progress-timeout', { ...dimensions, timeoutMs: noProgressTimeoutMs });
+        log.warn('run', 'no-progress-timeout', { ...dimensions, stage, timeoutMs });
         void stop();
-      }, noProgressTimeoutMs);
+      }, timeoutMs);
       progressTimer.unref();
     };
     const agent = this.agent;
@@ -464,6 +476,8 @@ export class RunExecutor {
     });
     const progressEvents = async function* (): AsyncGenerator<AgentEvent> {
       for await (const event of observed) {
+        if (event.type === 'tool_use') inFlightTools.add(event.id);
+        if (event.type === 'tool_result') inFlightTools.delete(event.id);
         if (event.type === 'done') await captureTerminalActions();
         if (isTerminalEvent(event)) await captureRunTopic();
         if (isProgressEvent(event)) armProgress();

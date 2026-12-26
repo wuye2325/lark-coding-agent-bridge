@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter } from '../../../src/agent/claude/adapter.js';
-import { translateEvent } from '../../../src/agent/claude/stream-json.js';
+import { createClaudeStreamState, translateEvent } from '../../../src/agent/claude/stream-json.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
 
 describe('Claude stream-json translator', () => {
@@ -182,6 +182,90 @@ describe('Claude stream-json reader behavior', () => {
       { type: 'usage', inputTokens: 7, outputTokens: 8 },
       { type: 'done', sessionId: 'sess-real-adapter', terminationReason: 'normal' },
     ]);
+  });
+
+  it('tracks last assistant context tokens instead of cumulative result usage across tool calls', () => {
+    const state = createClaudeStreamState();
+    // 模拟 3 次工具调用：每次上下文约 28K -> 30K -> 32K，而 result.usage 累计 94K
+    const messages = [
+      {
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-20250514',
+          content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }],
+          usage: { input_tokens: 1_000, cache_creation_input_tokens: 2_000, cache_read_input_tokens: 25_000, output_tokens: 50 },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-20250514',
+          content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }],
+          usage: { input_tokens: 1_200, cache_creation_input_tokens: 1_800, cache_read_input_tokens: 27_000, output_tokens: 80 },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-20250514',
+          content: [{ type: 'text', text: 'Done.' }],
+          usage: { input_tokens: 1_500, cache_creation_input_tokens: 500, cache_read_input_tokens: 30_000, output_tokens: 120 },
+        },
+      },
+    ];
+    for (const msg of messages) {
+      [...translateEvent(msg, state)];
+    }
+    const resultEvents = [
+      ...translateEvent(
+        {
+          type: 'result',
+          session_id: 'sess-multi',
+          usage: { input_tokens: 3_700, cache_creation_input_tokens: 4_300, cache_read_input_tokens: 86_000, output_tokens: 250 },
+          modelUsage: {
+            'claude-sonnet-4-20250514': { contextWindow: 200_000 },
+          },
+          total_cost_usd: 0.42,
+        },
+        state,
+      ),
+    ];
+    expect(resultEvents[0]).toEqual({
+      type: 'usage',
+      inputTokens: 3_700,
+      cacheCreationInputTokens: 4_300,
+      cachedInputTokens: 86_000,
+      outputTokens: 250,
+      lastRequestContextTokens: 32_000,
+      contextWindowTokens: 200_000,
+      costUsd: 0.42,
+    });
+  });
+
+  it('keeps lastRequestContextTokens without contextWindowTokens when modelUsage is absent', () => {
+    const state = createClaudeStreamState();
+    [...translateEvent({
+      type: 'assistant',
+      message: {
+        content: [{ type: 'text', text: 'hi' }],
+        usage: { input_tokens: 20_000, cache_read_input_tokens: 12_000, output_tokens: 10 },
+      },
+    }, state)];
+    const resultEvents = [
+      ...translateEvent({
+        type: 'result',
+        session_id: 'sess-proxy',
+        usage: { input_tokens: 20_000, cache_read_input_tokens: 12_000, output_tokens: 10 },
+      }, state),
+    ];
+    expect(resultEvents[0]).toEqual({
+      type: 'usage',
+      inputTokens: 20_000,
+      cachedInputTokens: 12_000,
+      outputTokens: 10,
+      lastRequestContextTokens: 32_000,
+    });
+    expect(resultEvents[0]).not.toHaveProperty('contextWindowTokens');
   });
 });
 

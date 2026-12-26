@@ -158,4 +158,23 @@ describe('AntigravityAcpEventTranslator', () => {
     expect(parsed).toHaveLength(2);
     expect(parsed[0]?.options[0]?.value).toBe('gemini-4-neon');
   });
+
+  it('extracts context usage and window size from usage_update', () => {
+    const events: AgentEvent[] = [];
+    const translator = new AntigravityAcpEventTranslator((e) => events.push(e));
+    translator.handleSessionUpdate({
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 32_000,
+        size: 1_000_000,
+      },
+    });
+    expect(events).toEqual([
+      {
+        type: 'usage',
+        lastRequestContextTokens: 32_000,
+        contextWindowTokens: 1_000_000,
+      },
+    ]);
+  });
 });

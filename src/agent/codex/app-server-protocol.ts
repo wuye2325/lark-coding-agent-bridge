@@ -243,12 +243,26 @@ export function parseUsageEvent(params: unknown): Extract<AgentEvent, { type: 'u
     totals.reasoningOutputTokens ?? totals.reasoning_output_tokens,
   );
   const costUsd = numberValue(totals.costUsd ?? totals.cost_usd);
+  const last = recordValue(usage.last);
+  const lastTotal = last ? numberValue(last.totalTokens ?? last.total_tokens) : undefined;
+  const lastInput = last ? numberValue(last.inputTokens ?? last.input_tokens) : undefined;
+  const lastRequestContextTokens =
+    lastTotal !== undefined && lastTotal > 0
+      ? lastTotal
+      : lastInput !== undefined && lastInput > 0
+        ? lastInput
+        : undefined;
+  const rawContextWindow = numberValue(usage.modelContextWindow ?? usage.model_context_window);
+  const contextWindowTokens =
+    rawContextWindow !== undefined && rawContextWindow > 0 ? rawContextWindow : undefined;
   if (
     inputTokens === undefined &&
     outputTokens === undefined &&
     cachedInputTokens === undefined &&
     reasoningOutputTokens === undefined &&
-    costUsd === undefined
+    costUsd === undefined &&
+    lastRequestContextTokens === undefined &&
+    contextWindowTokens === undefined
   ) {
     return undefined;
   }
@@ -258,6 +272,8 @@ export function parseUsageEvent(params: unknown): Extract<AgentEvent, { type: 'u
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
+    ...(lastRequestContextTokens !== undefined ? { lastRequestContextTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
   };
 }

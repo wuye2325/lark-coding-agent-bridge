@@ -1,6 +1,6 @@
 import { acceptedImagePaths } from '../media/batch';
 import { log } from '../core/logger';
-import { getRunNoProgressTimeoutMs } from '../config/schema';
+import { getRunNoProgressTimeoutMs, getRunResponseSilenceTimeoutMs } from '../config/schema';
 import type { AgentCapability } from '../agent/capability';
 import { resolveModelArg, resolveReasoningEffort } from '../agent/models';
 import {
@@ -230,9 +230,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       threadId,
       ...(lastSystemPromptHash ? { lastSystemPromptHash } : {}),
       onSessionInvalid: resetSession,
-      ...(input.capability.agentId === 'claude' || input.capability.agentId === 'antigravity' ? {
-        noProgressTimeoutMs: getRunNoProgressTimeoutMs({ preferences: input.profileConfig.preferences }),
-      } : {}),
+      noProgressTimeoutMs: getRunNoProgressTimeoutMs({ preferences: input.profileConfig.preferences }),
+      responseSilenceTimeoutMs: getRunResponseSilenceTimeoutMs({ preferences: input.profileConfig.preferences }),
       model: modelArg,
       reasoningEffort,
       images:

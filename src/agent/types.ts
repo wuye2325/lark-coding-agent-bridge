@@ -23,7 +23,12 @@ export type AgentEvent =
       inputTokens?: number;
       outputTokens?: number;
       cachedInputTokens?: number;
+      cacheCreationInputTokens?: number;
       reasoningOutputTokens?: number;
+      /** Last single API call's prompt/context size (never summed across tool calls). */
+      lastRequestContextTokens?: number;
+      /** Reported model context window size when provided by the CLI. */
+      contextWindowTokens?: number;
       costUsd?: number;
     }
   | {
@@ -37,6 +42,7 @@ export type AgentEvent =
       message: string;
       terminationReason: 'failed' | 'interrupted' | 'timeout';
       timeoutMinutes?: number;
+      timeoutStage?: 'response' | 'tool';
       missingSessionId?: string;
       /** Raw adapter/stderr diagnostic preserved for structured logs and collapsed card diagnostics. */
       rawError?: string;

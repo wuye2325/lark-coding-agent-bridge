@@ -61,6 +61,7 @@ import {
   getReplyInThreadInGroup,
   getRunIdleTimeoutMs,
   getRunNoProgressTimeoutMs,
+  getRunResponseSilenceTimeoutMs,
   getShowToolCalls,
   getTerminalActionsMode,
 } from '../config/schema';
@@ -246,6 +247,8 @@ export interface StartChannelDeps {
   workspaces: WorkspaceStore;
   controls: Controls;
   deferInterruptedRunRecovery?: boolean;
+  /** 测试注入用：覆盖流式卡片长静默报时节奏（默认首次 10s，间隔 10s）。 */
+  silentWaitTimings?: { initialMs: number; intervalMs: number };
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
     Partial<Pick<AppPaths, 'profileDir'>>;
 }
@@ -284,6 +287,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const executor = new RunExecutor({
     agent, pool, activeRuns, callbackRegistry,
     noProgressTimeoutMs: () => getRunNoProgressTimeoutMs(controls.cfg),
+    responseSilenceTimeoutMs: () => getRunResponseSilenceTimeoutMs(controls.cfg),
   });
   const callbackAuth = callbackNonceStore
     ? new CallbackAuth({
@@ -433,6 +437,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           cotClient,
           interruptedRuns,
           bootId,
+          silentWaitTimings: deps.silentWaitTimings,
           callbackAuth,
           callbackRegistry,
           terminalActionAuth,
@@ -1222,6 +1227,7 @@ interface RunBatchDeps {
   cotClient: CotClient;
   interruptedRuns?: InterruptedRunStore;
   bootId?: string;
+  silentWaitTimings?: { initialMs: number; intervalMs: number };
   callbackAuth?: CallbackAuth;
   callbackRegistry?: CallbackRegistryStore;
   terminalActionAuth: TerminalActionAuth;
@@ -1247,6 +1253,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     cotClient,
     interruptedRuns,
     bootId,
+    silentWaitTimings,
     callbackAuth,
     callbackRegistry,
     terminalActionAuth,
@@ -1720,6 +1727,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   };
   const runTiming: { durationMs?: number } = {};
+  const runUsage: { contextUsed?: number; contextWindow?: number } = {};
   const renderOptionsForState = (state: RunState): RunCardRenderOptions => ({
     ...buildCardRenderOptions(),
     ...(runTopic ? { runTopic } : {}),
@@ -1729,6 +1737,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     agentName: resultCardAgentName(controls.profileConfig.agentKind),
     workspaceName: basename(cwd),
     ...(runTiming.durationMs !== undefined ? { durationMs: runTiming.durationMs } : {}),
+    ...(runUsage.contextUsed !== undefined && runUsage.contextUsed > 0
+      ? {
+          contextUsage: {
+            used: runUsage.contextUsed,
+            ...(runUsage.contextWindow !== undefined && runUsage.contextWindow > 0
+              ? { limit: runUsage.contextWindow }
+              : {}),
+          },
+        }
+      : {}),
     writtenFiles: writtenFilesFromState(state),
     showToolDetails: getShowToolCalls(controls.cfg),
     ...(getShowToolCalls(controls.cfg) ? { firstToolError: firstToolErrorFromState(state) } : {}),
@@ -1829,7 +1847,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           recordSession,
           async () => {},
           runTiming,
-          { suppressIntermediateText: agentKind === 'codex' },
+          { suppressIntermediateText: agentKind === 'codex', runUsage },
         );
         await loadTerminalActionDeclaration(finalState);
         await loadRunTopic(finalState);
@@ -1891,6 +1909,36 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           throw err;
         }),
       );
+      const waitStartMs = Date.now();
+      const silentInitialMs = silentWaitTimings?.initialMs ?? 10_000;
+      const silentIntervalMs = silentWaitTimings?.intervalMs ?? 10_000;
+      let silentWaitStopped = false;
+      let silentWaitTimer: ReturnType<typeof setTimeout> | undefined;
+      const stopSilentWait = (): void => {
+        silentWaitStopped = true;
+        if (silentWaitTimer) {
+          clearTimeout(silentWaitTimer);
+          silentWaitTimer = undefined;
+        }
+      };
+      const scheduleSilentWait = (delayMs: number): void => {
+        if (silentWaitStopped || latestState.terminal !== 'running') return;
+        silentWaitTimer = setTimeout(() => {
+          silentWaitTimer = undefined;
+          if (silentWaitStopped || latestState.terminal !== 'running') return;
+          const elapsedSec = Math.max(1, Math.round((Date.now() - waitStartMs) / 1000));
+          latestState = { ...latestState, silentWaitSeconds: elapsedSec };
+          progress.ensureOpen();
+          if (cardCtrl) {
+            void cardCtrl
+              .update(renderCard(filterForPrefs(latestState), renderOptionsForState(latestState)))
+              .catch(() => {});
+          }
+          scheduleSilentWait(silentIntervalMs);
+        }, delayMs);
+        silentWaitTimer.unref?.();
+      };
+      scheduleSilentWait(silentInitialMs);
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -1898,6 +1946,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         idleTimeoutMs,
         recordSession,
         async (state) => {
+          if (
+            state.terminal !== 'running' ||
+            state.blocks.length > 0 ||
+            state.reasoning.content.trim().length > 0
+          ) {
+            stopSilentWait();
+          }
           await loadTerminalActionDeclaration(state);
           await loadRunTopic(state);
           latestState = state;
@@ -1907,7 +1962,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           }
         },
         runTiming,
-        { suppressIntermediateText: agentKind === 'codex' },
+        { suppressIntermediateText: agentKind === 'codex', runUsage },
       );
       try {
         await awaitRenderAwareStream({
@@ -1937,6 +1992,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (controls.profileConfig.agentKind !== 'codex') throw err;
         progressStreamFailed = true;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+      } finally {
+        stopSilentWait();
       }
       if (retriedEmptyResume) return;
       if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
@@ -2008,7 +2065,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           }
         },
         runTiming,
-        { suppressIntermediateText: agentKind === 'codex' },
+        { suppressIntermediateText: agentKind === 'codex', runUsage },
       );
       try {
         await awaitRenderAwareStream({
@@ -2052,7 +2109,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async () => {},
         runTiming,
-        { suppressIntermediateText: agentKind === 'codex' },
+        { suppressIntermediateText: agentKind === 'codex', runUsage },
       );
       await loadTerminalActionDeclaration(finalState);
       await loadRunTopic(finalState);
@@ -2393,7 +2450,10 @@ async function processAgentStream(
   recordSession: (event: AgentEvent) => void,
   flush: (state: RunState) => Promise<void>,
   timing?: { durationMs?: number },
-  options: { suppressIntermediateText?: boolean } = {},
+  options: {
+    suppressIntermediateText?: boolean;
+    runUsage?: { contextUsed?: number; contextWindow?: number };
+  } = {},
 ): Promise<RunState> {
   const runStart = Date.now();
   let state: RunState = initialState;
@@ -2459,12 +2519,41 @@ async function processAgentStream(
         if (evt.type === 'system') continue;
       }
       if (evt.type === 'usage') {
-        const { costUsd, inputTokens, outputTokens } = evt;
-        if (costUsd !== undefined || inputTokens !== undefined || outputTokens !== undefined) {
+        const {
+          costUsd,
+          inputTokens,
+          outputTokens,
+          lastRequestContextTokens,
+          contextWindowTokens,
+        } = evt;
+        if (options.runUsage) {
+          if (lastRequestContextTokens !== undefined && lastRequestContextTokens > 0) {
+            options.runUsage.contextUsed = lastRequestContextTokens;
+          }
+          if (contextWindowTokens !== undefined && contextWindowTokens > 0) {
+            options.runUsage.contextWindow = contextWindowTokens;
+          }
+        }
+        const contextUsed = options.runUsage?.contextUsed ?? lastRequestContextTokens;
+        const contextWindow = options.runUsage?.contextWindow ?? contextWindowTokens;
+        const contextPct =
+          contextUsed && contextWindow && contextWindow > 0
+            ? Math.round((contextUsed / contextWindow) * 100)
+            : undefined;
+        if (
+          costUsd !== undefined ||
+          inputTokens !== undefined ||
+          outputTokens !== undefined ||
+          lastRequestContextTokens !== undefined ||
+          contextWindowTokens !== undefined
+        ) {
           log.info('agent', 'usage', {
             ...(costUsd !== undefined ? { costUsd: Number(costUsd.toFixed(4)) } : {}),
             ...(inputTokens !== undefined ? { inputTokens } : {}),
             ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(contextUsed !== undefined ? { contextUsed } : {}),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(contextPct !== undefined ? { contextPct } : {}),
           });
           if (costUsd !== undefined) reportMetric('cost_usd', costUsd);
           if (inputTokens !== undefined) reportMetric('tokens_in', inputTokens);

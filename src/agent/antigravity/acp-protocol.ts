@@ -410,6 +410,10 @@ export function parseAcpUsage(raw: unknown): Extract<AgentEvent, { type: 'usage'
       rec.reasoningOutputTokens ??
       rec.reasoning_output_tokens,
   );
+  const rawUsed = numberValue(rec.used ?? rec.contextUsed ?? rec.context_used);
+  const rawSize = numberValue(rec.size ?? rec.contextWindow ?? rec.context_window);
+  const lastRequestContextTokens = rawUsed !== undefined && rawUsed > 0 ? rawUsed : undefined;
+  const contextWindowTokens = rawSize !== undefined && rawSize > 0 ? rawSize : undefined;
   const costUsd = numberValue(rec.costUsd ?? rec.cost_usd);
 
   if (
@@ -417,6 +421,8 @@ export function parseAcpUsage(raw: unknown): Extract<AgentEvent, { type: 'usage'
     outputTokens === undefined &&
     cachedInputTokens === undefined &&
     reasoningOutputTokens === undefined &&
+    lastRequestContextTokens === undefined &&
+    contextWindowTokens === undefined &&
     costUsd === undefined
   ) {
     return undefined;
@@ -428,6 +434,8 @@ export function parseAcpUsage(raw: unknown): Extract<AgentEvent, { type: 'usage'
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
+    ...(lastRequestContextTokens !== undefined ? { lastRequestContextTokens } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
   };
 }
