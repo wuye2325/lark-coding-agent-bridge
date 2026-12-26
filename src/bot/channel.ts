@@ -391,14 +391,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         const lastMsg = batch[batch.length - 1];
         const openingNewGroupTopic = Boolean(
           lastMsg &&
-          replySendOpts({
-            chatType: firstMsg.chatType,
-            chatMode: mode,
-            threadId: firstMsg.threadId,
-            messageId: lastMsg.messageId,
-            replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
-          }).replyInThread &&
-          !firstMsg.threadId,
+          isOpeningNewGroupTopic(
+            batch,
+            replySendOpts({
+              chatType: firstMsg.chatType,
+              chatMode: mode,
+              threadId: firstMsg.threadId,
+              messageId: lastMsg.messageId,
+              replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
+            }),
+            firstMsg.threadId,
+          ),
         );
         if (openingNewGroupTopic) {
           // Each group-root message opens an independent topic session, so do
@@ -784,6 +787,23 @@ function isForwardFetchFailed(msg: NormalizedMessage): boolean {
   return (
     msg.rawContentType === 'merge_forward' &&
     msg.content.trim() === FORWARD_FETCH_FAILED_CONTENT
+  );
+}
+
+/**
+ * Opening a new topic isolates the run as a fresh session. Card-action
+ * callbacks always target an existing session via CallbackRegistry, so they
+ * must never be treated as a new topic opener even when no threadId exists.
+ */
+function isOpeningNewGroupTopic(
+  batch: readonly NormalizedMessage[],
+  sendOpts: { replyInThread?: true },
+  threadId: string | undefined,
+): boolean {
+  return Boolean(
+    sendOpts.replyInThread &&
+      !threadId &&
+      !batch.some((m) => m.rawContentType === 'card_action'),
   );
 }
 
@@ -1301,7 +1321,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     messageId: lastMsg.messageId,
     replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
   });
-  const openingNewGroupTopic = Boolean(sendOpts.replyInThread && !threadId);
+  const openingNewGroupTopic = isOpeningNewGroupTopic(batch, sendOpts, threadId);
   const runScope = openingNewGroupTopic ? `${chatId}:opening:${lastMsg.messageId}` : scope;
   const openingEntry: OpeningGroupThread | undefined = openingNewGroupTopic
     ? {
