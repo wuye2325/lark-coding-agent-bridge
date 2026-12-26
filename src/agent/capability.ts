@@ -66,7 +66,7 @@ export function antigravityCapability(
     sessionKind: 'antigravity-conversation',
     promptInjection: 'append-system-prompt',
     systemPrompt: BRIDGE_SYSTEM_PROMPT,
-    supportsNativeHistory: false,
+    supportsNativeHistory: true,
     callback: {
       marker: '__bridge_cb',
       legacyMarkers: [],

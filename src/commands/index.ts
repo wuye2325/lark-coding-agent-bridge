@@ -84,6 +84,11 @@ import {
   type CodexThreadHistoryEntry,
   type ListCodexThreadHistoryOptions,
 } from '../session/codex-history';
+import {
+  listAntigravitySessionHistory,
+  type AntigravitySessionHistoryEntry,
+  type ListAntigravityHistoryOptions,
+} from '../session/antigravity-history';
 import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog';
 import { isAlive, readAndPrune, resolveTarget } from '../runtime/registry';
 import { readUiSidecar } from '../ui/sidecar';
@@ -164,6 +169,9 @@ export interface CommandContext {
   codexHistoryProvider?: (
     options: ListCodexThreadHistoryOptions,
   ) => Promise<CodexThreadHistoryEntry[]>;
+  antigravityHistoryProvider?: (
+    options: ListAntigravityHistoryOptions,
+  ) => Promise<AntigravitySessionHistoryEntry[]>;
   claudeHistoryProvider?: (cwd: string, limit: number) => Promise<SessionSummary[]>;
   /** Set when invoked from a CardKit 2.0 form submit. Keys are input `name`s. */
   formValue?: Record<string, unknown>;
@@ -688,10 +696,37 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
   }
 
   if (ctx.controls.profileConfig.agentKind === 'antigravity') {
-    await reply(
-      ctx,
-      'Antigravity CLI 暂不支持原生 `/resume` 历史会话列表。当前聊天会自动续聊；如需开新会话请发送 `/new`。',
-    );
+    const identity = ctx.sessionCatalogIdentity;
+    const entry =
+      ctx.sessionCatalog && identity
+        ? ctx.sessionCatalog.activeFor(identity)
+        : undefined;
+    const history = identity ? await listAntigravityResumeHistory(ctx, cwd, limit) : [];
+    if (history.length > 0 && identity) {
+      const entries = history.map((session) => {
+        const nonce = issueResumeCandidate(identity, { sessionId: session.sessionId });
+        return {
+          sessionId: nonce,
+          preview: session.title || session.preview,
+          relTime: formatRelTime(session.updatedAtMs),
+          detail: `Antigravity · ${session.stepCount} 步`,
+          current: session.sessionId === entry?.sessionId,
+        };
+      });
+      const card = resumeCard(cwd, entries);
+      await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
+      return;
+    }
+    if (entry?.sessionId && identity) {
+      const nonce = issueResumeCandidate(identity, { sessionId: entry.sessionId });
+      await reply(
+        ctx,
+        `当前 Antigravity 会话可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
+      );
+      return;
+    }
+    const card = resumeCard(cwd, []);
+    await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
     return;
   }
 
@@ -776,6 +811,16 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
           policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
           threadId: resolved.threadId!,
         });
+      } else if (ctx.sessionCatalogIdentity.agentId === 'antigravity') {
+        // Deliberately omit systemPromptHash so resuming an external CLI
+        // session injects BRIDGE_SYSTEM_PROMPT on the first bridge turn.
+        ctx.sessionCatalog.upsertActive({
+          scopeId: ctx.sessionCatalogIdentity.scopeId,
+          agentId: 'antigravity',
+          cwdRealpath: ctx.sessionCatalogIdentity.cwdRealpath,
+          policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
+          sessionId: resolved.sessionId!,
+        });
       } else {
         ctx.sessionCatalog.upsertActive({
           scopeId: ctx.sessionCatalogIdentity.scopeId,
@@ -790,7 +835,10 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
       await reply(ctx, RESUME_APPLIED_REPLY);
       return;
     }
-    if (ctx.sessionCatalogIdentity.agentId === 'codex') {
+    if (
+      ctx.sessionCatalogIdentity.agentId === 'codex' ||
+      ctx.sessionCatalogIdentity.agentId === 'antigravity'
+    ) {
       await reply(ctx, '当前上下文不可恢复这个会话，请先用 `/resume` 重新生成恢复候选。');
       return;
     }
@@ -809,10 +857,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
   }
 
   if (ctx.controls.profileConfig.agentKind === 'antigravity') {
-    await reply(
-      ctx,
-      'Antigravity CLI 暂不支持原生 `/resume` 历史会话列表。当前聊天会自动续聊；如需开新会话请发送 `/new`。',
-    );
+    await reply(ctx, '当前上下文没有可恢复的 Antigravity 会话，请先在当前工作区完成一次运行。');
     return;
   }
 
@@ -884,6 +929,22 @@ async function listClaudeResumeHistory(
 ): Promise<SessionSummary[]> {
   const provider = ctx.claudeHistoryProvider ?? listRecentSessions;
   return provider(cwd, limit);
+}
+
+async function listAntigravityResumeHistory(
+  ctx: CommandContext,
+  cwd: string,
+  limit: number,
+): Promise<AntigravitySessionHistoryEntry[]> {
+  const provider = ctx.antigravityHistoryProvider ?? listAntigravitySessionHistory;
+  try {
+    return await provider({ cwd, limit });
+  } catch (err) {
+    log.warn('session', 'antigravity-history-failed', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
 }
 
 async function listCodexResumeHistory(
