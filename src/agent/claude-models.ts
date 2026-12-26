@@ -15,10 +15,18 @@ import {
   resolveAntigravityReasoningLevels,
   type AntigravityDiscoveryOptions,
 } from './antigravity-catalog';
+import {
+  discoverClaudeCatalog,
+  formatClaudeDynamicModelLabel,
+  readClaudeModelPicker,
+  type ClaudeCatalogDiscoveryOptions,
+} from './claude-catalog';
 
 export interface ClaudeModelDiscoveryOptions {
   settingsPath?: string;
   env?: NodeJS.ProcessEnv;
+  /** Dynamic Claude catalog source (`claude -p initialize` + SWR cache). */
+  claude?: ClaudeCatalogDiscoveryOptions;
   /** Codex catalog source; only consulted for codex profiles. */
   codex?: CodexDiscoveryOptions;
   /** Antigravity catalog source; only consulted for antigravity profiles. */
@@ -51,6 +59,7 @@ export function modelCatalogOptions(
   }
   if (profileConfig.agentKind !== 'codex') {
     return {
+      claude: {},
       selectedModel: profileConfig.preferences.model,
       selectedEffort: profileConfig.preferences.reasoningEffort,
     };
@@ -199,9 +208,9 @@ export function discoverClaudeMappedModels(
 
 /**
  * Runtime model catalog for `/config`, Web UI, and run execution.
- * Claude: mapped models from `~/.claude/settings.json` / env first, then the
- * built-in options. Codex: the TUI's local model catalog (`models_cache.json`),
- * falling back to the static list when the cache is unavailable.
+ * Claude: `modelPicker` + dynamic `claude -p initialize` catalog (SWR cache,
+ * invalidated on `settings.json` mtime changes for CC Switch), falling back to
+ * static settings/env mapping and built-in options. Codex: local catalog.
  */
 export function resolveAvailableModels(
   agentKind: AgentKind,
@@ -213,8 +222,26 @@ export function resolveAvailableModels(
   }
   if (agentKind !== 'claude') return supportedModels(agentKind);
 
+  const claudeOpts: ClaudeCatalogDiscoveryOptions | undefined =
+    opts?.claude !== undefined
+      ? {
+          ...opts.claude,
+          ...(opts.settingsPath && !opts.claude.settingsPath ? { settingsPath: opts.settingsPath } : {}),
+          ...(opts.env && !opts.claude.env ? { env: opts.env } : {}),
+        }
+      : undefined;
+  const pickerOpts: ClaudeCatalogDiscoveryOptions = claudeOpts ?? {
+    ...(opts?.settingsPath ? { settingsPath: opts.settingsPath } : {}),
+    ...(opts?.env ? { env: opts.env } : {}),
+  };
+
+  const picker = readClaudeModelPicker(pickerOpts);
+  const dynamic = claudeOpts ? discoverClaudeCatalog(claudeOpts) : { models: [], fromCache: false };
   const builtIn = supportedModels('claude');
-  const { defaultModel, models: discovered } = discoverClaudeMappedModels(opts);
+  const staticDiscovered = discoverClaudeMappedModels(opts);
+
+  const defaultModel =
+    dynamic.fromCache && dynamic.defaultModel ? dynamic.defaultModel : staticDiscovered.defaultModel;
   const defaultOption: ModelOption = {
     value: DEFAULT_MODEL,
     label: defaultModel ? truncateLabel(`跟随默认（${defaultModel}）`) : '跟随默认（不指定）',
@@ -222,23 +249,49 @@ export function resolveAvailableModels(
 
   const seen = new Set<string>([DEFAULT_MODEL]);
   const result: ModelOption[] = [defaultOption];
-  for (const option of discovered) {
-    if (seen.has(option.value)) continue;
-    seen.add(option.value);
-    result.push(option);
+  const push = (value: string, label: string): void => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    result.push({ value, label: truncateLabel(label) });
+  };
+
+  for (const option of picker.options) {
+    push(option.value, option.label);
   }
-  for (const option of builtIn) {
-    if (seen.has(option.value)) continue;
-    seen.add(option.value);
-    result.push(option);
+
+  const replaceAll = picker.replaceBuiltInOptions && picker.options.length > 0;
+  if (!replaceAll) {
+    if (dynamic.fromCache && dynamic.models.length > 0) {
+      for (const entry of dynamic.models) {
+        push(entry.value, formatClaudeDynamicModelLabel(entry));
+      }
+      // Keep any extra models from static settings/env not reported by initialize.
+      for (const option of staticDiscovered.models) {
+        push(option.value, option.label);
+      }
+    } else {
+      for (const option of staticDiscovered.models) {
+        push(option.value, option.label);
+      }
+      for (const option of builtIn) {
+        push(option.value, option.label);
+      }
+    }
+  }
+
+  if (
+    opts?.selectedModel &&
+    opts.selectedModel !== DEFAULT_MODEL &&
+    isSafeModelId(opts.selectedModel)
+  ) {
+    push(opts.selectedModel.trim(), opts.selectedModel.trim());
   }
   return result;
 }
 
 /**
- * Runtime reasoning-effort options for `/config`. Codex unions the levels its
- * TUI-visible models support (annotating partial support); Claude uses the
- * static levels.
+ * Runtime reasoning-effort options for `/config`. Uses dynamically reported
+ * effort levels for Codex, Antigravity, and Claude when available.
  */
 export function resolveReasoningLevels(
   agentKind: AgentKind,
@@ -250,12 +303,40 @@ export function resolveReasoningLevels(
   if (agentKind === 'antigravity') {
     return resolveAntigravityReasoningLevels(opts?.antigravity, opts?.selectedEffort);
   }
+  if (agentKind === 'claude' && opts?.claude !== undefined) {
+    const claudeOpts: ClaudeCatalogDiscoveryOptions = {
+      ...opts.claude,
+      ...(opts.settingsPath && !opts.claude.settingsPath ? { settingsPath: opts.settingsPath } : {}),
+      ...(opts.env && !opts.claude.env ? { env: opts.env } : {}),
+    };
+    const dynamic = discoverClaudeCatalog(claudeOpts);
+    if (dynamic.fromCache && dynamic.models.length > 0) {
+      const supported = new Set<string>();
+      for (const entry of dynamic.models) {
+        for (const lvl of entry.supportedEffortLevels ?? []) supported.add(lvl);
+      }
+      if (supported.size > 0) {
+        const levels: ModelOption[] = [
+          { value: DEFAULT_MODEL, label: '跟随默认（不指定）' },
+          ...REASONING_EFFORT_LEVELS.filter((opt) => opt.value !== DEFAULT_MODEL && supported.has(opt.value)),
+        ];
+        if (
+          opts.selectedEffort &&
+          opts.selectedEffort !== DEFAULT_MODEL &&
+          !levels.some((opt) => opt.value === opts.selectedEffort)
+        ) {
+          levels.push({ value: opts.selectedEffort, label: opts.selectedEffort });
+        }
+        return levels;
+      }
+    }
+  }
   return REASONING_EFFORT_LEVELS;
 }
 
 /**
- * Drop a Codex/Antigravity effort the selected model does not support. Shared
- * run/bot code calls this facade so it never imports agent internals directly.
+ * Drop an effort level the selected model does not support. Shared run/bot
+ * code calls this facade so it never imports agent internals directly.
  */
 export function resolveEffortForModel(
   agentKind: AgentKind,
@@ -268,6 +349,24 @@ export function resolveEffortForModel(
   }
   if (agentKind === 'antigravity') {
     return resolveAntigravityEffortForModel(opts?.antigravity, model, effort);
+  }
+  if (agentKind === 'claude' && effort && model && opts?.claude !== undefined) {
+    const claudeOpts: ClaudeCatalogDiscoveryOptions = {
+      ...opts.claude,
+      ...(opts.settingsPath && !opts.claude.settingsPath ? { settingsPath: opts.settingsPath } : {}),
+      ...(opts.env && !opts.claude.env ? { env: opts.env } : {}),
+    };
+    const dynamic = discoverClaudeCatalog(claudeOpts);
+    if (dynamic.fromCache && dynamic.models.length > 0) {
+      const matched = dynamic.models.find((entry) => entry.value === model);
+      if (
+        matched?.supportedEffortLevels &&
+        matched.supportedEffortLevels.length > 0 &&
+        !matched.supportedEffortLevels.includes(effort)
+      ) {
+        return undefined;
+      }
+    }
   }
   return effort;
 }

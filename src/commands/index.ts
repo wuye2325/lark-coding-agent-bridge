@@ -5,6 +5,7 @@ import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { capabilityForProfile } from '../agent/capability';
 import { warmAntigravityCatalog } from '../agent/antigravity-catalog';
+import { warmClaudeCatalog } from '../agent/claude-catalog';
 import {
   DEFAULT_MODEL,
   normalizeModelSelection,
@@ -2035,6 +2036,21 @@ function warmAntigravityCatalogBounded(
   ]);
 }
 
+function warmClaudeCatalogBounded(
+  opts: Parameters<typeof warmClaudeCatalog>[0],
+): Promise<void> {
+  if (process.env.VITEST === 'true' && !opts?.binaryPath && !opts?.cachePath) {
+    return Promise.resolve();
+  }
+  return Promise.race([
+    warmClaudeCatalog(opts).then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2500);
+      timer.unref?.();
+    }),
+  ]);
+}
+
 async function showConfigForm(ctx: CommandContext): Promise<void> {
   await Promise.all([
     ctx.controls.refreshOwner(ctx.channel).catch(() => {}),
@@ -2059,6 +2075,8 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
   );
   if (agentKind === 'antigravity') {
     await warmAntigravityCatalogBounded(catalogOptions.antigravity);
+  } else if (agentKind === 'claude') {
+    await warmClaudeCatalogBounded(catalogOptions.claude);
   }
   const models = resolveAvailableModels(agentKind, catalogOptions);
   const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
@@ -2148,6 +2166,8 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   );
   if (agentKind === 'antigravity') {
     await warmAntigravityCatalogBounded(catalogOptions.antigravity);
+  } else if (agentKind === 'claude') {
+    await warmClaudeCatalogBounded(catalogOptions.claude);
   }
   const models = resolveAvailableModels(agentKind, catalogOptions);
   const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);

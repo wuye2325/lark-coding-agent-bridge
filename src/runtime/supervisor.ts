@@ -5,6 +5,7 @@ import type { AppPaths } from '../config/app-paths';
 import { isComplete, type AppConfig } from '../config/schema';
 import type { AgentKind, ProfileConfig } from '../config/profile-schema';
 import type { AgentAdapter } from '../agent/types';
+import { warmClaudeCatalog } from '../agent/claude-catalog';
 import { log } from '../core/logger';
 import { refreshOwnerControls } from '../policy/owner';
 import { SessionStore } from '../session/store';
@@ -337,6 +338,9 @@ export class Supervisor {
     if (this.opts.runPreflight !== false) {
       const availability = await checkRuntimeAgentAvailability(agent);
       if (!availability.ok) throw availability.error;
+      if (profileConfig.agentKind === 'claude') {
+        void warmClaudeCatalog({}).catch(() => undefined);
+      }
     }
 
     const sessions = new SessionStore(appPaths.sessionsFile);
