@@ -1,114 +1,116 @@
 # Antigravity CLI（agy）一等公民接入计划
 
-> 状态：设计共识与实施计划已落盘（暂未修改源码）。架构取舍见 `docs/adr/0001-antigravity-cli-adapter.md`。
+> 状态：经 `agy 1.6.4` 真机实测确认后修订完成（暂未修改源码）。架构取舍见 `docs/adr/0001-antigravity-cli-adapter.md`，对应主需求 `#19`，Phase 2 延伸项见 `#28`。
 
 ## Context
 
-`lark-coding-agent-bridge` 当前在 `src/` 与 `web/` 中以 `'claude' | 'codex'` 二元建模。经实测验证，Antigravity CLI（`agy`）已原生具备与现有桥接架构高度契合的 headless 能力：
+`lark-coding-agent-bridge` 当前在 `src/` 与 `web/` 中以 `'claude' | 'codex'` 二元建模，且已在 ADR 0002 中将 Codex 全量切换为 per-run stdio JSON-RPC（`codex app-server`）。经 `agy 1.6.4` 真机实测验证，Antigravity CLI 的原生 ACP 服务（`agy acp`，stdio JSON-RPC 2.0）与现有桥接架构高度契合：
 
-- **双向流式 NDJSON**：`agy --input-format stream-json --output-format stream-json` 从 stdin 读取 `{"event":"user","message":{"content":"..."}}` 并在关闭 stdin 后完成单轮输出，规避命令行参数转义与长度上限；stdout 按行输出 `init`、`step_update`（`agent_response` 增量 `text_delta`、`tool` 的 `ACTIVE`/`DONE` 及 `tool_info`、`subagent_info`）与终态 `result`（`status`、`response`、`error`、`usage`）。
-- **会话恢复与预检**：续聊传 `--conversation <id>`，本地会话数据库位于 `~/.gemini/antigravity-cli/conversations/<id>.db`；登录态可通过 `agy login --status` 校验。
-- **权限与模型**：支持 `--mode (plan|accept-edits|auto)`、`--sandbox`、`--dangerously-skip-permissions` 与不落盘的 `--settings '{...}'`；`--model gemini-pro-orchestrator-neon` 搭配 `--settings '{"orchestrator":{"planner":"gemini-4-neon-high","executor":"gemini-4-neon-low"}}'` 可在单次运行中精确覆写 Orchestrator 规划/执行模型而不修改本机 `settings.json`。
+- **统一 stdio JSON-RPC 协议**：`agy acp` 通过 `initialize` → `session/new|resume` → `session/set_mode` / `session/set_config_option` → `session/prompt` 驱动单轮对话；原生支持运行中再次 `session/prompt` 实时插话（steer）与 `session/cancel` 停止；关闭 stdin 后约 600ms 干净退出（`code=0`）。
+- **原生系统提示与思考原文**：`initialize` 宣告 `agentCapabilities._meta.antigravity.systemPrompt.append === true`，首轮 `session/new` 与跨进程 `session/resume` 均生效；流式通知原生推送 `agent_thought_chunk`（thinking 原文）、`agent_message_chunk`、`tool_call` / `tool_call_update` 与 `usage_update`（`used`、`size`、`turnUsage`）。
+- **原生双下拉模型与思考程度**：`agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）返回账号实际可用的全部 `<id>\t<label>` 条目，按模型族折叠后与 ACP `configOptions` 的 `model`（如 `gemini-4-neon`、`gemini-pro-orchestrator-neon`、`claude-opus-5-5`）和 `thought_level`（`low`/`medium`/`high`/`xhigh`，Orchestrator 无档位）100% 一一对应。
+- **原生多模态与权限映射**：`promptCapabilities` 原生支持 `image`、`audio`、`embeddedContext`；权限三档对应 `full`（`--dangerously-skip-permissions`）、`workspace`（`--sandbox` + `mode: "accept-edits"`）、`read-only`（`mode: "plan"`）。
 
-与 Claude / Codex 相比需显式适配的差异：
-1. 无原生 `--append-system-prompt` 参数，需走 `stdin-prefix`。
-2. `stream-json` 不返回 thinking 原文，仅返回 `usage.thinking_tokens`。
-3. `--input-format stream-json` 仅允许 `text` block，图片需以本地路径交给 `view_file`。
-4. 工具名体系不同于 Claude（如 `write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit`、`view_file`、`run_command`），需兼容工具渲染与**结果卡片**的**写入文件清单**。
+借鉴 `yetone/alma` 生产实践并经实测确认的关键避坑点：
+1. **二进制探测防撞 IDE shim**：排除 `PATH` 上 Antigravity IDE 同名 `agy` bash 启动脚本（含 `ELECTRON_RUN_AS_NODE` 或 `\bcli\.js\b`），仅接受原生可执行文件（Mach-O / ELF / PE `MZ`）或 `exec <abs-native-binary>` 的 Homebrew cask wrapper。
+2. **探针禁自动更新**：`agy --version`、`agy login --status`、`agy models` 等探针调用一律注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，避免 Windows 弹出自动更新控制台窗口。
+3. **多数据目录发现**：`hasSession(sessionId)` 依次检查 `ANTIGRAVITY_APP_DATA_DIR`、`JETSKI_APP_DATA_DIR`、`${ANTIGRAVITY_GEMINI_DIR:-~/.gemini}/antigravity-cli` 下的 `conversations/<sessionId>.db`。
+4. **失效会话错误识别**：实测 `agy 1.6.4` 对不存在的会话执行 `session/resume` 返回 `-32603`（`Failed to read session <id>...`），需同时兼容 `-32002`（`Session not found`）与 `-32603` + `Failed to read session`，并严格排除 `-32000`（未登录）和网络/传输异常。
+5. **系统提示防重复堆叠**：`agy` 在会话内保留每次 append 的系统提示，首轮 `session/new` 写入完整系统提示，`session/resume` 仅在提示内容变更（记录指纹/状态）时再次携带 `_meta.antigravity.systemPrompt.append`。
+6. **子代理派发语义**：`invoke_subagent` 约 10ms 即报告 launch 完成，**CoT 过程消息**将其展示为派发事件而非子代理已完成（子代理磁盘 transcript 增量追踪留在 `#28`）。
 
 ## Approach
 
-### 1. 新增 Antigravity 适配器与流式协议翻译 — `src/agent/antigravity/`、`src/agent/index.ts`
+### 1. 新增 Antigravity ACP 适配器与协议翻译 — `src/agent/antigravity/`、`src/agent/index.ts`
 
-- 新增 `src/agent/antigravity/argv.ts`：
-  - 构造 `agy` 启动参数：`--input-format stream-json --output-format stream-json`，按 `AccessMode` 映射权限（`read-only` → `--mode plan`；`workspace` → `--mode accept-edits --sandbox`；`full` → `--dangerously-skip-permissions`），按需附加 `--conversation <sessionId>`、`--model <slug>`、`--settings <json>`。
-- 新增 `src/agent/antigravity/stream-json.ts`：
-  - 将 `init` 翻译为 `system`（携带 `sessionId = conversation_id`、`cwd`、`model`）。
-  - 将 `step_update(agent_response)` 的 `text_delta` 翻译为 `text`。
-  - 将 `step_update(tool)` 的 `ACTIVE` 翻译为 `tool_use`、`DONE` 翻译为 `tool_result`（读取 `tool_info.parameters` / `output` / `error`），并透传 `subagent_info` 摘要。
-  - 将 `result` 翻译为 `final_text`、`usage`（`thinking_tokens` → `reasoningOutputTokens`、`cache_read_tokens` → `cachedInputTokens`）以及 `done` / `error`。
+- 新增 `src/agent/antigravity/binary.ts`：
+  - 实现 `resolveAntigravityBinary()`：按 `LARK_CHANNEL_ANTIGRAVITY_BIN` / `AGY_BIN` → 配置的 `binaryPath` → 官方默认路径 → `PATH` 扫描（魔数检查 + 排除含 `ELECTRON_RUN_AS_NODE|\bcli\.js\b` 的 IDE shim + 解析 Homebrew `exec` wrapper）。
+  - 实现 `resolveAntigravityDataDirs()`：支持 `ANTIGRAVITY_APP_DATA_DIR`、`JETSKI_APP_DATA_DIR`、`ANTIGRAVITY_GEMINI_DIR` 与 `~/.gemini/antigravity-cli`。
+- 新增 `src/agent/antigravity/acp-protocol.ts`：
+  - 将 ACP `session/update` 翻译为 `AgentEvent`：
+    - `agent_message_chunk` → `text`
+    - `agent_thought_chunk` → `thinking`
+    - `tool_call` / `tool_call_update` → `tool_use` / `tool_result`（兼容 `write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit` 等提取**写入文件清单**；识别 `invoke_subagent` 派发语义）
+    - `usage_update` / `session/prompt` 返回 `usage` → `usage`（`inputTokens`、`outputTokens`、`cachedReadTokens` → `cachedInputTokens`、`thoughtTokens` → `reasoningOutputTokens`）
+  - 识别缺失会话错误（`-32002` / `Session not found` / `-32603` + `/Failed to read session/i`）与未登录错误（`-32000` / `Authentication required`）。
+- 新增 `src/agent/antigravity/acp-run.ts`：
+  - 参照 `src/agent/codex/app-server.ts` 实现 per-run `AntigravityAcpRun`（实现 `AgentRun`，含 `steer()`、`stop()`、`destroy()`、`waitForExit()`）：
+    - 按 `AccessMode` 构造 `agy acp` 启动参数（`full` 加 `--dangerously-skip-permissions`、`workspace` 加 `--sandbox`、`read-only` 不加跳过标志）。
+    - 握手序列：`initialize` → `session/new` 或 `session/resume`（携带 `_meta.antigravity.systemPrompt.append`）→ 按需 `session/set_mode`（`workspace` → `accept-edits`，`read-only` → `plan`）→ 校验目标模型/档位在 `configOptions` 中可用后再调用 `session/set_config_option("model", ...)` 与 `session/set_config_option("thought_level", ...)`（若目标模型不在账号 `configOptions.model` 内，记录告警并跳过下发、回退本机默认）→ `session/prompt`（支持文本与图片内联或路径回退）。
+    - 处理服务端回调 `session/request_permission`：非 `full` 模式下返回结构化拒绝/取消响应，不返回 `-32601`。
+    - `steer(prompt, opts)`：在活跃 turn 上再次发送 `session/prompt` 实时插话；`stop()`：先发 `session/cancel` 通知，宽限期后关闭 stdin / 强杀兜底。
 - 新增 `src/agent/antigravity/adapter.ts`：
   - 实现 `AgentAdapter`（`id = 'antigravity'`，`displayName = 'Antigravity CLI'`）。
-  - `checkAvailability()`：先校验 `agy --version`，再执行 `agy login --status` 检查登录态，未登录时返回明确诊断。
-  - `hasSession(sessionId)`：检查 `~/.gemini/antigravity-cli/conversations/${sessionId}.db` 是否存在。
-  - `run(opts)`：注入 `buildLarkChannelEnv(...)`，向 stdin 写入 `{"event":"user","message":{"content": prefixBridgeSystemPrompt(opts.prompt, this.botIdentity)}}\n` 后关闭 stdin；实现与 Claude/Codex 一致的 `stop()` / `destroy()` / `waitForExit()`。
+  - `checkAvailability()`：探针注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，校验 `agy --version` 与 `agy login --status`。
+  - `hasSession(sessionId)`：跨 `resolveAntigravityDataDirs()` 检查 `conversations/${sessionId}.db`。
 - 在 `src/agent/index.ts` 导出 `AntigravityAdapter`。
 
-### 2. 模型目录、权限、能力声明与系统提示 — `src/agent/`、`src/config/permissions.ts`
+### 2. 动态模型目录与思考程度折叠 — `src/agent/antigravity-catalog.ts`、`src/agent/models.ts`、`src/agent/claude-models.ts`
 
-- `src/agent/models.ts`：
-  - 新增 6 项精简静态清单 `ANTIGRAVITY_MODELS`：
-    1. `default` → `跟随默认（沿用本机 agy settings.json）`
-    2. `orchestrator-neon-high-low` → `Orchestrator（规划 Neon High + 执行 Neon Low）`
-    3. `gemini-4-neon-high` → `Gemini 4 Neon (High)`
-    4. `gemini-4-neon-medium` → `Gemini 4 Neon (Medium)`
-    5. `gemini-4-carbon-high` → `Gemini 4 Carbon (High)`
-    6. `gemini-4-hydrogen-high` → `Gemini 4 Hydrogen (High)`
-  - 新增解析辅助函数，将 `orchestrator-neon-high-low` 解析为 `{ model: 'gemini-pro-orchestrator-neon', settings: { orchestrator: { planner: 'gemini-4-neon-high', executor: 'gemini-4-neon-low' } } }`，其余非默认项直接传 `--model <slug>`。
-  - `normalizeReasoningEffort` / `resolveReasoningEffort` 对 `'antigravity'` 保持返回默认/`undefined`。
-- `src/agent/capability.ts`：新增 `antigravityCapability`（`agentId: 'antigravity'`、`sessionKind: 'antigravity-conversation'`、`promptInjection: 'stdin-prefix'`、`supportsNativeHistory: false`）。
-- `src/agent/preflight.ts`：扩展 `LocalAgentId` 支持 `'antigravity'` 及登录态诊断码。
-- `src/agent/bridge-system-prompt.ts`：更新「命令和技能」文案，使非 Claude 通道说明覆盖 Codex 与 Antigravity。
+- 新增 `src/agent/antigravity-catalog.ts`（参照 `src/agent/codex-catalog.ts`）：
+  - 执行 `agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`），解析 `id\tlabel` 行，按后缀 `-none/-low/-medium/-high/-xhigh/-max` 或标签 `(High)` 折叠为模型族 `{ slug: baseId, label, efforts }`（如 `gemini-4-neon` + `['low','medium','high','xhigh']`；`gemini-pro-orchestrator-neon` + `[]`）。
+  - 维护内存 + 磁盘 stale-while-revalidate 缓存（5 分钟 TTL，失败保留上次成功结果，冷启动非阻塞预热，离线回退精简静态兜底清单）。
+  - 提供 `resolveAntigravityModels()`、`resolveAntigravityReasoningLevels()`、`resolveAntigravityEffortForModel()`（模型无 effort 档位如 Orchestrator 时返回 `undefined`，运行时不下发 `thought_level`）。
+- 更新 `src/agent/claude-models.ts` 与 `src/agent/models.ts`：
+  - 将 `'antigravity'` 接入统一的 `resolveAvailableModels` / `resolveReasoningLevels` / `resolveEffortForModel` 分发链路，并保留已存 `selectedModel` / `selectedEffort`。
+- `src/agent/capability.ts`：新增 `antigravityCapability`（`agentId: 'antigravity'`、`sessionKind: 'antigravity-conversation'`、`promptInjection: 'append-system-prompt'`、`supportsNativeHistory: false`）。
+- `src/agent/preflight.ts`、`src/agent/bridge-system-prompt.ts`：扩展 `LocalAgentId` 支持 `'antigravity'` 及登录态诊断，更新系统提示中的三类 Agent 约定说明。
 
 ### 3. Profile Schema、会话目录与运行时接线 — `src/config/`、`src/session/`、`src/bot/`、`src/runtime/`
 
 - `src/config/profile-schema.ts`、`src/config/profile-store.ts`：
-  - 扩展 `AgentKind = 'claude' | 'codex' | 'antigravity'`。
-  - 新增可选配置块 `antigravity?: { binaryPath?: string }`。
-  - 新建 `antigravity` profile 且未显式指定 `preferences.model` 时，默认设为 `'orchestrator-neon-high-low'`。
+  - 扩展 `AgentKind = 'claude' | 'codex' | 'antigravity'`，新增可选配置块 `antigravity?: { binaryPath?: string }`。
+  - 新建 `antigravity` profile 且未显式指定 `preferences.model` 时，默认设为 `'gemini-pro-orchestrator-neon'`（`Orchestrator (Neon)`），`reasoningEffort` 默认为**跟随默认**（`default`）；账号目录不含该模型时在解析/运行侧自动回退**跟随默认**。
 - `src/session/catalog.ts`、`src/bot/session-catalog-identity.ts`、`src/bot/run-flow.ts`：
-  - 支持 `agentId: 'antigravity'` 的会话存取（复用 `sessionId` 字段承载 `conversation_id`），在续聊前调用 `hasSession` 预检。
+  - 支持 `agentId: 'antigravity'` 会话存取与 `hasSession` 预检，并记录已应用系统提示指纹以支持 `session/resume` 仅变更重发。
 - `src/bot/channel.ts`、`src/runtime/agent-runtime.ts`、`src/runtime/profile-discovery.ts`、`src/runtime/profile-runtime.ts`、`src/runtime/run-executor.ts`、`src/runtime/supervisor.ts`：
-  - 在 `createRuntimeAgent` 创建 `AntigravityAdapter`。
-  - 保持斜杠命令直通仅限 `agentKind === 'claude'`；图片附件走 `<user_input>.attachments` 路径模式。
+  - 在 `createRuntimeAgent` 创建 `AntigravityAdapter`，并将实时插话（steer）开关与事件流接入。
+  - 斜杠命令直通保持仅限 `agentKind === 'claude'`。
 
-### 4. 卡片渲染、工具识别与 `/config` 表单 — `src/card/`、`src/commands/`
+### 4. 卡片渲染、工具识别与 `/config` 双下拉 — `src/card/`、`src/commands/`
 
 - `src/card/run-renderer.ts`、`src/card/tool-render.ts`：
-  - 识别 `agy` 工具名（`write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit`、`view_file`、`run_command`、`grep_search`、`find_by_name`、`list_dir`），确保**CoT 过程消息**的工具摘要与**结果卡片**的**写入文件清单**正常显示。
+  - 识别 `agy` 工具名（`write_to_file`、`replace_file_content`、`multi_replace_file_content`、`sed_file`、`notebook_edit`、`view_file`、`run_command`、`grep_search`、`find_by_name`、`list_dir`、`invoke_subagent`），确保 **CoT 过程消息**工具/思考摘要与**结果卡片**的**写入文件清单**正确展示。
 - `src/card/config-card.ts`、`src/commands/index.ts`：
-  - 为 `antigravity` 展示单「模型」下拉框并隐藏独立的「思考程度」下拉框。
+  - 为 `antigravity` 复用 Codex 同款动态「模型 + **思考程度（reasoning effort）**」双下拉联动（选中不支持 effort 的模型如 Orchestrator 时，提示或忽略 effort 参数）。
 
 ### 5. CLI 与 Web 控制台 — `src/cli/`、`src/ui/`、`web/`
 
 - `src/cli/agent-detection.ts`、`src/cli/profile-bootstrap.ts`、`src/cli/commands/`：
-  - 支持探测 `agy`（优先 `LARK_CHANNEL_ANTIGRAVITY_BIN`，其次 PATH 与 `~/.local/bin/agy`），`onboard` 时将解析后的绝对路径写入 `antigravity.binaryPath` 以兼容 `launchd`/守护进程精简 `PATH`。
+  - 复用 `resolveAntigravityBinary()` 探测真实 CLI 路径（过滤 IDE shim），`onboard` 将绝对路径写入 `antigravity.binaryPath` 以兼容 `launchd`/守护进程精简 `PATH`。
 - `src/ui/api.ts`、`src/ui/fleet.ts`、`src/ui/onboard.ts`、`web/src/lib/types.ts`、`web/src/views/OnboardWizard.tsx`、`web/src/views/ProfileDetail.tsx`、`web/src/views/ProfilesView.tsx`：
-  - 全量支持 `antigravity` profile 创建、状态展示与模型选择。
+  - 全量支持 `antigravity` profile 创建、状态展示与动态模型/思考程度切换。
 
 ### 6. 测试与文档 — `tests/`、`README.md`、`README.zh.md`
 
-- 单元测试：`argv` 参数与权限映射、`stream-json` 事件翻译（文本/工具/子代理/错误/usage）、`models.ts` 预设解析、`profile-schema` 默认模型、`run-renderer` 识别 `agy` 写入工具。
-- 进程测试：`tests/process/antigravity-adapter.test.ts`（mock `agy` 二进制验证 NDJSON stdin/stdout、续聊、停止宽限、`hasSession`、未登录诊断）。
+- 单元测试：IDE shim 过滤与 Homebrew wrapper 解析、`AgyDataDirs`、`agy models` 按模型族折叠与缓存降级、默认模型 `gemini-pro-orchestrator-neon` 不可用时的安全回退、ACP 协议翻译（`agent_thought_chunk` / `agent_message_chunk` / `tool_call` / `usage_update` / `-32002` & `-32603` 缺失会话 / `-32000` 未登录）、`run-renderer` 识别 `agy` 写入工具。
+- 进程测试：`tests/process/antigravity-adapter.test.ts`（mock `agy acp` JSON-RPC 服务端验证 `initialize`、`_meta.antigravity.systemPrompt.append`、`session/new|resume`、`session/set_mode`、`session/set_config_option`、`steer`、`session/cancel`、失效会话自动恢复、`session/request_permission` 非 `full` 拒绝、探针 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）。
 - 更新 `README.md` / `README.zh.md` 补充 Antigravity CLI 接入说明。
 
 ## Key Files
 
 | File | Change | Notes |
-|------|--------|-------|
-| `docs/adr/0001-antigravity-cli-adapter.md` | add | 已落盘：架构取舍 ADR |
+| --- | --- | --- |
+| `docs/adr/0001-antigravity-cli-adapter.md` | update | 已修订：per-run `agy acp` + 动态模型族双下拉 |
+| `src/agent/antigravity/binary.ts` | add | 二进制探测（过滤 IDE shim）与多数据目录解析 |
+| `src/agent/antigravity/acp-protocol.ts` | add | ACP `session/update` 事件与错误码翻译 |
+| `src/agent/antigravity/acp-run.ts` | add | per-run `agy acp` JSON-RPC 客户端（含 `steer` / `cancel`） |
 | `src/agent/antigravity/adapter.ts` | add | `AntigravityAdapter` 主实现 |
-| `src/agent/antigravity/argv.ts` | add | CLI 参数、权限与 `--settings` 构造 |
-| `src/agent/antigravity/stream-json.ts` | add | NDJSON 事件翻译器 |
-| `src/agent/models.ts` | modify | 6 项精简静态清单与 Orchestrator 预设解析 |
-| `src/agent/capability.ts` | modify | 新增 `antigravityCapability` |
-| `src/agent/preflight.ts` | modify | 扩展 `LocalAgentId` 与登录态检查 |
+| `src/agent/antigravity-catalog.ts` | add | `agy models` 动态探测、模型族折叠与磁盘缓存 |
+| `src/agent/models.ts`、`src/agent/claude-models.ts` | modify | 接入 `'antigravity'` 模型与思考程度分发 |
+| `src/agent/capability.ts`、`src/agent/preflight.ts` | modify | `antigravityCapability` 与登录态检查 |
 | `src/agent/bridge-system-prompt.ts` | modify | 补充 Antigravity 运行约定文案 |
-| `src/config/profile-schema.ts` | modify | 扩展 `AgentKind`、`antigravity` 配置块与默认模型 |
-| `src/runtime/agent-runtime.ts` | modify | `createRuntimeAgent` 接入 `AntigravityAdapter` |
-| `src/bot/run-flow.ts` | modify | `antigravity` 会话恢复与 `hasSession` |
-| `src/card/run-renderer.ts` | modify | **写入文件清单**兼容 `agy` 写入工具名 |
-| `src/card/tool-render.ts` | modify | 工具展示兼容 `agy` 工具名 |
-| `src/card/config-card.ts` | modify | `/config` 单模型下拉框、隐藏 effort |
-| `src/cli/agent-detection.ts` | modify | 探测 `agy` 与 `LARK_CHANNEL_ANTIGRAVITY_BIN` |
-| `web/src/views/OnboardWizard.tsx` | modify | Web 向导支持创建 `antigravity` profile |
-| `web/src/views/ProfileDetail.tsx` | modify | Web 详情页支持展示与切换模型 |
-| `tests/process/antigravity-adapter.test.ts` | add | 适配器进程级回归测试 |
+| `src/config/profile-schema.ts` | modify | 扩展 `AgentKind`、`antigravity` 配置块与默认模型 `gemini-pro-orchestrator-neon` |
+| `src/runtime/agent-runtime.ts`、`src/bot/run-flow.ts` | modify | 接入适配器、会话恢复与系统提示变更判定 |
+| `src/card/run-renderer.ts`、`src/card/tool-render.ts`、`src/card/config-card.ts` | modify | 工具/写入清单/thinking 渲染与双下拉联动 |
+| `src/cli/agent-detection.ts` | modify | 探测真实 `agy` 二进制并跳过 IDE shim |
+| `web/src/views/OnboardWizard.tsx`、`ProfileDetail.tsx` | modify | Web 向导与详情页支持 `antigravity` |
+| `tests/process/antigravity-adapter.test.ts` | add | ACP 进程级回归测试 |
 
 ## Verification
 
 1. `pnpm typecheck`
 2. `pnpm build`
-3. `pnpm test`（覆盖 unit / process / integration）
-4. 真实 `agy` CLI 冒烟验证：验证 `Orchestrator（规划 Neon High + 执行 Neon Low）`、`--conversation` 续聊、`agy login --status` 预检，以及工具调用与 `usage` 统计。
-5. 飞书端真机验收：分别检查运行中的 **CoT 过程消息**、终态**结果卡片**（含**写入文件清单**与用量）、图片附件读取以及 `/config` 模型切换效果。
+3. `pnpm test`（unit / process / integration 全量通过）
+4. 真实 `agy 1.6.4+` 冒烟验证：验证 `agy models` 动态折叠、`agy acp` 首轮与跨进程 `session/resume`、`_meta.antigravity.systemPrompt.append`、`agent_thought_chunk`、`session/set_config_option`（含 `gemini-pro-orchestrator-neon`）、实时插话 steer、以及缺失会话自动恢复。
+5. 飞书端真机验收：分别检查运行中的 **CoT 过程消息**（含思考过程与工具调用）、终态**结果卡片**（含**写入文件清单**与用量）、图片附件、以及 `/config` 动态模型 + 思考程度双下拉切换效果。

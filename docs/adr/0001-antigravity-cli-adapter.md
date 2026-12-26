@@ -4,19 +4,20 @@ status: accepted
 
 # Antigravity CLI 接入协议与运行时取舍
 
-`lark-coding-agent-bridge` 将 Antigravity CLI（`agy`）作为一等公民 `AgentKind`（`'antigravity'`）接入。每次**单轮运行**启动一个短生命周期 `agy --input-format stream-json --output-format stream-json` 子进程，通过 stdin 写入一条 NDJSON `user` 消息并关闭 stdin，续聊通过 `--conversation <id>` 恢复；系统提示对齐 Codex 采用每轮 `stdin-prefix` 注入 `BRIDGE_SYSTEM_PROMPT` 且不透传未识别的斜杠命令；权限三档固定映射为 `read-only` → `--mode plan`、`workspace` → `--mode accept-edits --sandbox`、`full` → `--dangerously-skip-permissions`；模型选择提供 6 项精简静态单下拉清单（隐藏独立 `reasoningEffort`），新建 profile 默认选中 `Orchestrator（规划 Neon High + 执行 Neon Low）`，通过不落盘的 `--settings '{"orchestrator":{"planner":"gemini-4-neon-high","executor":"gemini-4-neon-low"}}'` 与 `--model gemini-pro-orchestrator-neon` 组合下发。
+`lark-coding-agent-bridge` 将 Antigravity CLI（`agy`）作为一等公民 `AgentKind`（`'antigravity'`）接入。经 `agy 1.6.4` 真机实测确认，每次**单轮运行**启动一个短生命周期 `agy acp`（stdio JSON-RPC 2.0）子进程，与 Codex（见 ADR 0002）统一传输范式：通过 `initialize` → `session/new|resume` → `session/set_mode` / `session/set_config_option` → `session/prompt` 驱动对话，以原生 `_meta.antigravity.systemPrompt.append` 注入系统提示（不走 `stdin-prefix`），以运行中再次 `session/prompt` 支持实时插话（steer），以 `session/cancel` 支持停止，并接入 `agent_thought_chunk`（thinking 原文）与 `usage_update`（含 `thoughtTokens`、`used`、`size`）；权限三档固定映射为 `read-only` → `session/set_mode("plan")`、`workspace` → `--sandbox` + `session/set_mode("accept-edits")`、`full` → `--dangerously-skip-permissions`；**模型目录（model catalog）**通过 `agy models`（注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` + 磁盘 stale-while-revalidate 缓存）动态探测，并按模型族折叠为「模型（`base ID`，含**跟随默认**）+ **思考程度（reasoning effort）**」双下拉框，与 ACP `configOptions`（`model` + `thought_level`）一一对应；新建 `antigravity` profile 默认模型设为原生 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`），思考程度为**跟随默认**，当账号目录不含该模型时自动回退**跟随默认**。
 
 ## Considered Options
 
-- **常驻会话进程池（复用 `--input-format stream-json` 长连接）**：虽可省去每轮约 2–3 秒进程冷启动，但需要引入与现有 `AgentAdapter` 正交的进程池生命周期、空闲回收及 `cwd`/模型/权限变更重建状态机，首期复杂度与收益不成正比。
-- **使用 `agy acp`（JSON-RPC stdio server）**：协议栈复杂度显著高于 NDJSON，且当前 Claude / Codex 适配器均未采用 ACP，无法复用既有流式翻译与进程管理模式。
-- **单条斜杠命令跳过 `BRIDGE_SYSTEM_PROMPT` 直通展开**：`agy` 无原生 `--append-system-prompt` 参数；若省略 `stdin-prefix` 以保住首字节 `/`，该轮将丢失 `bridge_context`、交互卡片回调与**终态快捷动作**约定，导致行为割裂。
-- **`workspace` 权限档映射到 `--mode auto --sandbox`**：官方文档明确 `auto` 模式不支持 Business/Enterprise 账号且依赖本地沙箱可用，跨账号行为不一致。
-- **动态拉取 `agy models`（20+ 项）或拆分为「模型 + 思考程度」双下拉框**：`agy` 在带档位 slug 与 `--effort` 同时传入时会直接报错冲突，不同模型支持的 effort 档位不统一，且全量列表会让 `/config` 卡片冗长。
+- **采用 `agy --input-format stream-json --output-format stream-json` 短进程**：原首期方案虽可通过 `--settings` 覆写 Orchestrator 子模型，但不输出 thinking 原文、不支持运行中实时插话（steer）、仅接受 `text` block（图片只能走路径回退），且无原生系统提示通道，每轮需通过 `stdin-prefix` 重复拼接约 5 KB 系统提示（且实测存在被 `agy` 当作引用回答的风险）。经 `agy 1.6.4` 真机验证，`agy acp` 冷启动耗时与退出清理同量级，综合能力显著占优。
+- **常驻 `agy acp` 进程池（单进程多会话复用）**：虽可省去每轮约 3.5 秒 language server 启动开销，但需引入与现有 `AgentAdapter` 正交的守护进程生命周期、断线重连、多会话通知路由及每轮 `callbackToken` 环境变量隔离状态机，首期复杂度与收益不成正比（同 ADR 0002 取舍）。
+- **静态 6 项单下拉模型清单 + 写死 `--settings` Orchestrator 预设**：与 `GLOSSARY.md` 对**模型目录（model catalog）**的定义相悖，容易随新模型发布过时，且不同套餐（Free/Plus vs Pro/Ultra/Enterprise）可用模型不一致；按模型族折叠 `agy models` 既保持列表精简（约 8 项），又与 ACP `configOptions` 精确对齐。
+- **`workspace` 权限档映射到 `mode: "auto"` + `--sandbox`**：官方文档明确 `auto` 模式受账号类型与本机沙箱可用性限制，跨账号行为不一致，继续选用 `accept-edits` + `--sandbox`。
 
 ## Consequences
 
-- 每次**单轮运行**需承担一次 `agy` 进程启动开销，并在每轮 user message 前重复拼接约 5 KB 的 `BRIDGE_SYSTEM_PROMPT`，直到 `agy` 原生提供系统提示追加参数。
-- `agy` 的 `stream-json` 不输出 thinking 原文（仅在 `usage` 中返回 `thinking_tokens`），因此 **CoT 过程消息**仅展示工具调用、子代理与阶段文本，不伪造推理文本。
-- `--input-format stream-json` 仅接受 `text` block，图片附件沿用 Claude 模式通过 `<user_input>.attachments` 传递本地绝对路径，由 `agy` 调用 `view_file` 读取。
-- 认证态与会话存储直接复用本机 `~/.gemini/antigravity-cli/`，不做类似 `CODEX_HOME` 的 per-profile home 隔离。
+- `agy acp` 不支持 `--settings` 启动参数，不再在 Bridge 侧写死覆写 Orchestrator 的 planner/executor 组合；新建 profile 默认选中原生 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`），其 planner/executor 遵循用户本机 `agy` 配置，且因 Orchestrator 不支持独立思考档位，运行时不向其下发 `thought_level`；若当前账号动态目录不含该模型，则回退为**跟随默认**（不下发 `model` 覆写并记录告警），避免非付费账号开箱即报错。
+- `agy` 会把每次 `_meta.antigravity.systemPrompt.append` 保留在会话历史中：首轮 `session/new` 注入 `BRIDGE_SYSTEM_PROMPT`，续聊 `session/resume` 仅在系统提示或动态附加指令有变更时再附带 `_meta.antigravity.systemPrompt.append`，避免多轮重复堆叠。
+- 实测 `agy 1.6.4` 对不存在的 `sessionId` 执行 `session/resume` 时返回 `-32603`（`Failed to read session <id>...`）而非文档所述的 `-32002`（`Session not found`），适配器必须同时识别两类错误码/文案并结合磁盘 `<sessionId>.db` 预检触发 `missingSessionId` 自动恢复，同时将 `-32000`（未登录）与网络传输错误严格排除。
+- 非 `full` 模式下若 `agy acp` 发出 `session/request_permission`，在尚未接入远程审批卡前由客户端按权限策略返回结构化拒绝/取消响应，不返回 `-32601` 导致异常中断。
+- 二进制探测必须按文件头魔数/包装脚本识别过滤 Antigravity IDE 同名 `agy` bash shim（含 `ELECTRON_RUN_AS_NODE` 或 `cli.js`）；数据目录按 `ANTIGRAVITY_APP_DATA_DIR`、`JETSKI_APP_DATA_DIR`、`ANTIGRAVITY_GEMINI_DIR` 与 `~/.gemini/antigravity-cli` 顺序发现，不做 per-profile home 隔离。
+- `agy 1.6.3+` 的 `invoke_subagent` 调用在派发后约 10ms 即报告 launch 完成，子代理内部工具流不实时回传主 ACP 通道；首期 **CoT 过程消息**按「已派发子代理」语义展示，不误判子代理已完成（子代理磁盘日志增量追踪留待 `#28` 跟进）。
