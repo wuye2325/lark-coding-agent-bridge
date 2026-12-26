@@ -232,6 +232,7 @@ class ManagedProfile {
         sessionCatalog: this.sessionCatalog,
         workspaces: this.workspaces,
         controls: nextControls,
+        deferInterruptedRunRecovery: true,
         appPaths: nextRuntime.appPaths,
       });
       try {
@@ -240,6 +241,7 @@ class ManagedProfile {
         log.warn('supervisor', 'old-disconnect-failed', { profile: this.profile, err: String(err) });
       }
       this.bridge = nextBridge;
+      void nextBridge.recoverInterruptedRuns?.();
       await updateEntry(
         this.entry.id,
         {

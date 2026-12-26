@@ -42,6 +42,7 @@ export interface RunCardRenderOptions {
   writtenFiles?: string[];
   firstToolError?: ToolEntry;
   showToolDetails?: boolean;
+  interruptedNotice?: string;
 }
 
 interface MarkdownElement {
@@ -106,7 +107,8 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     : undefined;
 
   if (state.terminal === 'interrupted') {
-    elements.push(calloutBox('grey', [noteMd("<font color='grey'>**运行已被中断**</font>")]));
+    const notice = options.interruptedNotice ?? '**运行已被中断**';
+    elements.push(calloutBox('grey', [noteMd(`<font color='grey'>${notice}</font>`)]));
   } else if (state.terminal === 'idle_timeout') {
     const mins = state.idleTimeoutMinutes ?? 0;
     elements.push(calloutBox('grey', [noteMd(`<font color='grey'>已自动终止：${mins} 分钟无响应</font>`)]));

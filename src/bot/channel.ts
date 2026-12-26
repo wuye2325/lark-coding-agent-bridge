@@ -4,6 +4,7 @@ import type {
   NormalizedMessage,
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
+import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { capabilityForProfile } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
@@ -91,6 +92,7 @@ import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
+import { InterruptedRunStore, recoverInterruptedRuns } from './interrupted-runs';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
@@ -232,6 +234,7 @@ function stringifyArgs(args: unknown[]): string {
 
 export interface BridgeChannel {
   channel: LarkChannel;
+  recoverInterruptedRuns(): Promise<void>;
   disconnect(): Promise<void>;
 }
 
@@ -242,6 +245,7 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
+  deferInterruptedRunRecovery?: boolean;
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
     Partial<Pick<AppPaths, 'profileDir'>>;
 }
@@ -261,6 +265,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // the encrypted keystore / env / file / exec provider. Re-resolved on
   // every startChannel so /account change picks up new secrets.
   const appSecret = await resolveAppSecret(cfg, deps.appPaths);
+  const bootId = randomUUID();
+  const stateDir =
+    deps.appPaths?.profileDir ??
+    (deps.appPaths?.mediaDir ? dirname(deps.appPaths.mediaDir) : undefined);
+  const interruptedRuns = stateDir
+    ? new InterruptedRunStore(join(stateDir, 'active-runs.json'))
+    : undefined;
+  await interruptedRuns?.load();
   const callbackNonceStore = deps.appPaths?.mediaDir
     ? new CallbackNonceStore(join(dirname(deps.appPaths.mediaDir), 'callback-nonces.json'))
     : undefined;
@@ -419,6 +431,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           batch,
           controls,
           cotClient,
+          interruptedRuns,
+          bootId,
           callbackAuth,
           callbackRegistry,
           terminalActionAuth,
@@ -666,6 +680,24 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   });
   await ownerRefresh.start();
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
+  let recoveryPromise: Promise<void> | undefined;
+  const recoverInterrupted = (): Promise<void> => {
+    if (!interruptedRuns) return Promise.resolve();
+    recoveryPromise ??= recoverInterruptedRuns({
+      store: interruptedRuns,
+      currentBootId: bootId,
+      channel,
+      cotClient,
+    })
+      .then(() => undefined)
+      .catch((err) => {
+        log.fail('interrupted-runs', err, { step: 'recover' });
+      });
+    return recoveryPromise;
+  };
+  if (!deps.deferInterruptedRunRecovery) {
+    void recoverInterrupted();
+  }
 
   const identity = channel.botIdentity;
   // Late-bind the bot's own IM identity into the agent adapter so the system
@@ -701,8 +733,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   return {
     channel,
+    recoverInterruptedRuns: recoverInterrupted,
     disconnect: async () => {
       activeRuns.pauseNewRuns('bridge-disconnect');
+      await interruptedRuns?.markBootInterrupted(bootId).catch((err) => {
+        log.fail('disconnect', err, { step: 'mark-interrupted-runs' });
+      });
       ownerRefresh.stop();
       knownChatsRefresh.stop();
       keepalive.stop();
@@ -720,6 +756,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         callbackNonceStore?.flush(),
         callbackRegistry?.close(),
         workspaces.flush(),
+        interruptedRuns?.flush(),
       ]);
       if (stopAllResult.status === 'rejected') {
         log.fail('disconnect', stopAllResult.reason, { step: 'stopAll' });
@@ -1183,6 +1220,8 @@ interface RunBatchDeps {
   batch: NormalizedMessage[];
   controls: Controls;
   cotClient: CotClient;
+  interruptedRuns?: InterruptedRunStore;
+  bootId?: string;
   callbackAuth?: CallbackAuth;
   callbackRegistry?: CallbackRegistryStore;
   terminalActionAuth: TerminalActionAuth;
@@ -1206,6 +1245,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     batch,
     controls,
     cotClient,
+    interruptedRuns,
+    bootId,
     callbackAuth,
     callbackRegistry,
     terminalActionAuth,
@@ -1734,6 +1775,30 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       ? undefined
       : addWorkingReaction(channel, lastMsg.messageId);
 
+  if (interruptedRuns && bootId) {
+    const nowMs = Date.now();
+    interruptedRuns.beginRun({
+      runId: execution.runId,
+      bootId,
+      chatId,
+      originMessageId: lastMsg.messageId,
+      ...(sendOpts.replyInThread ? { replyInThread: true } : {}),
+      ...(runTopic ? { runTopic } : {}),
+      workspaceName: basename(cwd),
+      agentName: resultCardAgentName(controls.profileConfig.agentKind),
+      startedAt: nowMs,
+      updatedAt: nowMs,
+      status: 'running',
+    });
+  }
+  if (reactionPromise && interruptedRuns) {
+    void reactionPromise.then((reactionId) => {
+      if (reactionId) {
+        interruptedRuns.updateRun(execution.runId, { typingReactionId: reactionId });
+      }
+    });
+  }
+
   try {
     if (cotEnabled) {
       const cotPublisher = new CotPublisher({
@@ -1750,6 +1815,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
       await cotPublisher.start();
       if (!cotPublisher.disabled) {
+        if (cotPublisher.ref) {
+          interruptedRuns?.updateRun(execution.runId, { cot: cotPublisher.ref });
+        }
         const cotDone = consumeCotEvents(execution.subscribe(), cotPublisher, {
           detail: cotMessages,
         });
@@ -1809,6 +1877,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
+                if (ctrl.messageId) {
+                  interruptedRuns?.updateRun(execution.runId, { cardMessageId: ctrl.messageId });
+                }
                 await ctrl.update(renderCard(filterForPrefs(latestState), renderOptionsForState(latestState)));
                 await renderDone;
               },
@@ -2012,6 +2083,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
     }
     activePolicyFingerprints.delete(runScope);
+    void interruptedRuns?.clearRun(execution.runId).catch((err) => {
+      log.warn('interrupted-runs', 'clear-failed', {
+        runId: execution.runId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    });
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
   } finally {
