@@ -613,7 +613,14 @@ class UserCancelledError extends Error {
 }
 
 function displayAgentKind(kind: AgentKind): string {
-  return kind === 'claude' ? 'Claude Code' : 'Codex CLI';
+  switch (kind) {
+    case 'claude':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex CLI';
+    case 'antigravity':
+      return 'Antigravity CLI';
+  }
 }
 
 async function maybeMigrateRootPlaintextSecret(

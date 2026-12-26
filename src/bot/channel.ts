@@ -1685,7 +1685,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     terminalActionsMode,
     ...(terminalActionDeclaration ? { terminalActions: terminalActionDeclaration } : {}),
     cwd,
-    agentName: controls.profileConfig.agentKind === 'claude' ? '🤖 Claude Code' : '🤖 Codex',
+    agentName: resultCardAgentName(controls.profileConfig.agentKind),
     workspaceName: basename(cwd),
     ...(runTiming.durationMs !== undefined ? { durationMs: runTiming.durationMs } : {}),
     writtenFiles: writtenFilesFromState(state),
@@ -2791,4 +2791,15 @@ function parseJsonOrRaw(input: string): unknown {
 
 function isDefined<T>(value: T | undefined): value is T {
   return value !== undefined;
+}
+
+function resultCardAgentName(agentKind: AgentKind): string {
+  switch (agentKind) {
+    case 'claude':
+      return '🤖 Claude Code';
+    case 'codex':
+      return '🤖 Codex';
+    case 'antigravity':
+      return '🤖 Antigravity';
+  }
 }
