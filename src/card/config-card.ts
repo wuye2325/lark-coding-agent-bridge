@@ -193,7 +193,9 @@ export function configFormCard(opts: ConfigFormOpts): object {
         '**思考程度（reasoning effort）**\n' +
         (opts.agentKind === 'claude'
           ? '_通过 Claude Code --effort 传入；「跟随默认」由 CLI/配置决定_'
-          : '_通过 Codex reasoning effort 传入；「跟随默认」由 codex 配置决定_'),
+          : opts.agentKind === 'antigravity'
+            ? '_通过 Antigravity thought_level 传入；不支持独立思考程度的模型（如 Orchestrator）自动忽略；「跟随默认」由本机 agy 配置决定_'
+            : '_通过 Codex reasoning effort 传入；「跟随默认」由 codex 配置决定_'),
     },
     {
       tag: 'select_static',

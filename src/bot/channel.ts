@@ -5,7 +5,7 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { basename, dirname, join } from 'node:path';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import { capabilityForProfile } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
 import {
@@ -1106,7 +1106,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
             controls.profileConfig.agentKind,
           );
           const steerImages =
-            controls.profileConfig.agentKind === 'codex'
+            controls.profileConfig.agentKind === 'codex' ||
+            controls.profileConfig.agentKind === 'antigravity'
               ? acceptedImagePaths(steerAttachments)
               : [];
           const latest = activeRuns.get(scope);
@@ -1416,10 +1417,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     actorId: firstMsg.senderId,
     ...(threadId ? { threadId } : {}),
   };
-  const capability =
-    controls.profileConfig.agentKind === 'codex'
-      ? codexCapability(controls.profileConfig)
-      : claudeCapability(controls.profileConfig);
+  const capability = capabilityForProfile(controls.profileConfig);
   const policyAttachments = attachments.map(toPolicyAttachment);
   const flow = await startRunFlow({
     scopeId: runScope,

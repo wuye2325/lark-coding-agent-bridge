@@ -56,26 +56,43 @@ function summarizeInput(name: string, input: unknown): string {
   };
   switch (name) {
     case 'Bash':
-      return pick('command');
+    case 'run_command':
+      return pick('command') || pick('CommandLine');
     case 'Read':
     case 'Edit':
     case 'Write':
     case 'NotebookEdit':
-      return shortenPath(pick('file_path'));
-    case 'Grep': {
-      const pat = pick('pattern', 40);
-      const path = pick('path', 30);
+    case 'read_file':
+    case 'view_file':
+    case 'write_file':
+    case 'edit_file':
+    case 'write_to_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'sed_file':
+    case 'notebook_edit':
+      return shortenPath(
+        pick('file_path') || pick('Path') || pick('TargetFile') || pick('notebook_path') || pick('path'),
+      );
+    case 'Grep':
+    case 'grep_search': {
+      const pat = pick('pattern', 40) || pick('Query', 40);
+      const path = pick('path', 30) || pick('SearchPath', 30);
       return path ? `${pat} in ${shortenPath(path)}` : pat;
     }
     case 'Glob':
-      return pick('pattern');
+    case 'find_by_name':
+      return pick('pattern') || pick('Pattern');
+    case 'list_dir':
+      return shortenPath(pick('DirectoryPath') || pick('path'));
     case 'WebFetch':
       return pick('url');
     case 'WebSearch':
       return pick('query', 60);
     case 'Agent':
     case 'Task':
-      return pick('description') || pick('subagent_type');
+    case 'invoke_subagent':
+      return pick('Role') || pick('description') || pick('subagent_type') || pick('Prompt', 60);
     case 'file_change': {
       const paths = normalizeFileChanges(rec.changes).map((change) =>
         change.path.replace(/\s+/g, ' ').trim(),
@@ -84,7 +101,17 @@ function summarizeInput(name: string, input: unknown): string {
       return summarizeFilePaths(paths);
     }
     default:
-      return pick('command') || pick('file_path') || pick('path') || pick('query');
+      return (
+        pick('command') ||
+        pick('CommandLine') ||
+        pick('file_path') ||
+        pick('Path') ||
+        pick('TargetFile') ||
+        pick('path') ||
+        pick('query') ||
+        pick('Query') ||
+        pick('title')
+      );
   }
 }
 
@@ -95,16 +122,34 @@ function renderInput(tool: ToolEntry): string {
   const str = (k: string): string => (typeof rec[k] === 'string' ? rec[k] as string : '');
 
   switch (tool.name) {
-    case 'Bash': {
-      const cmd = str('command');
+    case 'Bash':
+    case 'run_command': {
+      const cmd = str('command') || str('CommandLine');
       return cmd ? `**Command**\n\`\`\`bash\n${truncate(cmd, BODY_FIELD_MAX)}\n\`\`\`` : '';
     }
     case 'Read':
     case 'Edit':
     case 'Write':
-    case 'NotebookEdit': {
-      const fp = str('file_path');
+    case 'NotebookEdit':
+    case 'read_file':
+    case 'view_file':
+    case 'write_file':
+    case 'edit_file':
+    case 'write_to_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'sed_file':
+    case 'notebook_edit': {
+      const fp = str('file_path') || str('Path') || str('TargetFile') || str('notebook_path') || str('path');
       return fp ? `**File** \`${fp}\`` : '';
+    }
+    case 'invoke_subagent': {
+      const role = str('Role') || str('subagent_type');
+      const prompt = str('Prompt') || str('description');
+      const lines: string[] = [];
+      if (role) lines.push(`**Role** \`${role}\``);
+      if (prompt) lines.push(`**Task**\n${truncate(prompt, BODY_FIELD_MAX)}`);
+      return lines.join('\n');
     }
     case 'file_change': {
       const normalized = normalizeFileChanges(rec.changes);

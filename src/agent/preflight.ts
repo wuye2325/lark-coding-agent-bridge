@@ -1,6 +1,6 @@
 import { spawnProcess } from '../platform/spawn';
 
-export type LocalAgentId = 'claude' | 'codex';
+export type LocalAgentId = 'claude' | 'codex' | 'antigravity';
 
 export type AgentPreflightErrorCode =
   | 'agent-binary-not-found'
@@ -11,7 +11,8 @@ export type AgentPreflightErrorCode =
   | 'agent-version-check-timeout'
   | 'agent-version-check-signaled'
   | 'agent-version-check-nonzero-exit'
-  | 'agent-version-check-empty-output';
+  | 'agent-version-check-empty-output'
+  | 'agent-not-authenticated';
 
 export interface AgentPreflightDiagnostic {
   code: AgentPreflightErrorCode;
@@ -44,6 +45,7 @@ export interface CheckAgentVersionInput {
   realpath?: string;
   args?: readonly string[];
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 export class AgentPreflightError extends Error {
@@ -101,6 +103,7 @@ export async function checkAgentVersion(input: CheckAgentVersionInput): Promise<
       try {
         return spawnProcess(executable, [...args], {
           stdio: ['ignore', 'pipe', 'pipe'],
+          ...(input.env ? { env: input.env } : {}),
         });
       } catch (err) {
         finish(() =>
@@ -262,6 +265,15 @@ export function formatAgentPreflightDiagnostic(diagnostic: AgentPreflightDiagnos
         `请确认安装的是受支持的 ${diagnostic.agentName}。`,
         `错误码：${diagnostic.code}`,
       ].join('\n');
+    case 'agent-not-authenticated':
+      return [
+        `✗ 本地 ${diagnostic.agentName} 尚未登录。`,
+        '',
+        diagnostic.agentId === 'antigravity'
+          ? '请先在终端运行 `agy login` 完成登录，再重试。'
+          : `请先完成 ${diagnostic.agentName} 登录，再重试。`,
+        `错误码：${diagnostic.code}`,
+      ].join('\n');
   }
 }
 
@@ -279,7 +291,7 @@ export function isAgentPreflightDiagnostic(input: unknown): input is AgentPrefli
   return (
     typeof raw.code === 'string' &&
     raw.code.startsWith('agent-') &&
-    (raw.agentId === 'claude' || raw.agentId === 'codex') &&
+    (raw.agentId === 'claude' || raw.agentId === 'codex' || raw.agentId === 'antigravity') &&
     typeof raw.agentName === 'string' &&
     typeof raw.command === 'string'
   );

@@ -79,6 +79,7 @@ export function ConfigView({ profile }: { profile: string }) {
         mode: cfg.mode,
         meeting: cfg.meeting,
         model: cfg.model,
+        ...(cfg.reasoningEffort ? { reasoningEffort: cfg.reasoningEffort } : {}),
         messageReply: cfg.messageReply,
         showToolCalls: cfg.showToolCalls,
         cotMessages: cfg.cotMessages,
@@ -147,6 +148,12 @@ export function ConfigView({ profile }: { profile: string }) {
             <SelectRow value={cfg.model} onChange={(v) => set("model", v)}
               options={cfg.models.map((m) => [m.value, m.label])} />
           </Field>
+          {cfg.reasoningEfforts && cfg.reasoningEfforts.length > 0 && (
+            <Field label="思考程度（reasoning effort）" hint="模型不支持的思考程度会在运行时自动忽略；「跟随默认」由 CLI 配置决定。">
+              <SelectRow value={cfg.reasoningEffort ?? "default"} onChange={(v) => set("reasoningEffort", v)}
+                options={cfg.reasoningEfforts.map((l) => [l.value, l.label])} />
+            </Field>
+          )}
           <Field label="消息回复方式">
             <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
               options={[["markdown", "消息卡片（默认）"], ["text", "纯文本"]]} />

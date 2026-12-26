@@ -12,8 +12,8 @@ export interface CallbackRunContext {
   chatId: string;
   operatorOpenId: string;
   policyFingerprint: string;
-  agentId: 'claude' | 'codex';
-  /** Claude session_id 或 Codex thread_id，由真实 agent 事件更新。 */
+  agentId: 'claude' | 'codex' | 'antigravity';
+  /** Claude session_id、Codex thread_id 或 Antigravity sessionId，由真实 agent 事件更新。 */
   agentSessionId?: string;
 }
 
@@ -334,7 +334,7 @@ function cloneTerminalActionDeclaration(declaration: TerminalActionDeclaration):
 function validContext(value: unknown): value is Record<string, unknown> {
   return isRecord(value) && ['runId', 'scope', 'chatId', 'operatorOpenId', 'policyFingerprint'].every(
     (field) => typeof value[field] === 'string' && Boolean(value[field]),
-  ) && (value.agentId === 'claude' || value.agentId === 'codex') &&
+  ) && (value.agentId === 'claude' || value.agentId === 'codex' || value.agentId === 'antigravity') &&
     (value.agentSessionId === undefined || (typeof value.agentSessionId === 'string' && Boolean(value.agentSessionId)));
 }
 

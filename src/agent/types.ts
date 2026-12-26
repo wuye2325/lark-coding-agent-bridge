@@ -4,7 +4,15 @@ import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissio
 export type { ClaudePermissionMode } from '../config/permissions';
 
 export type AgentEvent =
-  | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
+  | {
+      type: 'system';
+      sessionId?: string;
+      threadId?: string;
+      cwd?: string;
+      model?: string;
+      /** Hash of the system prompt applied to this session (for resume dedup). */
+      systemPromptHash?: string;
+    }
   | { type: 'text'; delta: string }
   | { type: 'final_text'; content: string }
   | { type: 'thinking'; delta: string }
@@ -56,6 +64,12 @@ export interface AgentRunOptions {
   images?: readonly string[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
+  accessMode?: import('../config/permissions').AccessMode;
+  /**
+   * Last system prompt hash applied to the resumed session (used by adapters
+   * whose server retains appended system prompts across resumes, e.g. agy acp).
+   */
+  lastSystemPromptHash?: string;
   /**
    * Grace period (ms) between SIGTERM and SIGKILL when stop() is called on
    * the returned run. Lets the agent (and any subprocess it spawned, e.g.

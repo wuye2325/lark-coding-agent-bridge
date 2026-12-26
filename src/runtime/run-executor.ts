@@ -32,6 +32,7 @@ export interface SubmitRunInput {
   images?: readonly string[];
   stopGraceMs?: number;
   appendSystemPrompt?: string;
+  lastSystemPromptHash?: string;
   nowait?: boolean;
   noProgressTimeoutMs?: number;
   onSessionInvalid?: () => Promise<void>;
@@ -134,6 +135,8 @@ export class RunExecutor {
       images: input.images,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
+      accessMode: input.policy.accessMode,
+      ...(input.lastSystemPromptHash ? { lastSystemPromptHash: input.lastSystemPromptHash } : {}),
       stopGraceMs: input.stopGraceMs,
       ...(input.appendSystemPrompt ? { appendSystemPrompt: input.appendSystemPrompt } : {}),
     };
@@ -194,6 +197,7 @@ export class RunExecutor {
       accessMode: input.policy.accessMode,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
+      ...(input.lastSystemPromptHash ? { lastSystemPromptHash: input.lastSystemPromptHash } : {}),
     });
 
     let cleaned = false;
@@ -281,7 +285,9 @@ export class RunExecutor {
       throw new RunRejected('run-already-active', err instanceof Error ? err.message : String(err));
     }
     const noProgressTimeoutMs = input.noProgressTimeoutMs
-      ?? (this.agent.id === 'claude' ? this.defaultNoProgressTimeoutMs() : undefined);
+      ?? (this.agent.id === 'claude' || this.agent.id === 'antigravity'
+        ? this.defaultNoProgressTimeoutMs()
+        : undefined);
     const armProgress = (): void => {
       if (progressTimer) clearTimeout(progressTimer);
       if (cleaned || stopRequested || !noProgressTimeoutMs) return;
@@ -404,7 +410,12 @@ export class RunExecutor {
             return;
           }
           log.warn('run', 'session-fallback', dimensions);
-          activeRunOptions = { ...activeRunOptions, sessionId: undefined, threadId: undefined };
+          activeRunOptions = {
+            ...activeRunOptions,
+            sessionId: undefined,
+            threadId: undefined,
+            lastSystemPromptHash: undefined,
+          };
           run = agent.run(activeRunOptions);
           continue;
         }

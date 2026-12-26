@@ -9,12 +9,20 @@ import {
   resolveCodexReasoningLevels,
   type CodexDiscoveryOptions,
 } from './codex-catalog';
+import {
+  resolveAntigravityEffortForModel,
+  resolveAntigravityModels,
+  resolveAntigravityReasoningLevels,
+  type AntigravityDiscoveryOptions,
+} from './antigravity-catalog';
 
 export interface ClaudeModelDiscoveryOptions {
   settingsPath?: string;
   env?: NodeJS.ProcessEnv;
   /** Codex catalog source; only consulted for codex profiles. */
   codex?: CodexDiscoveryOptions;
+  /** Antigravity catalog source; only consulted for antigravity profiles. */
+  antigravity?: AntigravityDiscoveryOptions;
   /** Currently stored model preference, retained if no longer listed. */
   selectedModel?: string;
   /** Currently stored reasoning effort, retained if the catalog drops it. */
@@ -23,13 +31,24 @@ export interface ClaudeModelDiscoveryOptions {
 
 /**
  * Build the model-catalog options for a profile: its codex home (explicit,
- * isolated profile home, `$CODEX_HOME`, or `~/.codex`) plus the stored model
- * preference.
+ * isolated profile home, `$CODEX_HOME`, or `~/.codex`), antigravity binary
+ * and cache path, plus the stored model preference.
  */
 export function modelCatalogOptions(
-  profileConfig: Pick<ProfileConfig, 'agentKind' | 'codex' | 'preferences'>,
+  profileConfig: Pick<ProfileConfig, 'agentKind' | 'codex' | 'antigravity' | 'preferences'>,
   profileDir?: string,
 ): ClaudeModelDiscoveryOptions {
+  if (profileConfig.agentKind === 'antigravity') {
+    return {
+      antigravity: {
+        ...(profileConfig.antigravity?.binaryPath
+          ? { binaryPath: profileConfig.antigravity.binaryPath }
+          : {}),
+      },
+      selectedModel: profileConfig.preferences.model,
+      selectedEffort: profileConfig.preferences.reasoningEffort,
+    };
+  }
   if (profileConfig.agentKind !== 'codex') {
     return {
       selectedModel: profileConfig.preferences.model,
@@ -189,6 +208,9 @@ export function resolveAvailableModels(
   opts?: ClaudeModelDiscoveryOptions,
 ): ModelOption[] {
   if (agentKind === 'codex') return resolveCodexModels(opts?.codex, opts?.selectedModel);
+  if (agentKind === 'antigravity') {
+    return resolveAntigravityModels(opts?.antigravity, opts?.selectedModel);
+  }
   if (agentKind !== 'claude') return supportedModels(agentKind);
 
   const builtIn = supportedModels('claude');
@@ -225,12 +247,15 @@ export function resolveReasoningLevels(
   if (agentKind === 'codex') {
     return resolveCodexReasoningLevels(opts?.codex, opts?.selectedEffort);
   }
+  if (agentKind === 'antigravity') {
+    return resolveAntigravityReasoningLevels(opts?.antigravity, opts?.selectedEffort);
+  }
   return REASONING_EFFORT_LEVELS;
 }
 
 /**
- * Drop a Codex effort the selected model does not support. Shared run/bot code
- * calls this facade so it never imports Codex internals directly.
+ * Drop a Codex/Antigravity effort the selected model does not support. Shared
+ * run/bot code calls this facade so it never imports agent internals directly.
  */
 export function resolveEffortForModel(
   agentKind: AgentKind,
@@ -238,6 +263,11 @@ export function resolveEffortForModel(
   model: string | undefined,
   effort: string | undefined,
 ): string | undefined {
-  if (agentKind !== 'codex') return effort;
-  return resolveCodexEffortForModel(opts?.codex, model, effort);
+  if (agentKind === 'codex') {
+    return resolveCodexEffortForModel(opts?.codex, model, effort);
+  }
+  if (agentKind === 'antigravity') {
+    return resolveAntigravityEffortForModel(opts?.antigravity, model, effort);
+  }
+  return effort;
 }

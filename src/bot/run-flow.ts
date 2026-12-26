@@ -9,6 +9,7 @@ import {
   resolveEffortForModel,
   resolveReasoningLevels,
 } from '../agent/claude-models';
+import { resolveAntigravityModelForRun } from '../agent/antigravity-catalog';
 import type { AgentEvent } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
@@ -131,6 +132,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   let resumeFrom: string | undefined;
   let sessionId: string | undefined;
   let threadId: string | undefined;
+  let lastSystemPromptHash: string | undefined;
   if (!input.freshSession) {
     if (input.sessionCatalog) {
       const catalogEntry = input.sessionCatalog.activeFor({
@@ -142,6 +144,10 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       if (catalogEntry?.agentId === 'claude') {
         sessionId = catalogEntry.sessionId;
         resumeFrom = sessionId;
+      } else if (catalogEntry?.agentId === 'antigravity') {
+        sessionId = catalogEntry.sessionId;
+        resumeFrom = sessionId;
+        lastSystemPromptHash = catalogEntry.systemPromptHash;
       } else if (catalogEntry?.agentId === 'codex') {
         threadId = catalogEntry.threadId;
         resumeFrom = threadId;
@@ -175,15 +181,26 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     await resetSession();
     sessionId = undefined;
     resumeFrom = undefined;
+    lastSystemPromptHash = undefined;
   }
 
   const catalogOptions = modelCatalogOptions(input.profileConfig, input.profileDir);
   const availableModels = resolveAvailableModels(input.profileConfig.agentKind, catalogOptions);
-  const modelArg = resolveModelArg(
+  let modelArg = resolveModelArg(
     input.profileConfig.agentKind,
     input.profileConfig.preferences.model,
     availableModels,
   );
+  if (input.profileConfig.agentKind === 'antigravity' && modelArg) {
+    const resolved = resolveAntigravityModelForRun(catalogOptions.antigravity, modelArg);
+    if (resolved.dropped) {
+      log.warn('run', 'antigravity-model-unsupported-fallback', {
+        scope: input.scopeId,
+        model: resolved.dropped,
+      });
+    }
+    modelArg = resolved.model;
+  }
   const requestedEffort = resolveReasoningEffort(
     input.profileConfig.agentKind,
     input.profileConfig.preferences.reasoningEffort,
@@ -211,14 +228,15 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       policy,
       sessionId,
       threadId,
+      ...(lastSystemPromptHash ? { lastSystemPromptHash } : {}),
       onSessionInvalid: resetSession,
-      ...(input.capability.agentId === 'claude' ? {
+      ...(input.capability.agentId === 'claude' || input.capability.agentId === 'antigravity' ? {
         noProgressTimeoutMs: getRunNoProgressTimeoutMs({ preferences: input.profileConfig.preferences }),
       } : {}),
       model: modelArg,
       reasoningEffort,
       images:
-        input.capability.agentId === 'codex'
+        input.capability.agentId === 'codex' || input.capability.agentId === 'antigravity'
           ? acceptedImagePaths(policy.attachments)
           : undefined,
       stopGraceMs: input.stopGraceMs,
@@ -288,6 +306,12 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
       }
       return;
     }
+    if (input.capability.agentId === 'antigravity') {
+      if (active?.agentId === 'antigravity' && active.sessionId === missingSessionId) {
+        sessionCatalog?.archiveActive(identity);
+      }
+      return;
+    }
     if (input.capability.agentId === 'codex') {
       if (active?.agentId === 'codex' && active.threadId === missingSessionId) {
         sessionCatalog?.archiveActive(identity);
@@ -306,6 +330,18 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
       cwdRealpath,
       policyFingerprint: input.policy.policyFingerprint,
       sessionId: input.event.sessionId,
+    });
+    return;
+  }
+  if (input.capability.agentId === 'antigravity' && input.event.sessionId) {
+    const cwdRealpath = input.event.cwd ?? input.policy.cwdRealpath;
+    input.sessionCatalog?.upsertActive({
+      scopeId: input.scopeId,
+      agentId: 'antigravity',
+      cwdRealpath,
+      policyFingerprint: input.policy.policyFingerprint,
+      sessionId: input.event.sessionId,
+      ...(input.event.systemPromptHash ? { systemPromptHash: input.event.systemPromptHash } : {}),
     });
     return;
   }

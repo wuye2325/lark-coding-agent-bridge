@@ -1,4 +1,4 @@
-export type AgentKind = "claude" | "codex";
+export type AgentKind = "claude" | "codex" | "antigravity";
 export type ProfileMode = "personal" | "team";
 export type LarkCliIdentity = "bot-only" | "user-default";
 export type MessageReply = "card" | "markdown" | "text";
@@ -41,6 +41,8 @@ export interface ConfigView {
   mode: ProfileMode;
   model: string;
   models: ModelOption[];
+  reasoningEffort?: string;
+  reasoningEfforts?: ModelOption[];
   messageReply: MessageReply;
   showToolCalls: boolean;
   cotMessages: CotMessages;

@@ -22,6 +22,8 @@ export interface SessionCatalogEntry extends SessionCatalogIdentity {
   sessionId?: string;
   threadId?: string;
   lastSummary?: string;
+  /** Hash of the last system prompt applied to this session (e.g. agy acp resume dedup). */
+  systemPromptHash?: string;
 }
 
 export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
@@ -29,6 +31,7 @@ export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
   sessionId?: string;
   threadId?: string;
   lastSummary?: string;
+  systemPromptHash?: string;
 }
 
 export interface ArchiveSessionCatalogInput extends SessionCatalogIdentity {
@@ -115,6 +118,7 @@ export class SessionCatalog {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.lastSummary ? { lastSummary: input.lastSummary } : {}),
+      ...(input.systemPromptHash ? { systemPromptHash: input.systemPromptHash } : {}),
     };
     this.data.set(key, entry);
     this.schedulePersist();
@@ -216,7 +220,7 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
   if (
     typeof raw.key !== 'string' ||
     typeof raw.scopeId !== 'string' ||
-    (raw.agentId !== 'claude' && raw.agentId !== 'codex') ||
+    (raw.agentId !== 'claude' && raw.agentId !== 'codex' && raw.agentId !== 'antigravity') ||
     typeof raw.cwdRealpath !== 'string' ||
     typeof raw.policyFingerprint !== 'string' ||
     (raw.status !== 'active' && raw.status !== 'archived') ||
@@ -235,6 +239,7 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
     ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
     ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
     ...(typeof raw.lastSummary === 'string' ? { lastSummary: raw.lastSummary } : {}),
+    ...(typeof raw.systemPromptHash === 'string' ? { systemPromptHash: raw.systemPromptHash } : {}),
   };
 }
 
@@ -249,14 +254,16 @@ function matchesIdentity(entry: SessionCatalogEntry, input: SessionCatalogIdenti
 }
 
 function isValidAgentEntry(entry: SessionCatalogEntry): boolean {
-  if (entry.agentId === 'claude') return Boolean(entry.sessionId) && !entry.threadId;
+  if (entry.agentId === 'claude' || entry.agentId === 'antigravity') {
+    return Boolean(entry.sessionId) && !entry.threadId;
+  }
   return Boolean(entry.threadId) && !entry.sessionId;
 }
 
 function assertAgentIdentity(input: UpsertSessionCatalogInput): void {
-  if (input.agentId === 'claude') {
+  if (input.agentId === 'claude' || input.agentId === 'antigravity') {
     if (!input.sessionId || input.threadId) {
-      throw new Error('Claude catalog entries require sessionId and must not include threadId');
+      throw new Error(`${input.agentId} catalog entries require sessionId and must not include threadId`);
     }
     return;
   }

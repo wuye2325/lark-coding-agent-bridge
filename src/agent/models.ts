@@ -48,9 +48,26 @@ const CODEX_MODELS: ModelOption[] = [
   { value: 'gpt-5.6-luna', label: 'GPT-5.6-Luna' },
 ];
 
+/** Fallback Antigravity CLI models when `agy models` cache is cold/offline. */
+const ANTIGRAVITY_MODELS: ModelOption[] = [
+  { value: DEFAULT_MODEL, label: '跟随默认（沿用本机 agy 配置）' },
+  { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+  { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
+  { value: 'gemini-4-neon', label: 'Gemini Neon' },
+  { value: 'gemini-4-carbon', label: 'Gemini Carbon' },
+  { value: 'gemini-helium', label: 'Gemini Helium' },
+  { value: 'gemini-4-hydrogen', label: 'Gemini Hydrogen' },
+  { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+];
+
+export const ANTIGRAVITY_DEFAULT_MODEL = 'gemini-pro-orchestrator-neon';
+
 /** The model picker options for a profile's agent kind. */
 export function supportedModels(agentKind: AgentKind): ModelOption[] {
-  return agentKind === 'codex' ? CODEX_MODELS : CLAUDE_MODELS;
+  if (agentKind === 'codex') return CODEX_MODELS;
+  if (agentKind === 'antigravity') return ANTIGRAVITY_MODELS;
+  return CLAUDE_MODELS;
 }
 
 /** True when the selection means "use the agent default" (no `--model`). */

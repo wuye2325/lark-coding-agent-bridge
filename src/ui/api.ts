@@ -45,8 +45,12 @@ import {
   type ProfileAccess,
   type ProfileMode,
 } from '../config/profile-schema';
-import { DEFAULT_MODEL, normalizeModelSelection } from '../agent/models';
-import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
+import { DEFAULT_MODEL, normalizeModelSelection, normalizeReasoningEffort } from '../agent/models';
+import {
+  modelCatalogOptions,
+  resolveAvailableModels,
+  resolveReasoningLevels,
+} from '../agent/claude-models';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import type { UiRuntime } from './types';
@@ -61,6 +65,8 @@ export interface ConfigView {
   mode: ProfileMode;
   model: string;
   models: { value: string; label: string }[];
+  reasoningEffort: string;
+  reasoningEfforts: { value: string; label: string }[];
   messageReply: MessageReplyMode;
   showToolCalls: boolean;
   cotMessages: CotMessagesMode;
@@ -85,10 +91,9 @@ export interface ConfigView {
 
 export function buildConfigView(state: MutableProfileState, live = false): ConfigView {
   const agentKind = state.profileConfig.agentKind;
-  const models = resolveAvailableModels(
-    agentKind,
-    modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir),
-  );
+  const catalogOptions = modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir);
+  const models = resolveAvailableModels(agentKind, catalogOptions);
+  const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const ms = getRunIdleTimeoutMs(state.cfg);
   return {
     profile: state.profile,
@@ -96,6 +101,12 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     mode: state.profileConfig.mode,
     model: normalizeModelSelection(agentKind, state.cfg.preferences?.model, models),
     models,
+    reasoningEffort: normalizeReasoningEffort(
+      agentKind,
+      state.cfg.preferences?.reasoningEffort,
+      reasoningEfforts,
+    ),
+    reasoningEfforts,
     messageReply: getMessageReplyMode(state.cfg),
     showToolCalls: getShowToolCalls(state.cfg),
     cotMessages: getCotMessages(state.cfg),
@@ -225,16 +236,23 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       ? fv.larkCliIdentity
       : state.profileConfig.larkCli.identityPreset;
 
-  const models = resolveAvailableModels(
-    agentKind,
-    modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir),
-  );
+  const catalogOptions = modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir);
+  const models = resolveAvailableModels(agentKind, catalogOptions);
+  const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const rawModel = typeof fv.model === 'string' ? fv.model : '';
   const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
     : normalizeModelSelection(agentKind, state.cfg.preferences?.model, models);
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
+
+  const rawEffort = typeof fv.reasoningEffort === 'string' ? fv.reasoningEffort : '';
+  const effortValid = rawEffort !== '' && reasoningEfforts.some((l) => l.value === rawEffort);
+  const reasoningEffortSelection = effortValid
+    ? rawEffort
+    : normalizeReasoningEffort(agentKind, state.cfg.preferences?.reasoningEffort, reasoningEfforts);
+  const reasoningEffort =
+    reasoningEffortSelection === DEFAULT_MODEL ? undefined : reasoningEffortSelection;
 
   const messageReply: MessageReplyMode =
     fv.messageReply === 'markdown' || fv.messageReply === 'text' || fv.messageReply === 'card'
@@ -291,6 +309,7 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
     nextPreferences: {
       ...(state.cfg.preferences ?? {}),
       model,
+      reasoningEffort,
       messageReply,
       messageReplyMigrated: true,
       showToolCalls,

@@ -189,11 +189,14 @@ export function writtenFilesFromState(state: RunState): string[] {
   };
   for (const block of state.blocks) {
     if (block.kind !== 'tool' || block.tool.status !== 'done') continue;
+    if (
+      Array.isArray(block.tool.writtenFiles) &&
+      (block.tool.writtenFiles.length > 0 || block.tool.name === 'file_change')
+    ) {
+      for (const path of block.tool.writtenFiles) addFile(path);
+      continue;
+    }
     if (block.tool.name === 'file_change') {
-      if (Array.isArray(block.tool.writtenFiles)) {
-        for (const path of block.tool.writtenFiles) addFile(path);
-        continue;
-      }
       if (!block.tool.input || typeof block.tool.input !== 'object') continue;
       const changes = (block.tool.input as { changes?: unknown }).changes;
       for (const path of extractWrittenFilesFromChanges(normalizeFileChanges(changes))) {

@@ -383,7 +383,7 @@ export function resumeAppliedCard(cwd: string): object {
   );
 }
 
-export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex'): object {
+export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | 'antigravity'): object {
   const escapedAgentName = escapeMd(agentName);
   const coreLines = [
     '**常用命令**',

@@ -4,6 +4,7 @@ import type {
   MessageReplyMode,
   SecretsConfig,
 } from './schema';
+import { ANTIGRAVITY_DEFAULT_MODEL } from '../agent/models';
 import {
   normalizePermissions,
   permissionsToLegacySandbox,
@@ -13,7 +14,7 @@ import {
   type PermissionSource,
 } from './permissions';
 
-export type AgentKind = 'claude' | 'codex';
+export type AgentKind = 'claude' | 'codex' | 'antigravity';
 export type SandboxMode = CodexSandboxMode;
 export type { AccessMode, PermissionConfig, PermissionSource };
 
@@ -49,6 +50,10 @@ export interface CodexConfig {
   inheritCodexHome?: boolean;
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
+}
+
+export interface AntigravityConfig {
+  binaryPath?: string;
 }
 
 export interface AttachmentConfig {
@@ -168,6 +173,7 @@ export interface ProfileConfig {
   permissions: PermissionConfig;
   permissionSource?: PermissionSource;
   codex?: CodexConfig;
+  antigravity?: AntigravityConfig;
   attachments: AttachmentConfig;
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
@@ -212,15 +218,21 @@ export interface CreateDefaultProfileConfigInput {
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
+  antigravity?: AntigravityConfig;
   secrets?: SecretsConfig;
 }
 
 export function createDefaultProfileConfig(
   input: CreateDefaultProfileConfigInput,
 ): ProfileConfig {
+  const preferences =
+    input.agentKind === 'antigravity' && input.preferences?.model === undefined
+      ? { ...input.preferences, model: ANTIGRAVITY_DEFAULT_MODEL }
+      : input.preferences;
   return normalizeProfileConfig({
     schemaVersion: 2,
     ...input,
+    ...(preferences ? { preferences } : {}),
   });
 }
 
@@ -247,6 +259,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
     codex?: CodexConfig & { flags?: unknown };
+    antigravity?: AntigravityConfig;
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
     meeting?: unknown;
@@ -256,8 +269,8 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (raw.schemaVersion !== 2) {
     throw new Error('profile schemaVersion must be 2');
   }
-  if (raw.agentKind !== 'claude' && raw.agentKind !== 'codex') {
-    throw new Error('agentKind must be claude or codex');
+  if (raw.agentKind !== 'claude' && raw.agentKind !== 'codex' && raw.agentKind !== 'antigravity') {
+    throw new Error('agentKind must be claude, codex, or antigravity');
   }
   const accounts = normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
@@ -292,6 +305,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     permissions,
     permissionSource,
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
+    ...(raw.antigravity ? { antigravity: normalizeAntigravity(raw.antigravity) } : {}),
     attachments: {
       maxCount: numberOr(raw.attachments?.maxCount, 10),
       maxBytes: numberOr(raw.attachments?.maxBytes, 100 * 1024 * 1024),
@@ -502,6 +516,14 @@ function isLarkCliUserImportStatus(value: unknown): value is LarkCliUserImportSt
     value === 'skipped-no-local-user' ||
     value === 'failed'
   );
+}
+
+function normalizeAntigravity(input: unknown): AntigravityConfig {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const raw = input as { binaryPath?: unknown };
+  return typeof raw.binaryPath === 'string' && raw.binaryPath.trim()
+    ? { binaryPath: raw.binaryPath.trim() }
+    : {};
 }
 
 function stringArray(value: unknown): string[] {

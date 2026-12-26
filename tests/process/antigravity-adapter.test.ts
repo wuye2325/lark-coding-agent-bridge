@@ -1,0 +1,442 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AntigravityAdapter } from '../../src/agent/antigravity/adapter';
+import type { AgentEvent } from '../../src/agent/types';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-adapter-proc-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeMockAgy(dir: string, logPath: string): string {
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+const log = (entry) => fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(entry) + '\\n');
+log({ args, disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE });
+
+if (args[0] === '--version') {
+  console.log('1.6.4');
+  process.exit(0);
+}
+if (args[0] === 'login' && args[1] === '--status') {
+  if (process.env.MOCK_LOGGED_OUT === '1') {
+    console.error('Not signed in');
+    process.exit(1);
+  }
+  console.log('Signed in as mock@example.com');
+  process.exit(0);
+}
+if (args[0] === 'acp') {
+  const rl = readline.createInterface({ input: process.stdin });
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  let activePromptId = null;
+
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    log({ rpc: msg.method, id: msg.id, params: msg.params, result: msg.result });
+
+    if (msg.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            promptCapabilities: { image: true },
+            _meta: { antigravity: { systemPrompt: { append: true } } },
+          },
+        },
+      });
+      return;
+    }
+    if (msg.method === 'session/new') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: 'sess-new-1',
+          configOptions: [
+            {
+              id: 'model',
+              currentValue: 'gemini-4-neon',
+              options: [
+                { value: 'gemini-4-neon', name: 'Gemini Neon' },
+                { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+              ],
+            },
+            {
+              id: 'thought_level',
+              currentValue: 'high',
+              options: [{ value: 'low' }, { value: 'high' }],
+            },
+          ],
+        },
+      });
+      return;
+    }
+    if (msg.method === 'session/resume') {
+      if (msg.params.sessionId === 'missing-32603') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32603, message: 'Failed to read session missing-32603; retry' },
+        });
+        return;
+      }
+      if (msg.params.sessionId === 'missing-32002') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32002, message: 'Session not found' },
+        });
+        return;
+      }
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: msg.params.sessionId,
+          configOptions: [
+            { id: 'model', options: [{ value: 'gemini-4-neon' }] },
+            { id: 'thought_level', options: [{ value: 'low' }, { value: 'high' }] },
+          ],
+        },
+      });
+      return;
+    }
+    if (msg.method === 'session/set_mode') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === 'session/set_config_option') {
+      if (msg.params.configId === 'model' && msg.params.value === 'gemini-pro-orchestrator-neon') {
+        // Real agy 1.6.4 drops thought_level when switching to Orchestrator.
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            configOptions: [
+              {
+                id: 'model',
+                currentValue: 'gemini-pro-orchestrator-neon',
+                options: [
+                  { value: 'gemini-4-neon' },
+                  { value: 'gemini-pro-orchestrator-neon' },
+                ],
+              },
+            ],
+          },
+        });
+        return;
+      }
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === 'session/prompt') {
+      if (activePromptId !== null) {
+        if (process.env.MOCK_STEER_HANDOFF === '1') {
+          // Real agy 1.6.4 behavior: superseded prompt returns early without usage;
+          // steering prompt owns the rest of the turn and returns with usage later.
+          const prevId = activePromptId;
+          activePromptId = msg.id;
+          send({ jsonrpc: '2.0', id: prevId, result: { stopReason: 'end_turn' } });
+          setTimeout(() => {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: 'steered final answer' },
+                },
+              },
+            });
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 8, thoughtTokens: 3 } },
+            });
+          }, 220);
+          return;
+        }
+        // Steer message
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+      activePromptId = msg.id;
+      if (process.env.MOCK_REQ_PERMISSION === '1') {
+        send({
+          jsonrpc: '2.0',
+          id: 900,
+          method: 'session/request_permission',
+          params: { options: [{ optionId: 'allow', kind: 'allow_once' }] },
+        });
+        return;
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'thinking...' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'hello from mock agy' },
+          },
+        },
+      });
+      if (process.env.MOCK_HANG_PROMPT === '1') {
+        return;
+      }
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, thoughtTokens: 7 } },
+      });
+      return;
+    }
+    if (msg.id === 900 && msg.result) {
+      send({
+        jsonrpc: '2.0',
+        id: activePromptId,
+        result: { stopReason: 'end_turn' },
+      });
+      return;
+    }
+    if (msg.method === 'session/cancel') {
+      if (activePromptId !== null) {
+        send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'cancelled' } });
+      }
+      setTimeout(() => process.exit(0), 20);
+    }
+  });
+}
+`;
+  const binPath = join(dir, 'mock-agy');
+  writeFileSync(binPath, script);
+  chmodSync(binPath, 0o755);
+  return binPath;
+}
+
+function readLog(logPath: string): Array<Record<string, any>> {
+  return readFileSync(logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+afterEach(() => {
+  delete process.env.MOCK_LOGGED_OUT;
+  delete process.env.MOCK_REQ_PERMISSION;
+  delete process.env.MOCK_HANG_PROMPT;
+  delete process.env.MOCK_STEER_HANDOFF;
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('AntigravityAdapter process tests', () => {
+  it('runs initialize -> session/new -> set_mode -> Orchestrator (skips thought_level) -> prompt with native image & fallback', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    const smallImg = join(dir, 'small.png');
+    writeFileSync(smallImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]));
+    const bigImg = join(dir, 'big.png');
+    writeFileSync(bigImg, Buffer.alloc(128, 1));
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary, accessMode: 'workspace', imageInlineMaxBytes: 32 });
+    const run = adapter.run({
+      runId: 'r1',
+      cwd: dir,
+      prompt: 'describe images',
+      model: 'gemini-pro-orchestrator-neon',
+      reasoningEffort: 'high',
+      images: [smallImg, bigImg],
+    });
+
+    const events: AgentEvent[] = [];
+    for await (const e of run.events) events.push(e);
+
+    expect(events.some((e) => e.type === 'thinking' && e.delta === 'thinking...')).toBe(true);
+    expect(events.some((e) => e.type === 'final_text' && e.content === 'hello from mock agy')).toBe(true);
+    expect(events.some((e) => e.type === 'usage' && e.reasoningOutputTokens === 7)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: 'done', sessionId: 'sess-new-1', terminationReason: 'normal' });
+
+    const entries = readLog(logPath);
+    expect(entries[0]).toMatchObject({ args: ['acp', '--sandbox'], disableAutoUpdate: 'true' });
+    const setMode = entries.find((e) => e.rpc === 'session/set_mode');
+    expect(setMode?.params).toEqual({ sessionId: 'sess-new-1', modeId: 'accept-edits' });
+    const configCalls = entries.filter((e) => e.rpc === 'session/set_config_option');
+    expect(configCalls).toHaveLength(1);
+    expect(configCalls[0]?.params).toEqual({
+      sessionId: 'sess-new-1',
+      configId: 'model',
+      value: 'gemini-pro-orchestrator-neon',
+    });
+    const promptCall = entries.find((e) => e.rpc === 'session/prompt');
+    expect(promptCall?.params.prompt).toHaveLength(2);
+    expect(promptCall?.params.prompt[0].type).toBe('text');
+    expect(promptCall?.params.prompt[0].text).toContain(bigImg);
+    expect(promptCall?.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png' });
+  });
+
+  it('skips systemPrompt.append on unchanged resume and resends when hash changes', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+
+    const firstEvents: AgentEvent[] = [];
+    for await (const e of adapter.run({ runId: 'r1', cwd: dir, prompt: 'hi' }).events) {
+      firstEvents.push(e);
+    }
+    const sys1 = firstEvents.find((e) => e.type === 'system') as Extract<AgentEvent, { type: 'system' }>;
+    expect(sys1.systemPromptHash).toBeTruthy();
+
+    for await (const _e of adapter.run({
+      runId: 'r2',
+      cwd: dir,
+      prompt: 'hi2',
+      sessionId: 'sess-existing',
+      lastSystemPromptHash: sys1.systemPromptHash,
+    }).events) {
+      // drain
+    }
+
+    for await (const _e of adapter.run({
+      runId: 'r3',
+      cwd: dir,
+      prompt: 'hi3',
+      sessionId: 'sess-existing',
+      lastSystemPromptHash: 'different-hash',
+    }).events) {
+      // drain
+    }
+
+    const resumes = readLog(logPath).filter((e) => e.rpc === 'session/resume');
+    expect(resumes).toHaveLength(2);
+    expect(resumes[0]?.params._meta).toBeUndefined();
+    expect(resumes[1]?.params._meta?.antigravity?.systemPrompt?.append).toBeTruthy();
+  });
+
+  it('reports missingSessionId for both -32603 and -32002 resume failures', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+
+    for (const sid of ['missing-32603', 'missing-32002']) {
+      const events: AgentEvent[] = [];
+      for await (const e of adapter.run({ runId: `r-${sid}`, cwd: dir, prompt: 'hi', sessionId: sid }).events) {
+        events.push(e);
+      }
+      expect(events.at(-1)).toMatchObject({
+        type: 'error',
+        terminationReason: 'failed',
+        missingSessionId: sid,
+      });
+    }
+  });
+
+  it('denies session/request_permission structurally in non-full mode (never -32601)', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_REQ_PERMISSION = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary, accessMode: 'workspace' });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({ runId: 'r-perm', cwd: dir, prompt: 'run' }).events) {
+      events.push(e);
+    }
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    const permReply = readLog(logPath).find((e) => e.id === 900 && e.result);
+    expect(permReply?.result).toEqual({ outcome: { outcome: 'cancelled' } });
+  });
+
+  it('keeps turn alive on agy 1.6.4 steer handoff until steering prompt completes with usage', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_HANG_PROMPT = '1';
+    process.env.MOCK_STEER_HANDOFF = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary, accessMode: 'full', stopGraceMs: 1000 });
+    const run = adapter.run({ runId: 'r-steer-handoff', cwd: dir, prompt: 'initial' });
+    let resolveFirstText: (() => void) | undefined;
+    const firstTextSeen = new Promise<void>((resolve) => {
+      resolveFirstText = resolve;
+    });
+    const eventsPromise = (async () => {
+      const list: AgentEvent[] = [];
+      for await (const e of run.events) {
+        list.push(e);
+        if (e.type === 'text') resolveFirstText?.();
+      }
+      return list;
+    })();
+
+    await firstTextSeen;
+    const steered = await run.steer?.('redirect turn');
+    expect(steered).toBe(true);
+    const events = await eventsPromise;
+    expect(events.some((e) => e.type === 'final_text' && e.content === 'steered final answer')).toBe(true);
+    expect(events.some((e) => e.type === 'usage' && e.inputTokens === 20 && e.reasoningOutputTokens === 3)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+  });
+
+  it('supports steer() and session/cancel via stop()', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_HANG_PROMPT = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary, accessMode: 'full', stopGraceMs: 1000 });
+    const run = adapter.run({ runId: 'r-steer', cwd: dir, prompt: 'work' });
+    const eventsPromise = (async () => {
+      const list: AgentEvent[] = [];
+      for await (const e of run.events) list.push(e);
+      return list;
+    })();
+
+    const steered = await run.steer?.('extra note');
+    expect(steered).toBe(true);
+    await run.stop();
+    const events = await eventsPromise;
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'interrupted' });
+
+    const entries = readLog(logPath);
+    expect(entries.filter((e) => e.rpc === 'session/prompt')).toHaveLength(2);
+    expect(entries.some((e) => e.rpc === 'session/cancel')).toBe(true);
+  });
+
+  it('passes AGY_CLI_DISABLE_AUTO_UPDATE=true on spawned acp subprocess', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({ runId: 'r-env', cwd: dir, prompt: 'ping' }).events) {
+      events.push(e);
+    }
+    expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+    expect(readLog(logPath)[0]?.disableAutoUpdate).toBe('true');
+  });
+});

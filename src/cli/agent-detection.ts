@@ -1,8 +1,10 @@
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { resolveAntigravityBinary } from '../agent/antigravity/binary';
+import type { AgentKind } from '../config/profile-schema';
 
-export type AgentKind = 'claude' | 'codex';
+export type { AgentKind };
 
 export interface DetectedAgent {
   kind: AgentKind;
@@ -59,6 +61,16 @@ export async function detectInstalledAgents(): Promise<DetectedAgent[]> {
     } catch {
       // Missing agents are reported by the caller based on the final count.
     }
+  }
+  try {
+    detected.push({
+      kind: 'antigravity',
+      binaryPath: await resolveAntigravityBinary(undefined, process.env, {
+        includeOfficialDefaults: false,
+      }),
+    });
+  } catch {
+    // Missing or shim-only agy is skipped.
   }
   return detected;
 }

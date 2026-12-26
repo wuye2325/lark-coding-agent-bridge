@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import { capabilityForProfile } from '../agent/capability';
+import { warmAntigravityCatalog } from '../agent/antigravity-catalog';
 import {
   DEFAULT_MODEL,
   normalizeModelSelection,
@@ -176,7 +177,7 @@ type Handler = (args: string, ctx: CommandContext) => Promise<void>;
 
 interface ResumeCandidate {
   scopeId: string;
-  agentId: 'claude' | 'codex';
+  agentId: 'claude' | 'codex' | 'antigravity';
   cwdRealpath: string;
   policyFingerprint: string;
   sessionId?: string;
@@ -686,6 +687,14 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
 
+  if (ctx.controls.profileConfig.agentKind === 'antigravity') {
+    await reply(
+      ctx,
+      'Antigravity CLI 暂不支持原生 `/resume` 历史会话列表。当前聊天会自动续聊；如需开新会话请发送 `/new`。',
+    );
+    return;
+  }
+
   if (ctx.controls.profileConfig.agentKind === 'codex') {
     const identity = ctx.sessionCatalogIdentity;
     const entry =
@@ -799,6 +808,14 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     return;
   }
 
+  if (ctx.controls.profileConfig.agentKind === 'antigravity') {
+    await reply(
+      ctx,
+      'Antigravity CLI 暂不支持原生 `/resume` 历史会话列表。当前聊天会自动续聊；如需开新会话请发送 `/new`。',
+    );
+    return;
+  }
+
   if (ctx.controls.profileConfig.agentKind === 'codex') {
     await reply(ctx, '当前上下文没有可恢复的 Codex thread，请先在当前工作区完成一次运行。');
     return;
@@ -846,7 +863,7 @@ function consumeResumeCandidate(
     candidate.agentId !== identity.agentId ||
     candidate.cwdRealpath !== identity.cwdRealpath ||
     candidate.policyFingerprint !== identity.policyFingerprint ||
-    (identity.agentId === 'claude' && !candidate.sessionId) ||
+    ((identity.agentId === 'claude' || identity.agentId === 'antigravity') && !candidate.sessionId) ||
     (identity.agentId === 'codex' && !candidate.threadId)
   ) {
     return undefined;
@@ -964,16 +981,21 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
   const cwd = effectiveWorkspaceCwd(ctx);
   const sess = ctx.sessions.getRaw(ctx.scope);
   const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
+  const isAntigravity = ctx.controls.profileConfig.agentKind === 'antigravity';
   const catalogEntry =
-    isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
+    (isCodex || isAntigravity) && ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
       : undefined;
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,
-    sessionId: isCodex ? catalogEntry?.threadId : sess?.sessionId,
-    emptySessionText: isCodex ? '(未建立)' : undefined,
-    sessionStale: !isCodex && Boolean(cwd && sess && sess.cwd !== cwd),
+    sessionId: isCodex
+      ? catalogEntry?.threadId
+      : isAntigravity
+        ? catalogEntry?.sessionId
+        : sess?.sessionId,
+    emptySessionText: isCodex || isAntigravity ? '(未建立)' : undefined,
+    sessionStale: !isCodex && !isAntigravity && Boolean(cwd && sess && sess.cwd !== cwd),
     agentName: ctx.agent.displayName,
     runtimeAccess: runtimeAccessStatus(ctx.controls.profileConfig),
     larkCliStatus: await larkCliStatus(ctx),
@@ -1282,10 +1304,7 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
   }
   doctorLastByOperator.set(rateKey, now);
 
-  const capability =
-    ctx.controls.profileConfig.agentKind === 'codex'
-      ? codexCapability(ctx.controls.profileConfig)
-      : claudeCapability(ctx.controls.profileConfig);
+  const capability = capabilityForProfile(ctx.controls.profileConfig);
   const policy = evaluateRunPolicy({
     scope: {
       source: 'im',
@@ -1875,6 +1894,18 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
   }
 }
 
+function warmAntigravityCatalogBounded(
+  opts: Parameters<typeof warmAntigravityCatalog>[0],
+): Promise<void> {
+  return Promise.race([
+    warmAntigravityCatalog(opts).then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2500);
+      timer.unref?.();
+    }),
+  ]);
+}
+
 async function showConfigForm(ctx: CommandContext): Promise<void> {
   await Promise.all([
     ctx.controls.refreshOwner(ctx.channel).catch(() => {}),
@@ -1897,6 +1928,9 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     ctx.controls.profileConfig,
     commandProfilePaths(ctx).profileDir,
   );
+  if (agentKind === 'antigravity') {
+    await warmAntigravityCatalogBounded(catalogOptions.antigravity);
+  }
   const models = resolveAvailableModels(agentKind, catalogOptions);
   const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const card = configFormCard({
@@ -1983,6 +2017,9 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     ctx.controls.profileConfig,
     commandProfilePaths(ctx).profileDir,
   );
+  if (agentKind === 'antigravity') {
+    await warmAntigravityCatalogBounded(catalogOptions.antigravity);
+  }
   const models = resolveAvailableModels(agentKind, catalogOptions);
   const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const rawModel = String(fv.model ?? '').trim();

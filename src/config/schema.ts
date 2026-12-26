@@ -166,7 +166,7 @@ export interface AppPreferences {
   /**
    * How to handle follow-up messages arriving while a run is active on the
    * same scope. `'queue'` (default) waits for the current turn to finish;
-   * `'steer'` injects them into the running turn when supported (Claude Code / Codex).
+   * `'steer'` injects them into the running turn when supported (Claude Code / Codex / Antigravity CLI).
    */
   busyMessageMode?: BusyMessageMode;
   /** Access control — user/chat allowlists + admin gating. See AppAccess. */

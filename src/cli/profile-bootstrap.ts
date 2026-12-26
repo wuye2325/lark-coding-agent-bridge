@@ -1,6 +1,7 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AgentPreflightError } from '../agent/preflight';
+import { resolveAntigravityBinary } from '../agent/antigravity/binary';
 import { createDefaultProfileConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
 import type { AppConfig } from '../config/schema';
 import { resolveWorkingDirectory } from '../policy/workspace';
@@ -14,6 +15,7 @@ export interface BootstrapProfileInput {
   workspace?: string;
   defaultWorkspace?: string;
   codexBinaryPath?: string;
+  antigravityBinaryPath?: string;
   profileDir?: string;
 }
 
@@ -29,12 +31,17 @@ export async function createBootstrapProfileConfig(
     input.agentKind === 'codex'
       ? await createBootstrapCodexConfig(input.codexBinaryPath)
       : undefined;
+  const antigravity =
+    input.agentKind === 'antigravity'
+      ? await createBootstrapAntigravityConfig(input.antigravityBinaryPath)
+      : undefined;
   const profile = createDefaultProfileConfig({
     agentKind: input.agentKind,
     accounts: input.accounts,
     preferences: input.preferences,
     secrets: input.secrets,
     ...(codex ? { codex } : {}),
+    ...(antigravity ? { antigravity } : {}),
   });
   if (workspace) {
     profile.workspaces = {
@@ -76,6 +83,21 @@ export async function createBootstrapCodexConfig(binaryPath: string | undefined)
     });
   }
   return { binaryPath: resolvedBinary };
+}
+
+export async function createBootstrapAntigravityConfig(binaryPath: string | undefined) {
+  try {
+    const resolvedBinary = await resolveAntigravityBinary(binaryPath);
+    return { binaryPath: resolvedBinary };
+  } catch (err) {
+    throw new AgentPreflightError({
+      code: 'agent-binary-not-found',
+      agentId: 'antigravity',
+      agentName: 'Antigravity CLI',
+      command: binaryPath ?? process.env.LARK_CHANNEL_ANTIGRAVITY_BIN ?? 'agy',
+      stderrExcerpt: err instanceof Error ? err.message.slice(0, 500) : undefined,
+    });
+  }
 }
 
 function codexBootstrapBinaryErrorCode(errno: string | undefined) {
