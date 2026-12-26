@@ -101,6 +101,22 @@ export function isAntigravityAuthError(
   return /authentication required|not signed in|not logged in|please log in|sign in/i.test(message);
 }
 
+/**
+ * Identify rate-limit / account-quota errors so the bridge can append a
+ * concise hint pointing administrators to `/usage`.
+ */
+export function isAntigravityQuotaError(
+  code: number | undefined,
+  message: string,
+): boolean {
+  if (isAntigravityAuthError(code, message)) return false;
+  if (isAntigravityMissingSessionError(code, message)) return false;
+  if (code === 429) return true;
+  return /\b429\b|resource_exhausted|quota|rate[- ]?limit|too many requests|limit exceeded/i.test(
+    message,
+  );
+}
+
 export interface AntigravityAcpEventTranslatorOptions {
   onSubagentDispatched?: (info: { rawInput: unknown; rawOutput: string }) => void;
 }

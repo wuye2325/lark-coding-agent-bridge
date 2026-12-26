@@ -15,6 +15,7 @@ import {
   AntigravityAcpEventTranslator,
   isAntigravityAuthError,
   isAntigravityMissingSessionError,
+  isAntigravityQuotaError,
   parseAcpConfigOptions,
   recordValue,
   stringValue,
@@ -631,15 +632,20 @@ export class AntigravityAcpRun implements AgentRun {
         ? isAntigravityMissingSessionError(rpcCode, message)
         : false;
       const stderr = await this.drainStderr();
+      const combined = stderr ? `${message}\n${stderr}` : message;
+      const isQuota = !isAuth && !isMissing && isAntigravityQuotaError(rpcCode, combined);
+      const userMessage = isAuth
+        ? `Antigravity CLI 未登录，请先运行 \`agy login\` 后重试（${truncate(message, 500)}）`
+        : isQuota
+          ? `${truncate(combined, 3900)}\n提示：可能触发账号限流或配额不足，可发送 \`/usage\` 查看账号剩余配额与重置时间。`
+          : truncate(combined, 4096);
       this.emitTerminal({
         type: 'error',
-        message: isAuth
-          ? `Antigravity CLI 未登录，请先运行 \`agy login\` 后重试（${truncate(message, 500)}）`
-          : truncate(stderr ? `${message}\n${stderr}` : message, 4096),
+        message: userMessage,
         terminationReason: 'failed',
         ...(stderr ? { rawError: stderr } : {}),
         ...(isMissing ? { missingSessionId: this.opts.sessionId } : {}),
-        retryable: !isAuth && !isMissing && isTransientTransportError(err),
+        retryable: !isAuth && !isMissing && !isQuota && isTransientTransportError(err),
       });
       this.endStdinIfWritable();
     }

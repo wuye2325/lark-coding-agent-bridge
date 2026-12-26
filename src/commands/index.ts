@@ -89,6 +89,14 @@ import {
   type AntigravitySessionHistoryEntry,
   type ListAntigravityHistoryOptions,
 } from '../session/antigravity-history';
+import {
+  fetchAntigravityUsage,
+  formatAntigravityUsageReport,
+  formatAntigravityUsageSummary,
+  getCachedAntigravityUsage,
+  type AntigravityUsageResult,
+  type FetchAntigravityUsageOptions,
+} from '../agent/antigravity-usage';
 import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog';
 import { isAlive, readAndPrune, resolveTarget } from '../runtime/registry';
 import { readUiSidecar } from '../ui/sidecar';
@@ -172,6 +180,9 @@ export interface CommandContext {
   antigravityHistoryProvider?: (
     options: ListAntigravityHistoryOptions,
   ) => Promise<AntigravitySessionHistoryEntry[]>;
+  antigravityUsageProvider?: (
+    options: FetchAntigravityUsageOptions,
+  ) => Promise<AntigravityUsageResult>;
   claudeHistoryProvider?: (cwd: string, limit: number) => Promise<SessionSummary[]>;
   /** Set when invoked from a CardKit 2.0 form submit. Keys are input `name`s. */
   formValue?: Record<string, unknown>;
@@ -214,6 +225,7 @@ const handlers: Record<string, Handler> = {
   '/ps': handlePs,
   '/exit': handleExit,
   '/doctor': handleDoctor,
+  '/usage': handleUsage,
   '/reconnect': handleReconnect,
   '/doc': handleDoc,
   '/invite': handleInvite,
@@ -233,6 +245,7 @@ const ADMIN_COMMANDS = new Set([
   '/exit',
   '/reconnect',
   '/doctor',
+  '/usage',
   '/cd',
   '/ws',
   '/invite',
@@ -1047,6 +1060,10 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     (isCodex || isAntigravity) && ctx.sessionCatalog && ctx.sessionCatalogIdentity
       ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
       : undefined;
+  const cachedQuota =
+    isAntigravity && ctx.chatMode === 'p2p'
+      ? getCachedAntigravityUsage(ctx.controls.profile)
+      : undefined;
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,
@@ -1067,6 +1084,7 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
     activeScopes: ctx.activeRuns.scopes().filter((scope) => !scope.startsWith('comment:')),
     activeCommentScopes: ctx.activeRuns.scopes().filter((scope) => scope.startsWith('comment:')),
     queue: ctx.processPool?.snapshot(),
+    ...(cachedQuota ? { quotaSummary: formatAntigravityUsageSummary(cachedQuota) } : {}),
     ownerState: formatOwnerState(ctx),
     scope: ctx.scope,
     chatMode: ctx.chatMode,
@@ -1394,6 +1412,10 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
   const runtimeAccess = runtimeAccessStatus(ctx.controls.profileConfig);
+  const quotaCheck =
+    ctx.controls.profileConfig.agentKind === 'antigravity'
+      ? await resolveAntigravityQuotaCheck(ctx)
+      : undefined;
   const doctorReport = (echoCheck: string): string =>
     buildDoctorReport(ctx, {
       workspaceCheck: `ok (${workspace.cwdRealpath})`,
@@ -1401,6 +1423,7 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
         runtimeAccess.label === 'sandbox'
           ? `ok sandbox=${policy.sandbox}`
           : `ok ${runtimeAccess.label}=${policy.permissionMode}`,
+      ...(quotaCheck ? { quotaCheck } : {}),
       echoCheck,
     });
 
@@ -1516,6 +1539,7 @@ function buildDoctorReport(
   opts: {
     workspaceCheck?: string;
     policyCheck?: string;
+    quotaCheck?: string;
     echoCheck?: string;
   } = {},
 ): string {
@@ -1547,6 +1571,7 @@ function buildDoctorReport(
     `run executor: ${ctx.runExecutor ? 'available' : 'unavailable'}`,
     ...(opts.workspaceCheck ? [`workspace check: ${opts.workspaceCheck}`] : []),
     ...(opts.policyCheck ? [`policy check: ${opts.policyCheck}`] : []),
+    ...(opts.quotaCheck ? [`quota check: ${opts.quotaCheck}`] : []),
     ...(opts.echoCheck ? [`agent echo check: ${opts.echoCheck}`] : []),
   ].join('\n');
 }
@@ -1564,6 +1589,47 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
   if (state.terminal === 'running') return 'pending';
   if (state.terminal === 'done') return 'empty';
   return state.terminal;
+}
+
+async function handleUsage(_args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.agentKind !== 'antigravity') {
+    await reply(ctx, '当前仅 Antigravity CLI 支持 `/usage` 账号配额查询。');
+    return;
+  }
+
+  const isP2p = ctx.chatMode === 'p2p';
+  if (!isP2p) {
+    await reply(ctx, '🔍 正在查询账号配额，结果将私信发给你。');
+  }
+
+  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
+  const result = await provider({
+    binary: ctx.controls.profileConfig.antigravity?.binaryPath,
+    cacheKey: ctx.controls.profile,
+    force: true,
+  });
+  const text = result.ok
+    ? formatAntigravityUsageReport(result.snapshot)
+    : `查询 Antigravity 账号配额失败：${result.error}`;
+
+  if (isP2p) {
+    await reply(ctx, text);
+    return;
+  }
+  await ctx.channel.send(ctx.msg.senderId, { text });
+}
+
+async function resolveAntigravityQuotaCheck(ctx: CommandContext): Promise<string> {
+  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
+  try {
+    const result = await provider({
+      binary: ctx.controls.profileConfig.antigravity?.binaryPath,
+      cacheKey: ctx.controls.profile,
+    });
+    return result.ok ? formatAntigravityUsageSummary(result.snapshot) : `unavailable (${result.error})`;
+  } catch (err) {
+    return `unavailable (${err instanceof Error ? err.message : String(err)})`;
+  }
 }
 
 async function handleHelp(_args: string, ctx: CommandContext): Promise<void> {

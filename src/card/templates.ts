@@ -188,6 +188,8 @@ export interface StatusInfo {
   activeScopes?: string[];
   activeCommentScopes?: string[];
   queue?: { active: number; waiting: number; cap: number };
+  /** Optional cached account quota summary (only populated in p2p when warm). */
+  quotaSummary?: string;
   ownerState: string;
   /** Session scope (= chatId or chatId:threadId in topic groups). */
   scope: string;
@@ -245,6 +247,7 @@ export function statusCard(info: StatusInfo): object {
           `**comment runs**: ${info.activeCommentScopes.map((scope) => `\`${escapeCode(scope)}\``).join(', ')}`,
         ]
       : []),
+    ...(info.quotaSummary ? [`**quota**: ${escapeMd(info.quotaSummary)}`] : []),
     `<font color='grey'>**owner API**: ${escapeMd(info.ownerState)}</font>`,
   ];
 
@@ -412,6 +415,7 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
     '- `/exit <id|#>` — 关掉指定 bot（用 `/ps` 看 id/序号）',
     '- `/reconnect` — 强制重连 WebSocket（网络抖动后 bot 没反应时用）',
     `- \`/doctor [描述]\` — 把日志和描述交给 ${escapedAgentName} 自助诊断`,
+    '- `/usage` — 查看账号配额剩余与重置时间（仅 Antigravity，管理员）',
     '- `/help` — 本帮助',
   ];
 
@@ -427,7 +431,7 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
     [
       md(coreLines.join('\n')),
       collapsibleSection({
-        title: '**配置、管理与诊断命令**（11 项）',
+        title: `**配置、管理与诊断命令**（${adminLines.length} 项）`,
         expanded: false,
         elements: [md(adminLines.join('\n'), 'notation')],
       }),
