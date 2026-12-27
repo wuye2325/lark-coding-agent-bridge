@@ -1,11 +1,17 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import type { AccessMode } from '../../config/permissions';
+import { log } from '../../core/logger';
 import { mergeProcessEnv } from '../../platform/spawn';
 import { SpawnFailed } from '../../runtime/errors';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
-import { AgentPreflightError, checkAgentAvailability, type AgentAvailability } from '../preflight';
+import {
+  AgentPreflightError,
+  checkAgentAvailability,
+  type AgentAvailability,
+  type AgentPreflightDiagnostic,
+} from '../preflight';
 import type {
   AgentAdapter,
   AgentBotIdentity,
@@ -15,11 +21,14 @@ import type {
 import { AntigravityAcpRun } from './acp-run';
 import { AGY_PROBE_ENV, antigravitySessionExists, resolveAntigravityBinary } from './binary';
 
+const DEFAULT_AUTH_CACHE_TTL_MS = 5 * 60_000;
+
 export interface AntigravityAdapterOptions {
   binaryPath?: string;
   accessMode?: AccessMode;
   stopGraceMs?: number;
   imageInlineMaxBytes?: number;
+  authCacheTtlMs?: number;
   larkChannel?: LarkChannelEnvContext;
 }
 
@@ -31,8 +40,10 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly defaultAccessMode: AccessMode;
   private readonly defaultStopGraceMs: number;
   private readonly imageInlineMaxBytes: number | undefined;
+  private readonly authCacheTtlMs: number;
   private readonly larkChannel: LarkChannelEnvContext | undefined;
   private resolvedBinary: string | undefined;
+  private authVerifiedCache: { binary: string; expiresAt: number } | undefined;
   private botIdentity: AgentBotIdentity | undefined;
 
   constructor(opts: AntigravityAdapterOptions = {}) {
@@ -40,6 +51,7 @@ export class AntigravityAdapter implements AgentAdapter {
     this.defaultAccessMode = opts.accessMode ?? 'full';
     this.defaultStopGraceMs = opts.stopGraceMs ?? 5000;
     this.imageInlineMaxBytes = opts.imageInlineMaxBytes;
+    this.authCacheTtlMs = opts.authCacheTtlMs ?? DEFAULT_AUTH_CACHE_TTL_MS;
     this.larkChannel = opts.larkChannel;
   }
 
@@ -80,8 +92,25 @@ export class AntigravityAdapter implements AgentAdapter {
     });
     if (!versionCheck.ok) return versionCheck;
 
+    const now = Date.now();
+    if (
+      this.authCacheTtlMs > 0 &&
+      this.authVerifiedCache &&
+      this.authVerifiedCache.binary === binary &&
+      now < this.authVerifiedCache.expiresAt
+    ) {
+      return versionCheck;
+    }
+
     const authCheck = await checkAntigravityAuth(binary, this.displayName);
     if (!authCheck.ok) return authCheck;
+
+    if (this.authCacheTtlMs > 0) {
+      this.authVerifiedCache = {
+        binary,
+        expiresAt: Date.now() + this.authCacheTtlMs,
+      };
+    }
 
     return versionCheck;
   }
@@ -89,8 +118,22 @@ export class AntigravityAdapter implements AgentAdapter {
   async prepareRun(): Promise<void> {
     const availability = await this.checkAvailability();
     if (!availability.ok) {
+      // 瞬态网络/代理抖动导致 `agy login --status` 失败或超时时，不在 preflight
+      // 阶段硬拦截，交由实际 `agy acp` 进程处理并上报真实执行错误。
+      if (isTransientAuthCheckFailure(availability.diagnostic)) {
+        log.warn('antigravity', 'auth-preflight-degraded', {
+          code: availability.diagnostic.code,
+          args: availability.diagnostic.args,
+          exitCode: availability.diagnostic.exitCode,
+          signal: availability.diagnostic.signal,
+          stderrExcerpt: availability.diagnostic.stderrExcerpt,
+        });
+        return;
+      }
       throw new SpawnFailed(
-        'antigravity binary check failed',
+        availability.diagnostic.code === 'agent-not-authenticated'
+          ? 'antigravity authentication check failed'
+          : 'antigravity binary check failed',
         availability.error,
         availability.diagnostic.code,
         availability.diagnostic,
@@ -139,6 +182,14 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 }
 
+function isTransientAuthCheckFailure(diagnostic: AgentPreflightDiagnostic): boolean {
+  if (diagnostic.args?.[0] !== 'login') return false;
+  return (
+    diagnostic.code === 'agent-auth-check-failed' ||
+    diagnostic.code === 'agent-version-check-timeout'
+  );
+}
+
 function checkAntigravityAuth(binary: string, agentName: string): Promise<AgentAvailability> {
   return new Promise((resolve) => {
     execFile(
@@ -169,7 +220,7 @@ function checkAntigravityAuth(binary: string, agentName: string): Promise<AgentA
           ? ('agent-not-authenticated' as const)
           : killed || signal === 'SIGTERM'
             ? ('agent-version-check-timeout' as const)
-            : ('agent-version-check-nonzero-exit' as const);
+            : ('agent-auth-check-failed' as const);
         const diagnostic = {
           code,
           agentId: 'antigravity' as const,

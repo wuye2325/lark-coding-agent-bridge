@@ -470,7 +470,9 @@ export const log = {
     // captures the *actual* server-side reason, not just "status code 400".
     const apiData = (err as { response?: { data?: unknown } })?.response?.data;
     const apiStatus = (err as { response?: { status?: unknown } })?.response?.status;
+    const diagnosticFields = extractDiagnosticFields(err);
     emit('error', phase, 'fail', {
+      ...diagnosticFields,
       ...fields,
       err: message,
       apiStatus,
@@ -479,6 +481,30 @@ export const log = {
     });
   },
 };
+
+function extractDiagnosticFields(err: unknown, depth = 0): LogFields {
+  if (!err || typeof err !== 'object' || depth > 2) return {};
+  const raw = (err as { diagnostic?: unknown }).diagnostic;
+  if (raw && typeof raw === 'object') {
+    const diag = raw as {
+      code?: unknown;
+      args?: unknown;
+      exitCode?: unknown;
+      signal?: unknown;
+      stderrExcerpt?: unknown;
+    };
+    return {
+      ...(typeof diag.code === 'string' ? { diagnosticCode: diag.code } : {}),
+      ...(Array.isArray(diag.args) && diag.args.length > 0 ? { args: diag.args } : {}),
+      ...(typeof diag.exitCode === 'number' ? { exitCode: diag.exitCode } : {}),
+      ...(typeof diag.signal === 'string' && diag.signal ? { signal: diag.signal } : {}),
+      ...(typeof diag.stderrExcerpt === 'string' && diag.stderrExcerpt
+        ? { stderrExcerpt: diag.stderrExcerpt }
+        : {}),
+    };
+  }
+  return extractDiagnosticFields((err as { cause?: unknown }).cause, depth + 1);
+}
 
 export function configureLogger(opts: Partial<LoggerOptions>): void {
   if (stream) {

@@ -128,6 +128,7 @@ describe('agent preflight diagnostics', () => {
       ['agent-version-check-timeout', '✗ 本地 Codex CLI 不可用：`codex --version` 超时未返回。'],
       ['agent-version-check-nonzero-exit', '✗ 本地 Codex CLI 不可用：`codex --version` 退出码为 42。'],
       ['agent-version-check-empty-output', '✗ 本地 Codex CLI 不可用：`codex --version` 没有返回版本信息。'],
+      ['agent-auth-check-failed', '✗ 本地 Codex CLI 登录状态校验失败：`codex --version` 无法确认凭据（退出码：42）。'],
     ] as const;
 
     for (const [code, firstLine] of cases) {

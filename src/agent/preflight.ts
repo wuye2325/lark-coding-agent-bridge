@@ -12,7 +12,8 @@ export type AgentPreflightErrorCode =
   | 'agent-version-check-signaled'
   | 'agent-version-check-nonzero-exit'
   | 'agent-version-check-empty-output'
-  | 'agent-not-authenticated';
+  | 'agent-not-authenticated'
+  | 'agent-auth-check-failed';
 
 export interface AgentPreflightDiagnostic {
   code: AgentPreflightErrorCode;
@@ -272,6 +273,13 @@ export function formatAgentPreflightDiagnostic(diagnostic: AgentPreflightDiagnos
         diagnostic.agentId === 'antigravity'
           ? '请先在终端运行 `agy login` 完成登录，再重试。'
           : `请先完成 ${diagnostic.agentName} 登录，再重试。`,
+        `错误码：${diagnostic.code}`,
+      ].join('\n');
+    case 'agent-auth-check-failed':
+      return [
+        `✗ 本地 ${diagnostic.agentName} 登录状态校验失败：\`${command}\` 无法确认凭据（退出码：${diagnostic.exitCode ?? 'unknown'}）。`,
+        '',
+        '可能是网络或代理波动导致 OAuth 校验失败，请检查网络/代理或在终端运行同一命令确认。',
         `错误码：${diagnostic.code}`,
       ].join('\n');
   }

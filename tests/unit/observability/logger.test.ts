@@ -314,6 +314,41 @@ describe('profile logger observability', () => {
     delete process.env.LARK_CHANNEL_TELEMETRY_MODULE;
   });
 
+  it('surfaces preflight diagnostic fields in log.fail records', async () => {
+    const tmp = await createTmpProfile('logger-preflight-diag-');
+    cleanups.push(tmp.cleanup);
+    const logsDir = join(tmp.profile, 'logs');
+
+    configureLogger({
+      logsDir,
+      now: () => new Date('2026-05-25T00:00:00.000Z'),
+    });
+
+    const err = Object.assign(new Error('antigravity binary check failed'), {
+      diagnostic: {
+        code: 'agent-auth-check-failed',
+        agentId: 'antigravity',
+        agentName: 'Antigravity CLI',
+        command: '/mock/bin/agy',
+        args: ['login', '--status'],
+        exitCode: 1,
+        signal: 'SIGTERM',
+        stderrExcerpt: 'Post "https://oauth2.googleapis.com/token": context deadline exceeded',
+      },
+    });
+
+    log.fail('run-flow', err, { step: 'spawn' });
+    await flushLogger();
+
+    const text = await readFile(join(logsDir, 'bridge-20260525.jsonl'), 'utf8');
+    const entry = JSON.parse(text.trim()) as Record<string, unknown>;
+    expect(entry.diagnosticCode).toBe('agent-auth-check-failed');
+    expect(entry.args).toEqual(['login', '--status']);
+    expect(entry.exitCode).toBe(1);
+    expect(entry.signal).toBe('SIGTERM');
+    expect(entry.stderrExcerpt).toContain('oauth2.googleapis.com');
+  });
+
   it('declares the required low-sensitivity event names', () => {
     expect(REQUIRED_OBSERVABILITY_EVENTS).toEqual(
       expect.arrayContaining([
