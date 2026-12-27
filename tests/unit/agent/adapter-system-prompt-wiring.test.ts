@@ -9,7 +9,11 @@ const spawnMock = vi.hoisted(() => ({
 
 vi.mock('../../../src/platform/spawn', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/platform/spawn')>();
-  return { ...actual, spawnProcess: spawnMock.spawnProcess };
+  return {
+    ...actual,
+    spawnProcess: spawnMock.spawnProcess,
+    spawnProcessTree: spawnMock.spawnProcess,
+  };
 });
 
 import {

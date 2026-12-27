@@ -5,7 +5,8 @@ import type { SandboxMode } from '../../config/profile-schema';
 import { log } from '../../core/logger';
 import {
   isWindowsCommandNotFoundLine,
-  spawnProcess,
+  spawnProcessTree,
+  terminateProcessTree,
   type SpawnedProcessByStdio,
 } from '../../platform/spawn';
 import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
@@ -130,7 +131,7 @@ export class CodexAppServerRun implements AgentRun {
         ? ['-c', `model_reasoning_effort=${JSON.stringify(opts.reasoningEffort)}`]
         : []),
     ];
-    this.child = spawnProcess(opts.binary, args, {
+    this.child = spawnProcessTree(opts.binary, args, {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -208,9 +209,7 @@ export class CodexAppServerRun implements AgentRun {
     this.stopRequested = true;
     this.terminating = true;
     this.rejectPending();
-    if (this.child.pid !== undefined) {
-      this.child.kill('SIGKILL');
-    }
+    terminateProcessTree(this.child, 'SIGKILL');
     this.child.stdout.destroy();
     this.child.stderr.destroy();
     this.child.stdin.destroy();
@@ -233,43 +232,47 @@ export class CodexAppServerRun implements AgentRun {
     const deadline = Date.now() + graceMs;
     const remainingMs = (): number => Math.max(0, deadline - Date.now());
 
-    if (!this.activeTurnId && this.turnStartPromise) {
-      const turnStartWaitMs = Math.min(
-        remainingMs(),
-        STOP_TURN_START_WAIT_CAP_MS,
-        Math.max(10, Math.floor(graceMs * 0.2)),
-      );
-      if (turnStartWaitMs > 0) {
-        await this.waitForTurnStart(turnStartWaitMs);
+    if (!this.terminating && !this.completed) {
+      if (!this.activeTurnId && this.turnStartPromise) {
+        const turnStartWaitMs = Math.min(
+          remainingMs(),
+          STOP_TURN_START_WAIT_CAP_MS,
+          Math.max(10, Math.floor(graceMs * 0.2)),
+        );
+        if (turnStartWaitMs > 0) {
+          await this.waitForTurnStart(turnStartWaitMs);
+        }
       }
-    }
 
-    let sentInterrupt = false;
-    if (!this.exited() && this.threadId && this.activeTurnId) {
-      sentInterrupt = true;
-      const remaining = remainingMs();
-      const interruptWaitMs = remaining > 0 ? Math.max(1, Math.floor(remaining * 0.4)) : 0;
-      void this.request(
-        'turn/interrupt',
-        {
-          threadId: this.threadId,
-          turnId: this.activeTurnId,
-        },
-        Math.max(1, interruptWaitMs),
-      ).catch(() => {
-        /* process shutdown follows */
-      });
-      if (interruptWaitMs > 0) {
-        await this.waitForExit(interruptWaitMs);
+      let sentInterrupt = false;
+      if (!this.exited() && this.threadId && this.activeTurnId) {
+        sentInterrupt = true;
+        const remaining = remainingMs();
+        const interruptWaitMs = remaining > 0 ? Math.max(1, Math.floor(remaining * 0.4)) : 0;
+        void this.request(
+          'turn/interrupt',
+          {
+            threadId: this.threadId,
+            turnId: this.activeTurnId,
+          },
+          Math.max(1, interruptWaitMs),
+        ).catch(() => {
+          /* process shutdown follows */
+        });
+        if (interruptWaitMs > 0) {
+          await this.waitForExit(interruptWaitMs);
+        }
       }
-    }
 
-    if (!this.exited()) {
+      if (!this.exited()) {
+        this.endStdinIfWritable();
+        if (!sentInterrupt) {
+          const eofWaitMs = Math.min(remainingMs(), 100);
+          if (eofWaitMs > 0) await this.waitForExit(eofWaitMs);
+        }
+      }
+    } else {
       this.endStdinIfWritable();
-      if (!sentInterrupt) {
-        const eofWaitMs = Math.min(remainingMs(), 100);
-        if (eofWaitMs > 0) await this.waitForExit(eofWaitMs);
-      }
     }
 
     if (!this.exited()) {
@@ -278,14 +281,14 @@ export class CodexAppServerRun implements AgentRun {
         pid: this.child.pid ?? null,
         graceMs: remainingMs(),
       });
-      if (this.child.pid !== undefined) this.child.kill('SIGTERM');
+      terminateProcessTree(this.child, 'SIGTERM');
       if (!(await this.waitForExit(remainingMs()))) {
         log.warn('agent', 'stop-sigkill', {
           runId: this.runId,
           pid: this.child.pid ?? null,
           reason: 'grace-period-expired',
         });
-        if (this.child.pid !== undefined) this.child.kill('SIGKILL');
+        terminateProcessTree(this.child, 'SIGKILL');
       }
     }
 
@@ -355,7 +358,7 @@ export class CodexAppServerRun implements AgentRun {
         if (isWindowsCommandNotFoundLine(line)) {
           this.runtimeError = new Error(`failed to spawn codex: ${line.trim()}`);
           this.child.stdout.destroy();
-          if (this.child.pid !== undefined) this.child.kill();
+          terminateProcessTree(this.child, 'SIGKILL');
         }
         nl = stderrBuffer.indexOf('\n');
       }
@@ -582,7 +585,7 @@ export class CodexAppServerRun implements AgentRun {
       ...(enriched.retryable ? { retryable: true } : {}),
     });
     if (killIfAlive && this.child.pid !== undefined && !this.exited()) {
-      this.child.kill('SIGTERM');
+      terminateProcessTree(this.child, 'SIGTERM');
     }
   }
 

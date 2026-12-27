@@ -7,7 +7,8 @@ import type { AccessMode } from '../../config/permissions';
 import { log } from '../../core/logger';
 import {
   isWindowsCommandNotFoundLine,
-  spawnProcess,
+  spawnProcessTree,
+  terminateProcessTree,
   type SpawnedProcessByStdio,
 } from '../../platform/spawn';
 import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
@@ -140,7 +141,7 @@ export class AntigravityAcpRun implements AgentRun {
     });
 
     const args = buildAcpArgs(opts.accessMode);
-    this.child = spawnProcess(opts.binary, args, {
+    this.child = spawnProcessTree(opts.binary, args, {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -257,7 +258,7 @@ export class AntigravityAcpRun implements AgentRun {
     this.resolveSessionReady?.();
     this.resolveAllPromptsDone?.();
     this.rejectPending();
-    if (this.child.pid !== undefined) this.child.kill('SIGKILL');
+    terminateProcessTree(this.child, 'SIGKILL');
     this.child.stdout.destroy();
     this.child.stderr.destroy();
     this.child.stdin.destroy();
@@ -281,16 +282,20 @@ export class AntigravityAcpRun implements AgentRun {
     const deadline = Date.now() + graceMs;
     const remainingMs = (): number => Math.max(0, deadline - Date.now());
 
-    if (!this.exited() && this.sessionId) {
-      this.notify('session/cancel', { sessionId: this.sessionId });
-      const cancelWaitMs = Math.min(remainingMs(), Math.max(100, Math.floor(graceMs * 0.4)));
-      if (cancelWaitMs > 0) await this.waitForExit(cancelWaitMs);
-    }
+    if (!this.terminating && !this.completed) {
+      if (!this.exited() && this.sessionId) {
+        this.notify('session/cancel', { sessionId: this.sessionId });
+        const cancelWaitMs = Math.min(remainingMs(), Math.max(100, Math.floor(graceMs * 0.4)));
+        if (cancelWaitMs > 0) await this.waitForExit(cancelWaitMs);
+      }
 
-    if (!this.exited()) {
+      if (!this.exited()) {
+        this.endStdinIfWritable();
+        const eofWaitMs = Math.min(remainingMs(), 400);
+        if (eofWaitMs > 0) await this.waitForExit(eofWaitMs);
+      }
+    } else {
       this.endStdinIfWritable();
-      const eofWaitMs = Math.min(remainingMs(), 400);
-      if (eofWaitMs > 0) await this.waitForExit(eofWaitMs);
     }
 
     if (!this.exited()) {
@@ -300,7 +305,7 @@ export class AntigravityAcpRun implements AgentRun {
         pid: this.child.pid ?? null,
         graceMs: remainingMs(),
       });
-      if (this.child.pid !== undefined) this.child.kill('SIGTERM');
+      terminateProcessTree(this.child, 'SIGTERM');
       if (!(await this.waitForExit(remainingMs()))) {
         log.warn('agent', 'stop-sigkill', {
           agent: 'antigravity',
@@ -308,7 +313,7 @@ export class AntigravityAcpRun implements AgentRun {
           pid: this.child.pid ?? null,
           reason: 'grace-period-expired',
         });
-        if (this.child.pid !== undefined) this.child.kill('SIGKILL');
+        terminateProcessTree(this.child, 'SIGKILL');
       }
     }
 
@@ -376,7 +381,7 @@ export class AntigravityAcpRun implements AgentRun {
         if (isWindowsCommandNotFoundLine(line)) {
           this.runtimeError = new Error(`failed to spawn agy: ${line.trim()}`);
           this.child.stdout.destroy();
-          if (this.child.pid !== undefined) this.child.kill();
+          terminateProcessTree(this.child, 'SIGKILL');
         }
         nl = stderrBuffer.indexOf('\n');
       }

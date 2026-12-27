@@ -58,7 +58,7 @@ export interface RunExecution {
   getRunTopic(): Promise<string | undefined>;
 }
 
-const DEFAULT_POST_DONE_EXIT_GRACE_MS = 2000;
+const DEFAULT_POST_DONE_EXIT_GRACE_MS = 5000;
 const DEFAULT_MAX_TRANSPORT_RETRIES = 1;
 const DEFAULT_TRANSPORT_RETRY_DELAY_MS = 2000;
 
@@ -235,26 +235,32 @@ export class RunExecutor {
       const terminal = forcedTerminal;
       stopping = new Promise<void>((resolve) => {
         let reaped = false;
-        const reap = async (): Promise<void> => {
+        const reap = async (forced: boolean): Promise<void> => {
           if (reaped) return;
           reaped = true;
           if (reapTimer) clearTimeout(reapTimer);
-          try {
-            run.destroy?.();
-          } catch (err) {
-            log.fail('run', err, dimensions);
+          if (forced) {
+            try {
+              run.destroy?.();
+            } catch (err) {
+              log.fail('run', err, dimensions);
+            }
+            log.warn('run', 'forced-cleanup', dimensions);
           }
-          log.warn('run', 'forced-cleanup', dimensions);
           await captureRunTopic();
           await fanout.forceFinish(terminal);
           await cleanup(false);
           resolve();
         };
-        reapTimer = setTimeout(() => { void reap(); },
+        reapTimer = setTimeout(() => { void reap(true); },
           (input.stopGraceMs ?? 5000) + this.stopReapGraceMs);
         void run.stop().then(async () => {
-          await run.waitForExit(this.stopReapGraceMs);
-        }).catch((err) => { log.fail('run', err, dimensions); }).finally(() => { void reap(); });
+          const exited = await run.waitForExit(this.stopReapGraceMs);
+          await reap(!exited);
+        }).catch(async (err) => {
+          log.fail('run', err, dimensions);
+          await reap(true);
+        });
       });
       return stopping;
     };

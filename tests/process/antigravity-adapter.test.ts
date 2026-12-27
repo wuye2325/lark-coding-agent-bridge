@@ -299,7 +299,23 @@ if (args[0] === 'acp') {
           },
         },
       });
+      if (process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE) {
+        const { spawn } = require('node:child_process');
+        const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+        fs.writeFileSync(process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE, String(grand.pid));
+        grand.unref();
+      }
+      if (process.env.MOCK_HOLD_AFTER_DONE === '1') {
+        process.on('SIGTERM', () => {
+          log({ signal: 'SIGTERM' });
+          process.exit(0);
+        });
+        setInterval(() => {}, 1000);
+      }
       if (process.env.MOCK_HANG_PROMPT === '1') {
+        if (process.env.MOCK_IGNORE_CANCEL === '1') {
+          setInterval(() => {}, 1000);
+        }
         return;
       }
       send({
@@ -318,6 +334,7 @@ if (args[0] === 'acp') {
       return;
     }
     if (msg.method === 'session/cancel') {
+      if (process.env.MOCK_IGNORE_CANCEL === '1') return;
       if (activePromptId !== null) {
         send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'cancelled' } });
       }
@@ -612,4 +629,153 @@ describe('AntigravityAdapter process tests', () => {
       else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
     }
   });
+
+  it('skips session/cancel and eofWait when stop() is called after terminal done', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    process.env.MOCK_HOLD_AFTER_DONE = '1';
+    try {
+      const binary = writeMockAgy(dir, logPath);
+      const adapter = new AntigravityAdapter({ binaryPath: binary, stopGraceMs: 2_000 });
+      const run = adapter.run({ runId: 'r-post-done-stop', cwd: dir, prompt: 'hello' });
+      const events: AgentEvent[] = [];
+      for await (const e of run.events) {
+        events.push(e);
+      }
+      expect(events.at(-1)).toMatchObject({ type: 'done', terminationReason: 'normal' });
+
+      const startedAt = Date.now();
+      await run.stop();
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(elapsedMs).toBeLessThan(700);
+      const entries = readLog(logPath);
+      expect(entries.some((e) => e.rpc === 'session/cancel')).toBe(false);
+      expect(entries.some((e) => e.signal === 'SIGTERM')).toBe(true);
+    } finally {
+      delete process.env.MOCK_HOLD_AFTER_DONE;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reaps spawned grandchildren on stop() but leaves background processes intact on normal exit',
+    async () => {
+      const isAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+        }
+      };
+      const waitDead = async (pid: number): Promise<boolean> => {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          if (!isAlive(pid)) return true;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return !isAlive(pid);
+      };
+
+      // Case 1: stop() reaps grandchild
+      const dir1 = makeTempDir();
+      const logPath1 = join(dir1, 'log.jsonl');
+      const pidFile1 = join(dir1, 'grandchild.pid');
+      process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE = pidFile1;
+      process.env.MOCK_HANG_PROMPT = '1';
+      process.env.MOCK_IGNORE_CANCEL = '1';
+      let pid1 = 0;
+      try {
+        const binary = writeMockAgy(dir1, logPath1);
+        const adapter = new AntigravityAdapter({ binaryPath: binary, stopGraceMs: 150 });
+        const run = adapter.run({ runId: 'r-tree-stop', cwd: dir1, prompt: 'hang' });
+        const iter = run.events[Symbol.asyncIterator]();
+        await iter.next(); // system
+        await iter.next(); // thinking
+        const deadline = Date.now() + 2000;
+        while (!pid1 && Date.now() < deadline) {
+          try {
+            pid1 = Number(readFileSync(pidFile1, 'utf8').trim());
+          } catch {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        }
+        expect(pid1).toBeGreaterThan(0);
+        expect(isAlive(pid1)).toBe(true);
+
+        await run.stop();
+        await iter.return?.();
+        expect(await waitDead(pid1)).toBe(true);
+      } finally {
+        delete process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE;
+        delete process.env.MOCK_HANG_PROMPT;
+        delete process.env.MOCK_IGNORE_CANCEL;
+        if (pid1 && isAlive(pid1)) {
+          try { process.kill(pid1, 'SIGKILL'); } catch { /* ignore */ }
+        }
+      }
+
+      // Case 2: destroy() reaps grandchild
+      const dirDestroy = makeTempDir();
+      const logPathDestroy = join(dirDestroy, 'log.jsonl');
+      const pidFileDestroy = join(dirDestroy, 'grandchild.pid');
+      process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE = pidFileDestroy;
+      process.env.MOCK_HANG_PROMPT = '1';
+      process.env.MOCK_IGNORE_CANCEL = '1';
+      let pidDestroy = 0;
+      try {
+        const binary = writeMockAgy(dirDestroy, logPathDestroy);
+        const adapter = new AntigravityAdapter({ binaryPath: binary });
+        const run = adapter.run({ runId: 'r-tree-destroy', cwd: dirDestroy, prompt: 'hang' });
+        const iter = run.events[Symbol.asyncIterator]();
+        await iter.next(); // system
+        await iter.next(); // thinking
+        const deadline = Date.now() + 2000;
+        while (!pidDestroy && Date.now() < deadline) {
+          try {
+            pidDestroy = Number(readFileSync(pidFileDestroy, 'utf8').trim());
+          } catch {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        }
+        expect(pidDestroy).toBeGreaterThan(0);
+        expect(isAlive(pidDestroy)).toBe(true);
+
+        run.destroy?.();
+        await iter.return?.();
+        expect(await waitDead(pidDestroy)).toBe(true);
+      } finally {
+        delete process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE;
+        delete process.env.MOCK_HANG_PROMPT;
+        delete process.env.MOCK_IGNORE_CANCEL;
+        if (pidDestroy && isAlive(pidDestroy)) {
+          try { process.kill(pidDestroy, 'SIGKILL'); } catch { /* ignore */ }
+        }
+      }
+
+      // Case 3: normal exit does not kill background grandchild
+      const dir2 = makeTempDir();
+      const logPath2 = join(dir2, 'log.jsonl');
+      const pidFile2 = join(dir2, 'grandchild.pid');
+      process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE = pidFile2;
+      let pid2 = 0;
+      try {
+        const binary = writeMockAgy(dir2, logPath2);
+        const adapter = new AntigravityAdapter({ binaryPath: binary });
+        const run = adapter.run({ runId: 'r-tree-normal', cwd: dir2, prompt: 'normal' });
+        for await (const _e of run.events) {
+          // drain
+        }
+        expect(await run.waitForExit(2000)).toBe(true);
+        pid2 = Number(readFileSync(pidFile2, 'utf8').trim());
+        expect(pid2).toBeGreaterThan(0);
+        expect(isAlive(pid2)).toBe(true);
+      } finally {
+        delete process.env.MOCK_SPAWN_GRANDCHILD_PID_FILE;
+        if (pid2 && isAlive(pid2)) {
+          try { process.kill(pid2, 'SIGKILL'); } catch { /* ignore */ }
+        }
+      }
+    },
+  );
 });

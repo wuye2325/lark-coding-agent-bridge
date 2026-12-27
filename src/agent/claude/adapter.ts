@@ -9,7 +9,8 @@ import { claudeSessionExists } from '../../session/history';
 import {
   isWindowsCommandNotFoundLine,
   mergeProcessEnv,
-  spawnProcess,
+  spawnProcessTree,
+  terminateProcessTree,
   type SpawnedProcessByStdio,
 } from '../../platform/spawn';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
@@ -103,7 +104,7 @@ export class ClaudeAdapter implements AgentAdapter {
     if (opts.model) args.push('--model', opts.model);
     if (opts.reasoningEffort) args.push('--effort', opts.reasoningEffort);
 
-    const child = spawnProcess(this.binary, args, {
+    const child = spawnProcessTree(this.binary, args, {
       cwd: opts.cwd,
       env: mergeProcessEnv(process.env, buildLarkChannelEnv(this.larkChannel, opts.callbackToken)),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -136,7 +137,7 @@ export class ClaudeAdapter implements AgentAdapter {
         if (isWindowsCommandNotFoundLine(line)) {
           runtimeError = new Error(`failed to spawn claude: ${line.trim()}`);
           child.stdout.destroy();
-          child.kill();
+          terminateProcessTree(child, 'SIGKILL');
         }
         nl = stderrBuffer.indexOf('\n');
       }
@@ -181,7 +182,7 @@ export class ClaudeAdapter implements AgentAdapter {
       },
       destroy() {
         state.finished = true;
-        child.kill('SIGKILL');
+        terminateProcessTree(child, 'SIGKILL');
         child.stdout.destroy();
         child.stderr.destroy();
         child.stdin.destroy();
@@ -191,7 +192,7 @@ export class ClaudeAdapter implements AgentAdapter {
         if (child.stdin.writable) child.stdin.end();
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
-        child.kill('SIGTERM');
+        terminateProcessTree(child, 'SIGTERM');
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             if (child.exitCode === null && child.signalCode === null) {
@@ -200,7 +201,7 @@ export class ClaudeAdapter implements AgentAdapter {
                 graceMs: stopGraceMs,
                 reason: 'grace-period-expired',
               });
-              child.kill('SIGKILL');
+              terminateProcessTree(child, 'SIGKILL');
             }
             resolve();
           }, stopGraceMs);

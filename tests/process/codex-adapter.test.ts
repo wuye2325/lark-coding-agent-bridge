@@ -826,6 +826,48 @@ describe('CodexAdapter app-server process contract', () => {
     expect(sigtermWaitMs).toBeGreaterThanOrEqual(1_100);
   }, 10_000);
 
+  it('skips turn/interrupt and eofWait when stop() is called after terminal done', async () => {
+    const fake = await createFakeAppServer({
+      threadId: 'thread-post-done-stop',
+      turnId: 'turn-post-done-1',
+      keepAlive: true,
+      notifications: [
+        {
+          method: 'turn/completed',
+          params: {
+            threadId: 'thread-post-done-stop',
+            turn: { id: 'turn-post-done-1', status: 'completed' },
+          },
+        },
+      ],
+    });
+    cleanup.push(fake.dir);
+    const run = new CodexAdapter({
+      binary: fake.path,
+      profileStateDir: fake.dir,
+      stopGraceMs: 2_000,
+    }).run({
+      runId: 'run-post-done-stop',
+      prompt: 'hello',
+      cwd: await realpath(fake.dir),
+    });
+
+    const events = await collect(run.events);
+    expect(events.at(-1)).toEqual({
+      type: 'done',
+      threadId: 'thread-post-done-stop',
+      terminationReason: 'normal',
+    });
+
+    const stopStart = Date.now();
+    await run.stop();
+    expect(Date.now() - stopStart).toBeLessThan(700);
+    expect(await run.waitForExit(1_000)).toBe(true);
+
+    const record = await readRecord(fake.recordPath);
+    expect(record.requests.some((r) => r.method === 'turn/interrupt')).toBe(false);
+  });
+
   it('surfaces spawn errors and requires cwd before spawning', async () => {
     expect(() =>
       new CodexAdapter({ binary: 'unused', profileStateDir: tmpdir() }).run({
