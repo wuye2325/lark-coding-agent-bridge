@@ -151,6 +151,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       } else if (catalogEntry?.agentId === 'codex') {
         threadId = catalogEntry.threadId;
         resumeFrom = threadId;
+        lastSystemPromptHash = catalogEntry.systemPromptHash;
       }
     }
     if (!resumeFrom && input.capability.agentId === 'claude') {
@@ -351,6 +352,7 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
       cwdRealpath: input.policy.cwdRealpath,
       policyFingerprint: input.policy.policyFingerprint,
       threadId: input.event.threadId,
+      ...(input.event.systemPromptHash ? { systemPromptHash: input.event.systemPromptHash } : {}),
     });
   }
 }

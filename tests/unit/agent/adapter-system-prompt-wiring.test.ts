@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
@@ -110,7 +111,7 @@ describe('CodexAdapter system prompt wiring', () => {
             };
             if (msg.method === 'initialize') {
               child.stdout.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
-            } else if (msg.method === 'thread/start') {
+            } else if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
               child.stdout.write(`${JSON.stringify({ id: msg.id, result: { thread: { id: 't1' } } })}\n`);
             } else if (msg.method === 'turn/start') {
               resolve(msg.params?.input?.[0]?.text ?? '');
@@ -147,6 +148,53 @@ describe('CodexAdapter system prompt wiring', () => {
     adapter.run({ runId: 'r1', prompt: 'hi', cwd: '/tmp' });
 
     expect(await firstTurnText).toBe(prefixBridgeSystemPrompt('hi', undefined));
+  });
+
+  it('skips bridge system prompt prefix on thread/resume when systemPromptHash matches, and re-sends on mismatch or missing hash', async () => {
+    const identity = { openId: 'ou_bot_self', name: 'Bridge' };
+    const hash = createHash('sha256').update(buildBridgeSystemPrompt(identity)).digest('hex');
+
+    const childMatch = fakeChild();
+    spawnMock.spawnProcess.mockReturnValueOnce(childMatch);
+    const matchText = wireHandshake(childMatch);
+    const adapter = codexAdapter();
+    adapter.setBotIdentity(identity);
+    const matchRun = adapter.run({
+      runId: 'r-match',
+      prompt: 'follow up',
+      cwd: '/tmp',
+      threadId: 't1',
+      lastSystemPromptHash: hash,
+    });
+    expect(await matchText).toBe('follow up');
+    let matchSystemHash: string | undefined;
+    for await (const ev of matchRun.events) {
+      if (ev.type === 'system') matchSystemHash = ev.systemPromptHash;
+    }
+    expect(matchSystemHash).toBe(hash);
+
+    const childMismatch = fakeChild();
+    spawnMock.spawnProcess.mockReturnValueOnce(childMismatch);
+    const mismatchText = wireHandshake(childMismatch);
+    adapter.run({
+      runId: 'r-mismatch',
+      prompt: 'follow up',
+      cwd: '/tmp',
+      threadId: 't1',
+      lastSystemPromptHash: 'outdated-hash',
+    });
+    expect(await mismatchText).toBe(prefixBridgeSystemPrompt('follow up', identity));
+
+    const childMissing = fakeChild();
+    spawnMock.spawnProcess.mockReturnValueOnce(childMissing);
+    const missingText = wireHandshake(childMissing);
+    adapter.run({
+      runId: 'r-missing',
+      prompt: 'follow up',
+      cwd: '/tmp',
+      threadId: 't1',
+    });
+    expect(await missingText).toBe(prefixBridgeSystemPrompt('follow up', identity));
   });
 });
 

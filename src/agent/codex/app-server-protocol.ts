@@ -319,3 +319,8 @@ export function errorText(value: unknown): string | undefined {
 export function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
+
+export function extractNotificationThreadId(params: unknown): string | undefined {
+  const rec = recordValue(params);
+  return stringValue(rec?.threadId ?? rec?.thread_id);
+}

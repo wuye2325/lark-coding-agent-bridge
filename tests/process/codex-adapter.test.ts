@@ -1,10 +1,16 @@
+import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildBridgeSystemPrompt } from '../../src/agent/bridge-system-prompt.js';
 import { CodexAdapter } from '../../src/agent/codex/adapter.js';
 import type { AgentEvent } from '../../src/agent/types.js';
 import { log } from '../../src/core/logger.js';
+
+const BASE_SYSTEM_PROMPT_HASH = createHash('sha256')
+  .update(buildBridgeSystemPrompt(undefined))
+  .digest('hex');
 
 interface FakeBinary {
   path: string;
@@ -38,6 +44,8 @@ interface FakeScenario {
   steerError?: { code: number; message: string };
   skipTurnComplete?: boolean;
   exitAfterTurnComplete?: boolean;
+  waitForSteerBeforeFinal?: boolean;
+  finalNotifications?: Array<Record<string, unknown>>;
   exitCode?: number;
   stderr?: string;
   stderrOnClose?: string;
@@ -105,7 +113,7 @@ describe('CodexAdapter app-server process contract', () => {
 
     expect(run.runId).toBe('run-fresh');
     expect(await collect(run.events)).toEqual([
-      { type: 'system', threadId: 'thread-fresh' },
+      { type: 'system', threadId: 'thread-fresh', systemPromptHash: BASE_SYSTEM_PROMPT_HASH },
       { type: 'final_text', content: 'hello user' },
       { type: 'done', threadId: 'thread-fresh', terminationReason: 'normal' },
     ]);
@@ -250,7 +258,7 @@ describe('CodexAdapter app-server process contract', () => {
     });
 
     expect(await collect(run.events)).toEqual([
-      { type: 'system', threadId: 'thread-old' },
+      { type: 'system', threadId: 'thread-old', systemPromptHash: BASE_SYSTEM_PROMPT_HASH },
       { type: 'done', threadId: 'thread-old', terminationReason: 'normal' },
     ]);
 
@@ -297,7 +305,7 @@ describe('CodexAdapter app-server process contract', () => {
       cwd,
     });
     const iter = run.events[Symbol.asyncIterator]();
-    expect(await iter.next()).toEqual({ done: false, value: { type: 'system', threadId: 'thread-steer' } });
+    expect(await iter.next()).toEqual({ done: false, value: { type: 'system', threadId: 'thread-steer', systemPromptHash: BASE_SYSTEM_PROMPT_HASH } });
 
     const accepted = await run.steer!('steer message', { images: [steerImg] });
     expect(accepted).toBe(true);
@@ -503,7 +511,7 @@ describe('CodexAdapter app-server process contract', () => {
     );
 
     expect(events).toEqual([
-      { type: 'system', threadId: 'thread-msg' },
+      { type: 'system', threadId: 'thread-msg', systemPromptHash: BASE_SYSTEM_PROMPT_HASH },
       { type: 'text', delta: 'Working...' },
       { type: 'tool_use', id: 'cmd-1', name: 'command_execution', input: { command: 'echo ok' } },
       { type: 'tool_result', id: 'cmd-1', output: 'ok', isError: false },
@@ -690,7 +698,7 @@ describe('CodexAdapter app-server process contract', () => {
       cwd: await realpath(fake.dir),
     });
     const iter = run.events[Symbol.asyncIterator]();
-    expect(await iter.next()).toEqual({ done: false, value: { type: 'system', threadId: 'thread-stop' } });
+    expect(await iter.next()).toEqual({ done: false, value: { type: 'system', threadId: 'thread-stop', systemPromptHash: BASE_SYSTEM_PROMPT_HASH } });
     expect(await run.waitForExit(10)).toBe(false);
     await run.stop();
     expect(await iter.next()).toEqual({
@@ -802,7 +810,7 @@ describe('CodexAdapter app-server process contract', () => {
     const iter = run.events[Symbol.asyncIterator]();
     expect(await iter.next()).toEqual({
       done: false,
-      value: { type: 'system', threadId: 'thread-stop-budget' },
+      value: { type: 'system', threadId: 'thread-stop-budget', systemPromptHash: BASE_SYSTEM_PROMPT_HASH },
     });
 
     const stopStart = Date.now();
@@ -866,6 +874,130 @@ describe('CodexAdapter app-server process contract', () => {
 
     const record = await readRecord(fake.recordPath);
     expect(record.requests.some((r) => r.method === 'turn/interrupt')).toBe(false);
+  });
+
+  it('ignores foreign threadId notifications from subagents and keeps steer bound to the main turn', async () => {
+    const fake = await createFakeAppServer({
+      threadId: 'thread-main',
+      turnId: 'turn-main',
+      keepAlive: true,
+      waitForSteerBeforeFinal: true,
+      notifications: [
+        {
+          method: 'turn/started',
+          params: { threadId: 'thread-sub-1', turn: { id: 'turn-sub-1' } },
+        },
+        {
+          method: 'item/started',
+          params: {
+            threadId: 'thread-sub-1',
+            turnId: 'turn-sub-1',
+            item: { id: 'sub-cmd-1', type: 'commandExecution', command: 'echo sub' },
+          },
+        },
+        {
+          method: 'item/completed',
+          params: {
+            threadId: 'thread-sub-1',
+            turnId: 'turn-sub-1',
+            item: { id: 'sub-msg-1', type: 'agentMessage', text: 'subagent internal report' },
+          },
+        },
+        {
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: 'thread-sub-1',
+            turnId: 'turn-sub-1',
+            tokenUsage: { last: { totalTokens: 33000 }, total: { inputTokens: 33000, outputTokens: 100 } },
+          },
+        },
+        {
+          method: 'turn/completed',
+          params: { threadId: 'thread-sub-1', turn: { id: 'turn-sub-1', status: 'completed' } },
+        },
+      ],
+      finalNotifications: [
+        {
+          method: 'item/completed',
+          params: {
+            threadId: 'thread-main',
+            turnId: 'turn-main',
+            item: { id: 'main-msg-1', type: 'agentMessage', text: 'main final' },
+          },
+        },
+        {
+          method: 'turn/completed',
+          params: { threadId: 'thread-main', turn: { id: 'turn-main', status: 'completed' } },
+        },
+      ],
+    });
+    cleanup.push(fake.dir);
+    const run = new CodexAdapter({
+      binary: fake.path,
+      profileStateDir: fake.dir,
+    }).run({
+      runId: 'run-subagent-isolation',
+      prompt: 'draft legal docs',
+      cwd: await realpath(fake.dir),
+    });
+
+    const eventsPromise = collect(run.events);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await run.steer!('keep going')).toBe(true);
+    const events = await eventsPromise;
+
+    expect(events).toEqual([
+      { type: 'system', threadId: 'thread-main', systemPromptHash: BASE_SYSTEM_PROMPT_HASH },
+      { type: 'final_text', content: 'main final' },
+      { type: 'done', threadId: 'thread-main', terminationReason: 'normal' },
+    ]);
+    const record = await readRecord(fake.recordPath);
+    const steerReq = record.requests.find((r) => r.method === 'turn/steer');
+    expect(steerReq?.params).toEqual({
+      threadId: 'thread-main',
+      expectedTurnId: 'turn-main',
+      input: [{ type: 'text', text: 'keep going', text_elements: [] }],
+    });
+  });
+
+  it('passes configured configOverrides as -c flags in order', async () => {
+    const fake = await createFakeAppServer({
+      threadId: 'thread-overrides',
+      notifications: [
+        {
+          method: 'turn/completed',
+          params: { threadId: 'thread-overrides', turn: { id: 'turn-1', status: 'completed' } },
+        },
+      ],
+    });
+    cleanup.push(fake.dir);
+    await collect(
+      new CodexAdapter({
+        binary: fake.path,
+        profileStateDir: fake.dir,
+        configOverrides: [
+          'model_instructions_file="/tmp/empty.md"',
+          'plugins."gpt-with-taste@gpt-with-taste-local".enabled=false',
+        ],
+      }).run({
+        runId: 'run-overrides',
+        prompt: 'hello',
+        cwd: await realpath(fake.dir),
+        reasoningEffort: 'high',
+      }).events,
+    );
+    const record = await readRecord(fake.recordPath);
+    expect(record.argv).toEqual([
+      'app-server',
+      '-c',
+      'shell_environment_policy.inherit="all"',
+      '-c',
+      'model_instructions_file="/tmp/empty.md"',
+      '-c',
+      'plugins."gpt-with-taste@gpt-with-taste-local".enabled=false',
+      '-c',
+      'model_reasoning_effort="high"',
+    ]);
   });
 
   it('surfaces spawn errors and requires cwd before spawning', async () => {
@@ -967,7 +1099,12 @@ async function createFakeAppServer(scenario: FakeScenario): Promise<FakeBinary> 
       '    else runTurn();',
       '  } else if (msg.method === "turn/steer") {',
       '    if (scenario.steerError) send({ id: msg.id, error: scenario.steerError });',
-      '    else send({ id: msg.id, result: { ok: true } });',
+      '    else {',
+      '      send({ id: msg.id, result: { ok: true } });',
+      '      if (scenario.waitForSteerBeforeFinal) {',
+      '        for (const n of scenario.finalNotifications ?? []) send(n);',
+      '      }',
+      '    }',
       '  } else if (msg.method === "turn/interrupt") {',
       '    send({ id: msg.id, result: {} });',
       '    if (!scenario.ignoreInterrupt) {',

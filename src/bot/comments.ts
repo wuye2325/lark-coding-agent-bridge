@@ -249,7 +249,9 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
           : undefined;
       const threadId = capability.agentId === 'codex' ? catalogEntry?.threadId : undefined;
       const lastSystemPromptHash =
-        capability.agentId === 'antigravity' ? catalogEntry?.systemPromptHash : undefined;
+        capability.agentId === 'antigravity' || capability.agentId === 'codex'
+          ? catalogEntry?.systemPromptHash
+          : undefined;
       log.info('comment', 'session', {
         commentScopeId: runScopeId,
         sessionScopeId: agentSessionScopeId,

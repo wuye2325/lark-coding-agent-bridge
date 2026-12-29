@@ -46,6 +46,9 @@ export function createRuntimeAgent(
       inheritCodexHome: codex.inheritCodexHome === true,
       ignoreUserConfig: codex.ignoreUserConfig === true,
       ignoreRules: codex.ignoreRules !== false,
+      ...(codex.configOverrides && codex.configOverrides.length > 0
+        ? { configOverrides: codex.configOverrides }
+        : {}),
       sandbox: profileConfig.sandbox.defaultMode,
       larkChannel,
     });

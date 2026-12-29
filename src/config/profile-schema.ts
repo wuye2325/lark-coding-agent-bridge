@@ -50,6 +50,7 @@ export interface CodexConfig {
   inheritCodexHome?: boolean;
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
+  configOverrides?: string[];
 }
 
 export interface AntigravityConfig {
@@ -400,6 +401,9 @@ function normalizeWorkspaces(input: {
 }
 
 function normalizeCodex(input: CodexConfig & { flags?: unknown }): CodexConfig {
+  const configOverrides = stringArray(input.configOverrides)
+    .map((item) => item.trim())
+    .filter(Boolean);
   const codex: CodexConfig = {
     binaryPath: input.binaryPath,
     ...(typeof input.realpath === 'string' ? { realpath: input.realpath } : {}),
@@ -411,6 +415,7 @@ function normalizeCodex(input: CodexConfig & { flags?: unknown }): CodexConfig {
     inheritCodexHome: input.inheritCodexHome !== false,
     ignoreUserConfig: input.ignoreUserConfig === true,
     ignoreRules: input.ignoreRules !== false,
+    ...(configOverrides.length > 0 ? { configOverrides } : {}),
   };
   return codex;
 }

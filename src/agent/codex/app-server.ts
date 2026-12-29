@@ -13,6 +13,7 @@ import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
 import {
   CodexAppServerEventTranslator,
   errorText,
+  extractNotificationThreadId,
   recordValue,
   stringValue,
   truncate,
@@ -25,9 +26,11 @@ export interface CodexAppServerOptions {
   sandbox: SandboxMode;
   model?: string;
   reasoningEffort?: string;
+  configOverrides?: readonly string[];
   threadId?: string;
   images?: readonly string[];
   prompt: string;
+  systemPromptHash?: string;
   env: NodeJS.ProcessEnv;
   stopGraceMs: number;
   runId: string;
@@ -127,6 +130,7 @@ export class CodexAppServerRun implements AgentRun {
       'app-server',
       '-c',
       'shell_environment_policy.inherit="all"',
+      ...(opts.configOverrides ?? []).flatMap((override) => ['-c', override]),
       ...(opts.reasoningEffort
         ? ['-c', `model_reasoning_effort=${JSON.stringify(opts.reasoningEffort)}`]
         : []),
@@ -444,7 +448,11 @@ export class CodexAppServerRun implements AgentRun {
       const threadId = stringValue(recordValue(recordValue(threadResult)?.thread)?.id);
       if (!threadId) throw new Error('codex app-server returned no thread id');
       this.threadId = threadId;
-      this.pushEvent({ type: 'system', threadId });
+      this.pushEvent({
+        type: 'system',
+        threadId,
+        ...(this.opts.systemPromptHash ? { systemPromptHash: this.opts.systemPromptHash } : {}),
+      });
 
       const input: unknown[] = [
         { type: 'text', text: this.opts.prompt, text_elements: [] },
@@ -499,6 +507,15 @@ export class CodexAppServerRun implements AgentRun {
     }
     if (method) {
       if (!this.completed && !this.terminating) {
+        const notifThreadId = extractNotificationThreadId(message.params);
+        if (this.threadId && notifThreadId && notifThreadId !== this.threadId) {
+          log.info('codex', 'ignored-foreign-thread-notification', {
+            method,
+            threadId: notifThreadId,
+            mainThreadId: this.threadId,
+          });
+          return;
+        }
         this.translator.handleNotification(method, message.params);
       }
       return;
