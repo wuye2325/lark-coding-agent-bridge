@@ -98,6 +98,17 @@ if (args[0] === 'acp') {
         });
         return;
       }
+      if (process.env.MOCK_EMPTY_MODEL_CATALOG === '1') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: msg.params.sessionId,
+            configOptions: [],
+          },
+        });
+        return;
+      }
       send({
         jsonrpc: '2.0',
         id: msg.id,
@@ -270,6 +281,48 @@ if (args[0] === 'acp') {
         }, 160);
         return;
       }
+      if (process.env.MOCK_INLINE_EXECUTOR_ERROR === '1') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '⚠️ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found',
+              },
+            },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { stopReason: 'end_turn' },
+        });
+        return;
+      }
+      if (process.env.MOCK_INLINE_EXECUTOR_ERROR_WITH_USAGE === '1') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '⚠️ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found',
+              },
+            },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { stopReason: 'end_turn', usage: { inputTokens: 12, outputTokens: 4 } },
+        });
+        return;
+      }
       if (process.env.MOCK_REQ_PERMISSION === '1') {
         send({
           jsonrpc: '2.0',
@@ -365,6 +418,9 @@ afterEach(() => {
   delete process.env.MOCK_DISPATCH_SUBAGENT_TRANSCRIPT;
   delete process.env.MOCK_DISPATCH_SUBAGENT_PARENT_DISCOVERY;
   delete process.env.MOCK_DISPATCH_SUBAGENT_CHILD_LOG;
+  delete process.env.MOCK_EMPTY_MODEL_CATALOG;
+  delete process.env.MOCK_INLINE_EXECUTOR_ERROR;
+  delete process.env.MOCK_INLINE_EXECUTOR_ERROR_WITH_USAGE;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -472,6 +528,81 @@ describe('AntigravityAdapter process tests', () => {
         missingSessionId: sid,
       });
     }
+  });
+
+  it('fails fast with retryable error without sending session/prompt when model catalog is empty', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_EMPTY_MODEL_CATALOG = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-empty-catalog',
+      cwd: dir,
+      prompt: 'hi',
+      sessionId: 'sess-empty',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      terminationReason: 'failed',
+      retryable: true,
+    });
+    expect(readLog(logPath).some((e) => e.rpc === 'session/prompt')).toBe(false);
+  });
+
+  it('converts inline executor construction error without non-text activity into retryable failure', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_EXECUTOR_ERROR = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-inline-err',
+      cwd: dir,
+      prompt: 'hi',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'final_text')).toBe(false);
+    expect(events.some((e) => e.type === 'done')).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      terminationReason: 'failed',
+      retryable: true,
+    });
+  });
+
+  it('keeps normal done when text matches inline error pattern but turn recorded usage', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_EXECUTOR_ERROR_WITH_USAGE = '1';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-inline-err-usage',
+      cwd: dir,
+      prompt: 'hi',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'final_text')).toBe(true);
+    expect(events.at(-1)).toMatchObject({
+      type: 'done',
+      terminationReason: 'normal',
+    });
   });
 
   it('denies session/request_permission structurally in non-full mode (never -32601)', async () => {

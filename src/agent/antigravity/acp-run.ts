@@ -15,8 +15,10 @@ import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
 import {
   AntigravityAcpEventTranslator,
   isAntigravityAuthError,
+  isAntigravityInlineFatalErrorText,
   isAntigravityMissingSessionError,
   isAntigravityQuotaError,
+  isAntigravityTransientExecutorErrorText,
   parseAcpConfigOptions,
   recordValue,
   stringValue,
@@ -499,6 +501,32 @@ export class AntigravityAcpRun implements AgentRun {
       }
       this.sessionId = sessionId;
       this.configOptions = parseAcpConfigOptions(resultRec?.configOptions);
+
+      // Fail fast with a retryable error before issuing session/prompt when
+      // agy could not fetch its model catalog during session init.
+      const modelCatalogOption = this.configOptions.find((o) => o.id === 'model');
+      if (!modelCatalogOption || modelCatalogOption.options.length === 0) {
+        log.warn('antigravity', 'empty-model-catalog-on-session-init', {
+          runId: this.runId,
+          sessionId,
+          requestedModel: this.opts.model,
+          configOptionIds: this.configOptions.map((o) => o.id),
+        });
+        this.terminating = true;
+        this.resolveSessionReady?.();
+        this.emitTerminal({
+          type: 'error',
+          message:
+            'Antigravity 启动时未能拉取可用模型目录（通常由代理或网络瞬断引起），请检查代理或稍后重试。',
+          rawError:
+            'ACP session initialized with empty model configOptions (loadCodeAssist / fetchAvailableModels likely failed)',
+          terminationReason: 'failed',
+          retryable: true,
+        });
+        this.endStdinIfWritable();
+        return;
+      }
+
       await this.subagentTracker.attachParentSession(sessionId);
 
       const appliedPromptHash = shouldSendSystemPrompt
@@ -606,6 +634,32 @@ export class AntigravityAcpRun implements AgentRun {
 
       const stopReason = stringValue(recordValue(this.lastPromptResult)?.stopReason);
       const finalText = this.translator.consumeFinalText();
+      if (
+        stopReason !== 'cancelled' &&
+        !this.stopRequested &&
+        finalText &&
+        !this.translator.hasNonTextActivity() &&
+        isAntigravityInlineFatalErrorText(finalText)
+      ) {
+        log.warn('antigravity', 'inline-executor-error', {
+          runId: this.runId,
+          sessionId,
+          error: truncate(finalText, 500),
+        });
+        const isModelCatalogSymptom = isAntigravityTransientExecutorErrorText(finalText);
+        this.terminating = true;
+        this.emitTerminal({
+          type: 'error',
+          message: isModelCatalogSymptom
+            ? `Antigravity 执行器初始化失败（模型目录未就绪，常见于代理或网络抖动）：${truncate(finalText, 500)}`
+            : truncate(finalText, 4096),
+          rawError: truncate(finalText, 4096),
+          terminationReason: 'failed',
+          retryable: isModelCatalogSymptom,
+        });
+        this.endStdinIfWritable();
+        return;
+      }
       if (finalText) {
         this.pushEvent({ type: 'final_text', content: finalText });
       }

@@ -117,6 +117,28 @@ export function isAntigravityQuotaError(
   );
 }
 
+/**
+ * Identify single-line fatal executor errors emitted inline as plain
+ * `agent_message_chunk` text by `agy acp` (instead of JSON-RPC errors).
+ * Multi-line bodies are excluded so LLM explanations quoting the error are not
+ * misclassified.
+ */
+export function isAntigravityInlineFatalErrorText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return /^(?:⚠️?\s*)?failed to construct executor:\s*\S/i.test(trimmed);
+}
+
+/**
+ * Identify executor construction failures caused by an empty/unavailable model
+ * catalog (typically transient proxy or network disruption during startup).
+ */
+export function isAntigravityTransientExecutorErrorText(text: string): boolean {
+  return /failed to construct executor:.*(?:unknown model key|plan model not specified|model not found)/i.test(
+    text,
+  );
+}
+
 export interface AntigravityAcpEventTranslatorOptions {
   onSubagentDispatched?: (info: { rawInput: unknown; rawOutput: string }) => void;
 }
@@ -128,6 +150,9 @@ export interface AntigravityAcpEventTranslatorOptions {
 export class AntigravityAcpEventTranslator {
   private readonly tools = new Map<string, AcpToolState>();
   private trailingText = '';
+  private sawThought = false;
+  private sawToolCall = false;
+  private sawUsage = false;
 
   constructor(
     private readonly emit: (event: AgentEvent) => void,
@@ -151,6 +176,7 @@ export class AntigravityAcpEventTranslator {
       case 'agent_thought_chunk': {
         const text = extractChunkText(update.content);
         if (!text) return;
+        this.sawThought = true;
         this.resetTrailingText();
         this.emit({ type: 'thinking', delta: text });
         return;
@@ -161,7 +187,10 @@ export class AntigravityAcpEventTranslator {
         return;
       case 'usage_update': {
         const usage = parseAcpUsage(update);
-        if (usage) this.emit(usage);
+        if (usage) {
+          this.sawUsage = true;
+          this.emit(usage);
+        }
         return;
       }
       default:
@@ -175,7 +204,14 @@ export class AntigravityAcpEventTranslator {
     const usage =
       parseAcpUsage(rec.usage) ??
       parseAcpUsage(recordValue(recordValue(rec._meta)?.antigravity)?.turnUsage);
-    if (usage) this.emit(usage);
+    if (usage) {
+      this.sawUsage = true;
+      this.emit(usage);
+    }
+  }
+
+  hasNonTextActivity(): boolean {
+    return this.sawThought || this.sawToolCall || this.sawUsage;
   }
 
   consumeFinalText(): string | undefined {
@@ -191,6 +227,7 @@ export class AntigravityAcpEventTranslator {
   private handleToolUpdate(update: Record<string, unknown>): void {
     const id = stringValue(update.toolCallId ?? update.id);
     if (!id) return;
+    this.sawToolCall = true;
 
     let tool = this.tools.get(id);
     if (!tool) {

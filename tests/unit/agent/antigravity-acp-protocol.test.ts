@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   AntigravityAcpEventTranslator,
   isAntigravityAuthError,
+  isAntigravityInlineFatalErrorText,
   isAntigravityMissingSessionError,
+  isAntigravityTransientExecutorErrorText,
   parseAcpConfigOptions,
 } from '../../../src/agent/antigravity/acp-protocol';
 import type { AgentEvent } from '../../../src/agent/types';
@@ -176,5 +178,59 @@ describe('AntigravityAcpEventTranslator', () => {
         contextWindowTokens: 1_000_000,
       },
     ]);
+  });
+
+  it('tracks non-text activity across thought, tool, update usage, and prompt usage', () => {
+    const tText = new AntigravityAcpEventTranslator(() => {});
+    tText.handleSessionUpdate({
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'only text' } },
+    });
+    expect(tText.hasNonTextActivity()).toBe(false);
+
+    const tThought = new AntigravityAcpEventTranslator(() => {});
+    tThought.handleSessionUpdate({
+      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } },
+    });
+    expect(tThought.hasNonTextActivity()).toBe(true);
+
+    const tTool = new AntigravityAcpEventTranslator(() => {});
+    tTool.handleSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'read_file', status: 'in_progress' },
+    });
+    expect(tTool.hasNonTextActivity()).toBe(true);
+
+    const tUsageUpdate = new AntigravityAcpEventTranslator(() => {});
+    tUsageUpdate.handleSessionUpdate({
+      update: { sessionUpdate: 'usage_update', inputTokens: 10, outputTokens: 2 },
+    });
+    expect(tUsageUpdate.hasNonTextActivity()).toBe(true);
+
+    const tPromptUsage = new AntigravityAcpEventTranslator(() => {});
+    tPromptUsage.emitPromptResultUsage({ usage: { inputTokens: 5, outputTokens: 1 } });
+    expect(tPromptUsage.hasNonTextActivity()).toBe(true);
+  });
+});
+
+describe('inline executor error detection', () => {
+  it('matches single-line fatal executor errors and excludes normal or multi-line text', () => {
+    const unknownModel =
+      '⚠️ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found';
+    const planModelMissing =
+      'failed to construct executor: plan model not specified; you must specify a valid model';
+    const otherFatal = 'failed to construct executor: invalid runtime config';
+
+    expect(isAntigravityInlineFatalErrorText(unknownModel)).toBe(true);
+    expect(isAntigravityInlineFatalErrorText(planModelMissing)).toBe(true);
+    expect(isAntigravityInlineFatalErrorText(otherFatal)).toBe(true);
+    expect(isAntigravityTransientExecutorErrorText(unknownModel)).toBe(true);
+    expect(isAntigravityTransientExecutorErrorText(planModelMissing)).toBe(true);
+    expect(isAntigravityTransientExecutorErrorText(otherFatal)).toBe(false);
+
+    expect(isAntigravityInlineFatalErrorText('一切正常，已完成修复。')).toBe(false);
+    expect(
+      isAntigravityInlineFatalErrorText(`${unknownModel}\n以上报错来自历史日志分析。`),
+    ).toBe(false);
+    expect(isAntigravityInlineFatalErrorText('failed to construct executor:')).toBe(false);
+    expect(isAntigravityInlineFatalErrorText('   ')).toBe(false);
   });
 });
