@@ -323,6 +323,51 @@ if (args[0] === 'acp') {
         });
         return;
       }
+      if (process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT) {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 't-mid-1',
+              name: 'read_file',
+              status: 'completed',
+              rawOutput: 'ok',
+            },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'usage_update',
+              inputTokens: 100,
+              outputTokens: 20,
+            },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT,
+              },
+            },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { stopReason: 'end_turn' },
+        });
+        return;
+      }
       if (process.env.MOCK_REQ_PERMISSION === '1') {
         send({
           jsonrpc: '2.0',
@@ -421,6 +466,7 @@ afterEach(() => {
   delete process.env.MOCK_EMPTY_MODEL_CATALOG;
   delete process.env.MOCK_INLINE_EXECUTOR_ERROR;
   delete process.env.MOCK_INLINE_EXECUTOR_ERROR_WITH_USAGE;
+  delete process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -593,6 +639,112 @@ describe('AntigravityAdapter process tests', () => {
       runId: 'r-inline-err-usage',
       cwd: dir,
       prompt: 'hi',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'final_text')).toBe(true);
+    expect(events.at(-1)).toMatchObject({
+      type: 'done',
+      terminationReason: 'normal',
+    });
+  });
+
+  it('converts mid-run inline INVALID_ARGUMENT (code 400) after tool/usage into non-retryable failure', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT =
+      '⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-mid-400',
+      cwd: dir,
+      prompt: 'edit files',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'final_text')).toBe(false);
+    expect(events.some((e) => e.type === 'done')).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      terminationReason: 'failed',
+      retryable: false,
+    });
+  });
+
+  it('adds /usage hint and keeps retryable=false on mid-run inline RESOURCE_EXHAUSTED (code 429)', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT =
+      '⚠️ RESOURCE_EXHAUSTED (code 429): Quota exceeded.';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-mid-429',
+      cwd: dir,
+      prompt: 'edit files',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    const terminal = events.at(-1);
+    expect(terminal).toMatchObject({
+      type: 'error',
+      terminationReason: 'failed',
+      retryable: false,
+    });
+    expect(terminal && terminal.type === 'error' ? terminal.message : '').toContain('/usage');
+  });
+
+  it('keeps retryable=false on mid-run inline UNAVAILABLE (code 503) after tool/usage', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT =
+      '⚠️ UNAVAILABLE (code 503): Service temporarily unavailable.';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-mid-503',
+      cwd: dir,
+      prompt: 'edit files',
+      sessionId: 'sess-ok',
+    }).events) {
+      events.push(e);
+    }
+
+    expect(events.some((e) => e.type === 'final_text')).toBe(false);
+    expect(events.some((e) => e.type === 'done')).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      terminationReason: 'failed',
+      retryable: false,
+    });
+  });
+
+  it('keeps normal done when mid-run multi-line answer quotes inline upstream error text', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT =
+      '⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n以上为报错日志引用分析。';
+
+    const adapter = new AntigravityAdapter({ binaryPath: binary });
+    const events: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r-mid-multiline',
+      cwd: dir,
+      prompt: 'analyze error',
       sessionId: 'sess-ok',
     }).events) {
       events.push(e);

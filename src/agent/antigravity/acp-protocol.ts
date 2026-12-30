@@ -97,8 +97,10 @@ export function isAntigravityAuthError(
   code: number | undefined,
   message: string,
 ): boolean {
-  if (code === -32000) return true;
-  return /authentication required|not signed in|not logged in|please log in|sign in/i.test(message);
+  if (code === -32000 || code === 401) return true;
+  return /authentication required|not signed in|not logged in|please log in|sign in|\(code\s+401\)|\bunauthenticated\b/i.test(
+    message,
+  );
 }
 
 /**
@@ -118,15 +120,47 @@ export function isAntigravityQuotaError(
 }
 
 /**
- * Identify single-line fatal executor errors emitted inline as plain
- * `agent_message_chunk` text by `agy acp` (instead of JSON-RPC errors).
+ * Identify single-line fatal executor construction errors emitted inline as
+ * plain `agent_message_chunk` text by `agy acp` (instead of JSON-RPC errors).
  * Multi-line bodies are excluded so LLM explanations quoting the error are not
  * misclassified.
  */
-export function isAntigravityInlineFatalErrorText(text: string): boolean {
+export function isAntigravityInlineExecutorErrorText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.includes('\n')) return false;
   return /^(?:⚠️?\s*)?failed to construct executor:\s*\S/i.test(trimmed);
+}
+
+/**
+ * Identify single-line upstream HTTP status errors emitted inline as plain
+ * `agent_message_chunk` text by `agy acp` (e.g.
+ * `⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.`).
+ * Multi-line bodies and inline citations mid-sentence are excluded.
+ */
+export function isAntigravityInlineUpstreamErrorText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return /^(?:⚠️?\s*)?[A-Z][A-Z0-9_]{2,}\s*\(code\s+[45]\d{2}\):\s*\S/.test(trimmed);
+}
+
+/**
+ * Identify single-line fatal executor or upstream errors emitted inline as
+ * plain `agent_message_chunk` text by `agy acp`.
+ */
+export function isAntigravityInlineFatalErrorText(text: string): boolean {
+  return (
+    isAntigravityInlineExecutorErrorText(text) ||
+    isAntigravityInlineUpstreamErrorText(text)
+  );
+}
+
+/**
+ * Identify transient upstream 5xx errors (500/502/503/504) emitted inline.
+ * Excludes 400/401/403/429 and multi-line text.
+ */
+export function isAntigravityTransientInlineUpstreamErrorText(text: string): boolean {
+  if (!isAntigravityInlineUpstreamErrorText(text)) return false;
+  return /\(code\s+5(?:00|02|03|04)\)/.test(text);
 }
 
 /**

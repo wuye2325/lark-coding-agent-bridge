@@ -15,10 +15,12 @@ import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
 import {
   AntigravityAcpEventTranslator,
   isAntigravityAuthError,
-  isAntigravityInlineFatalErrorText,
+  isAntigravityInlineExecutorErrorText,
+  isAntigravityInlineUpstreamErrorText,
   isAntigravityMissingSessionError,
   isAntigravityQuotaError,
   isAntigravityTransientExecutorErrorText,
+  isAntigravityTransientInlineUpstreamErrorText,
   parseAcpConfigOptions,
   recordValue,
   stringValue,
@@ -634,28 +636,43 @@ export class AntigravityAcpRun implements AgentRun {
 
       const stopReason = stringValue(recordValue(this.lastPromptResult)?.stopReason);
       const finalText = this.translator.consumeFinalText();
+      const hasNonText = this.translator.hasNonTextActivity();
       if (
         stopReason !== 'cancelled' &&
         !this.stopRequested &&
         finalText &&
-        !this.translator.hasNonTextActivity() &&
-        isAntigravityInlineFatalErrorText(finalText)
+        ((!hasNonText && isAntigravityInlineExecutorErrorText(finalText)) ||
+          isAntigravityInlineUpstreamErrorText(finalText))
       ) {
-        log.warn('antigravity', 'inline-executor-error', {
+        log.warn('antigravity', 'inline-fatal-error', {
           runId: this.runId,
           sessionId,
+          hasNonTextActivity: hasNonText,
           error: truncate(finalText, 500),
         });
-        const isModelCatalogSymptom = isAntigravityTransientExecutorErrorText(finalText);
+        const isModelCatalogSymptom =
+          !hasNonText && isAntigravityTransientExecutorErrorText(finalText);
+        const isAuth = isAntigravityAuthError(undefined, finalText);
+        const isQuota = !isAuth && isAntigravityQuotaError(undefined, finalText);
+        const isTransientUpstream =
+          !hasNonText &&
+          !isAuth &&
+          !isQuota &&
+          isAntigravityTransientInlineUpstreamErrorText(finalText);
+        const userMessage = formatAntigravityErrorMessage({
+          isAuth,
+          isQuota,
+          isModelCatalogSymptom,
+          message: finalText,
+          combined: finalText,
+        });
         this.terminating = true;
         this.emitTerminal({
           type: 'error',
-          message: isModelCatalogSymptom
-            ? `Antigravity 执行器初始化失败（模型目录未就绪，常见于代理或网络抖动）：${truncate(finalText, 500)}`
-            : truncate(finalText, 4096),
+          message: userMessage,
           rawError: truncate(finalText, 4096),
           terminationReason: 'failed',
-          retryable: isModelCatalogSymptom,
+          retryable: isModelCatalogSymptom || isTransientUpstream,
         });
         this.endStdinIfWritable();
         return;
@@ -693,11 +710,13 @@ export class AntigravityAcpRun implements AgentRun {
       const stderr = await this.drainStderr();
       const combined = stderr ? `${message}\n${stderr}` : message;
       const isQuota = !isAuth && !isMissing && isAntigravityQuotaError(rpcCode, combined);
-      const userMessage = isAuth
-        ? `Antigravity CLI 未登录，请先运行 \`agy login\` 后重试（${truncate(message, 500)}）`
-        : isQuota
-          ? `${truncate(combined, 3900)}\n提示：可能触发账号限流或配额不足，可发送 \`/usage\` 查看账号剩余配额与重置时间。`
-          : truncate(combined, 4096);
+      const userMessage = formatAntigravityErrorMessage({
+        isAuth,
+        isQuota,
+        isModelCatalogSymptom: false,
+        message,
+        combined,
+      });
       this.emitTerminal({
         type: 'error',
         message: userMessage,
@@ -1036,4 +1055,23 @@ function isTransientTransportError(err: unknown): boolean {
   if (err instanceof AcpRpcError) return false;
   const msg = err instanceof Error ? err.message : String(err);
   return /exited|stdin closed|broken pipe|EPIPE|ECONNRESET|timed out/i.test(msg);
+}
+
+function formatAntigravityErrorMessage(input: {
+  isAuth: boolean;
+  isQuota: boolean;
+  isModelCatalogSymptom: boolean;
+  message: string;
+  combined: string;
+}): string {
+  if (input.isModelCatalogSymptom) {
+    return `Antigravity 执行器初始化失败（模型目录未就绪，常见于代理或网络抖动）：${truncate(input.message, 500)}`;
+  }
+  if (input.isAuth) {
+    return `Antigravity CLI 未登录，请先运行 \`agy login\` 后重试（${truncate(input.message, 500)}）`;
+  }
+  if (input.isQuota) {
+    return `${truncate(input.combined, 3900)}\n提示：可能触发账号限流或配额不足，可发送 \`/usage\` 查看账号剩余配额与重置时间。`;
+  }
+  return truncate(input.combined, 4096);
 }

@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   AntigravityAcpEventTranslator,
   isAntigravityAuthError,
+  isAntigravityInlineExecutorErrorText,
   isAntigravityInlineFatalErrorText,
+  isAntigravityInlineUpstreamErrorText,
   isAntigravityMissingSessionError,
   isAntigravityTransientExecutorErrorText,
+  isAntigravityTransientInlineUpstreamErrorText,
   parseAcpConfigOptions,
 } from '../../../src/agent/antigravity/acp-protocol';
 import type { AgentEvent } from '../../../src/agent/types';
@@ -232,5 +235,30 @@ describe('inline executor error detection', () => {
     ).toBe(false);
     expect(isAntigravityInlineFatalErrorText('failed to construct executor:')).toBe(false);
     expect(isAntigravityInlineFatalErrorText('   ')).toBe(false);
+  });
+
+  it('matches single-line inline upstream status errors and excludes citations, 2xx, and multi-line text', () => {
+    const invalidArg = '⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.';
+    const unavailable = '⚠️ UNAVAILABLE (code 503): Service temporarily unavailable.';
+    const quota = '⚠️ RESOURCE_EXHAUSTED (code 429): Quota exceeded.';
+    const internal = 'INTERNAL (code 500): Internal error encountered.';
+    const noEmoji = 'DEADLINE_EXCEEDED (code 504): Deadline exceeded.';
+
+    for (const errText of [invalidArg, unavailable, quota, internal, noEmoji]) {
+      expect(isAntigravityInlineUpstreamErrorText(errText)).toBe(true);
+      expect(isAntigravityInlineFatalErrorText(errText)).toBe(true);
+      expect(isAntigravityInlineExecutorErrorText(errText)).toBe(false);
+    }
+
+    expect(isAntigravityTransientInlineUpstreamErrorText(unavailable)).toBe(true);
+    expect(isAntigravityTransientInlineUpstreamErrorText(internal)).toBe(true);
+    expect(isAntigravityTransientInlineUpstreamErrorText(noEmoji)).toBe(true);
+    expect(isAntigravityTransientInlineUpstreamErrorText(invalidArg)).toBe(false);
+    expect(isAntigravityTransientInlineUpstreamErrorText(quota)).toBe(false);
+
+    expect(isAntigravityInlineUpstreamErrorText(`${invalidArg}\n这是对报错日志的中文说明。`)).toBe(false);
+    expect(isAntigravityInlineUpstreamErrorText(`日志里出现 ${invalidArg}`)).toBe(false);
+    expect(isAntigravityInlineUpstreamErrorText('OK (code 200): All good.')).toBe(false);
+    expect(isAntigravityInlineUpstreamErrorText('INVALID_ARGUMENT (code 400):   ')).toBe(false);
   });
 });
