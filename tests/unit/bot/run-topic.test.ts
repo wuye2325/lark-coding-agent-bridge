@@ -62,4 +62,80 @@ describe('任务主题提取', () => {
       resources: [],
     }])).toBe('x[at]y.com @Alice 复核');
   });
+
+  it('将表情回复转为中文标题，并覆盖常见映射、取消、未知表情与畸形载荷', () => {
+    expect(extractRunTopic([{
+      content: '[reaction] {"action":"added","emojiType":"OK","operatorOpenId":"ou_1","messageId":"om_1"}',
+      rawContentType: 'reaction',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情回复：OK');
+    expect(extractRunTopic([{
+      content: '[reaction] {"action":"added","emojiType":"OK"}',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情回复：OK');
+    expect(extractRunTopic([{
+      content: '[reaction] {"action":"added","emojiType":"THUMBSUP"}',
+      rawContentType: 'reaction',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情回复：点赞');
+    expect(extractRunTopic([{
+      content: '[reaction] {"action":"removed","emojiType":"OK"}',
+      rawContentType: 'reaction',
+      mentions: [],
+      resources: [],
+    }])).toBe('取消表情回复：OK');
+    expect(extractRunTopic([{
+      content: '[reaction] {"action":"added","emojiType":"CUSTOM_WAVE"}',
+      rawContentType: 'reaction',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情回复：CUSTOM_WAVE');
+    expect(extractRunTopic([{
+      content: '[reaction] not-json',
+      rawContentType: 'reaction',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情回复');
+  });
+
+  it('同批次存在真实正文时优先正文标题，非正文消息（表情/合并转发）作为兜底', () => {
+    expect(extractRunTopic([
+      {
+        content: '[reaction] {"action":"added","emojiType":"OK"}',
+        rawContentType: 'reaction',
+        mentions: [],
+        resources: [],
+      },
+      {
+        content: '顺便看下这个 PR',
+        mentions: [],
+        resources: [],
+      },
+    ])).toBe('顺便看下这个 PR');
+    expect(extractRunTopic([{
+      content: '<sticker key="sticker_key"/>',
+      rawContentType: 'sticker',
+      mentions: [],
+      resources: [],
+    }])).toBe('表情消息');
+    expect(extractRunTopic([{
+      content: '<sticker key="sticker_key"/>',
+      mentions: [],
+      resources: [{ fileKey: 'sticker_key' }],
+    }])).toBe('表情消息');
+    expect(extractRunTopic([{
+      content: '<sticker key="sticker_key"/> 看看这个',
+      mentions: [],
+      resources: [{ fileKey: 'sticker_key' }],
+    }])).toBe('看看这个');
+    expect(extractRunTopic([{
+      content: '<forwarded_messages><msg>hi</msg></forwarded_messages>',
+      rawContentType: 'merge_forward',
+      mentions: [],
+      resources: [],
+    }])).toBe('合并转发消息');
+  });
 });
