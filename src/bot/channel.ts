@@ -90,6 +90,11 @@ import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
+import {
+  captureGitWorkspaceSnapshot,
+  diffGitWorkspaceSnapshot,
+  mergeWrittenFiles,
+} from '../workspace/git-change-tracker';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
@@ -1489,6 +1494,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   };
   const capability = capabilityForProfile(controls.profileConfig);
   const policyAttachments = attachments.map(toPolicyAttachment);
+  const preRunCwd = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
+  const preRunGitSnapshot = preRunCwd
+    ? await captureGitWorkspaceSnapshot(preRunCwd).catch(() => undefined)
+    : undefined;
   const flow = await startRunFlow({
     scopeId: runScope,
     workspaceScopeId: scope,
@@ -1728,6 +1737,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       log.fail('run-topic', err, { scope, step: 'read-run-declaration' });
     }
   };
+  let gitWrittenFiles: string[] = [];
+  let gitWrittenFilesLoaded = false;
+  const loadGitWrittenFiles = async (state: RunState): Promise<void> => {
+    if (state.terminal === 'running' || gitWrittenFilesLoaded || !preRunGitSnapshot) return;
+    gitWrittenFilesLoaded = true;
+    try {
+      gitWrittenFiles = await diffGitWorkspaceSnapshot(preRunGitSnapshot);
+    } catch (err) {
+      log.warn('workspace', 'git-change-diff-failed', {
+        scope,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+  const loadTerminalMetadata = async (state: RunState): Promise<void> => {
+    await loadTerminalActionDeclaration(state);
+    await loadRunTopic(state);
+    await loadGitWrittenFiles(state);
+  };
   const runTiming: { durationMs?: number } = {};
   const runUsage: { contextUsed?: number; contextWindow?: number } = {};
   const renderOptionsForState = (state: RunState): RunCardRenderOptions => ({
@@ -1749,7 +1777,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           },
         }
       : {}),
-    writtenFiles: writtenFilesFromState(state),
+    writtenFiles: mergeWrittenFiles(writtenFilesFromState(state), gitWrittenFiles, cwd),
     showToolDetails: getShowToolCalls(controls.cfg),
     ...(getShowToolCalls(controls.cfg) ? { firstToolError: firstToolErrorFromState(state) } : {}),
   });
@@ -1851,8 +1879,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           runTiming,
           { suppressIntermediateText: agentKind === 'codex', runUsage },
         );
-        await loadTerminalActionDeclaration(finalState);
-        await loadRunTopic(finalState);
+        await loadTerminalMetadata(finalState);
         await cotDone;
         if (cotPublisher.degradedReason) {
           await sendCotDegradedNotice({
@@ -1955,8 +1982,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           ) {
             stopSilentWait();
           }
-          await loadTerminalActionDeclaration(state);
-          await loadRunTopic(state);
+          await loadTerminalMetadata(state);
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state), 'card')) progress.ensureOpen();
           if (cardCtrl) {
@@ -2058,8 +2084,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         idleTimeoutMs,
         recordSession,
         async (state) => {
-          await loadTerminalActionDeclaration(state);
-          await loadRunTopic(state);
+          await loadTerminalMetadata(state);
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state), 'markdown')) progress.ensureOpen();
           if (markdownCtrl) {
@@ -2113,8 +2138,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         runTiming,
         { suppressIntermediateText: agentKind === 'codex', runUsage },
       );
-      await loadTerminalActionDeclaration(finalState);
-      await loadRunTopic(finalState);
+      await loadTerminalMetadata(finalState);
       if (await retryEmptyResumedRun(finalState)) return;
       const sentMsgId = await sendFinalReply({
         channel,
