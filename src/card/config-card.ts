@@ -213,19 +213,16 @@ export function configFormCard(opts: ConfigFormOpts): object {
       tag: 'markdown',
       content:
         '**消息回复方式**\n' +
-        '_纯文本:跑完一次性发出；消息卡片:流式打字机卡片_',
+        '_纯文本:跑完发普通富文本；流式 Markdown:打字机流式卡不撤回；CardKit 2.0:单卡原地更新至结果态_',
     },
     {
       tag: 'select_static',
       name: 'message_reply',
-      // 'card' (交互卡片) is hidden from the picker for now; existing
-      // configs with `messageReply: 'card'` still work — showConfigForm
-      // displays them as 'markdown' in the form, but submitting only
-      // overwrites if the user actually picks something.
-      initial_option: opts.messageReply === 'card' ? 'markdown' : opts.messageReply,
+      initial_option: opts.messageReply,
       options: [
         { text: { tag: 'plain_text', content: '纯文本' }, value: 'text' },
-        { text: { tag: 'plain_text', content: '消息卡片(默认)' }, value: 'markdown' },
+        { text: { tag: 'plain_text', content: '流式 Markdown 卡片(默认)' }, value: 'markdown' },
+        { text: { tag: 'plain_text', content: 'CardKit 2.0 卡片' }, value: 'card' },
       ],
     },
   ];
@@ -429,9 +426,9 @@ export function configFormCard(opts: ConfigFormOpts): object {
 export function configSavedCard(opts: ConfigFormOpts): object {
   const replyLabel =
     opts.messageReply === 'card'
-      ? '交互卡片'
+      ? 'CardKit 2.0 卡片'
       : opts.messageReply === 'markdown'
-        ? '消息卡片'
+        ? '流式 Markdown 卡片'
         : '纯文本';
   const summarize = (list: string[]): string =>
     list.length === 0 ? '_(空)_' : `${list.length} 项`;

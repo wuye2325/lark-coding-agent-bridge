@@ -127,6 +127,26 @@ describe('configFormCard busyMessageMode picker', () => {
   });
 });
 
+describe('configFormCard messageReply picker', () => {
+  it('shows all three reply modes (text, markdown, card) and preserves initial_option for markdown and card', () => {
+    const markdownForm = JSON.stringify(configFormCard(base));
+    expect(markdownForm).toContain('"value":"text"');
+    expect(markdownForm).toContain('纯文本');
+    expect(markdownForm).toContain('"value":"markdown"');
+    expect(markdownForm).toContain('流式 Markdown 卡片(默认)');
+    expect(markdownForm).toContain('"value":"card"');
+    expect(markdownForm).toContain('CardKit 2.0 卡片');
+    expect(markdownForm).toContain('"name":"message_reply","initial_option":"markdown"');
+
+    const cardForm = JSON.stringify(configFormCard({ ...base, messageReply: 'card' }));
+    expect(cardForm).toContain('"name":"message_reply","initial_option":"card"');
+
+    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'text' }))).toContain('**消息回复方式**:纯文本');
+    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'markdown' }))).toContain('**消息回复方式**:流式 Markdown 卡片');
+    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'card' }))).toContain('**消息回复方式**:CardKit 2.0 卡片');
+  });
+});
+
 describe('configFormCard CardKit 2.0 layout and status cards', () => {
   it('renders 2.0 header, bisect rows, grey-50 access panel, and primary_filled submit button', () => {
     const card = configFormCard(base) as Record<string, unknown>;

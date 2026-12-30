@@ -2054,7 +2054,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         ctrl: { setContent(markdown: string): Promise<void> },
         state: RunState,
       ): Promise<void> => {
-        const rendered = renderProgressMarkdown(filterForPrefs(state));
+        const rendered = renderProgressMarkdown(withMissingFinalTextBlock(filterForPrefs(state)));
         if (rendered === lastStreamedMarkdown) return;
         lastStreamedMarkdown = rendered;
         await ctrl.setContent(rendered);
@@ -2110,20 +2110,28 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         const streamResult = await progress.settled.catch(() => undefined);
         await tryBindOpenedTopic(extractStreamMessageId(streamResult));
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      const filteredFinalState = filterForPrefs(latestState);
+      const finalMarkdownState = withMissingFinalTextBlock(filteredFinalState);
+      await recallIfEmptyStreamedReply(channel, progress, finalMarkdownState, scope);
       if (await retryEmptyResumedRun(latestState)) return;
-      const sentMsgId = await sendFinalReply({
-        channel,
-        chatId,
-        scope,
-        state: finalResultCardState(progress, latestState, progressStreamFailed),
-        replyMode,
-        forceCard: true,
-        sendOpts,
-        cardRenderOptions: renderOptionsForState(latestState),
-      });
-      await tryBindOpenedTopic(sentMsgId);
-      recallProgressContainingFinalAnswer(channel, progress, latestState, scope);
+      const streamSurvived =
+        progress.opened() &&
+        !progress.abandoned() &&
+        !progressStreamFailed &&
+        renderText(finalMarkdownState).trim() !== '';
+      if (!streamSurvived) {
+        const sentMsgId = await sendFinalReply({
+          channel,
+          chatId,
+          scope,
+          state: finalPlainReplyState(filteredFinalState, controls.profileConfig.agentKind),
+          replyMode,
+          forceCard: false,
+          sendOpts,
+          cardRenderOptions: renderOptionsForState(latestState),
+        });
+        await tryBindOpenedTopic(sentMsgId);
+      }
     } else {
       // text mode: drain the agent stream without sending anything during
       // the run, then post the final rendered text once as a plain markdown
@@ -2144,10 +2152,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         channel,
         chatId,
         scope,
-        state:
-          controls.profileConfig.agentKind === 'codex' || finalState.finalText?.trim()
-            ? finalAnswerOnlyState(filterForPrefs(finalState))
-            : filterForPrefs(finalState),
+        state: finalPlainReplyState(filterForPrefs(finalState), controls.profileConfig.agentKind),
         replyMode,
         sendOpts,
         cardRenderOptions: renderOptionsForState(finalState),
@@ -2273,23 +2278,24 @@ function finalResultCardState(
   };
 }
 
-function recallProgressContainingFinalAnswer(
-  channel: LarkChannel,
-  progress: LazyProgressStream,
-  state: RunState,
-  scope: string,
-): void {
+function finalPlainReplyState(state: RunState, agentKind: string): RunState {
+  return agentKind === 'codex' || state.finalText?.trim()
+    ? finalAnswerOnlyState(state)
+    : state;
+}
+
+function withMissingFinalTextBlock(state: RunState): RunState {
   const finalText = state.finalText?.trim();
-  if (!progress.opened() || progress.abandoned() || !finalText) return;
+  if (state.terminal === 'running' || !finalText) return state;
   const streamedText = state.blocks
     .filter((block): block is Extract<Block, { kind: 'text' }> => block.kind === 'text')
     .map((block) => block.content)
     .join('');
-  if (!streamedText.includes(finalText)) return;
-  void progress.settled.then(
-    (result) => recallStreamedMessage(channel, result, scope),
-    () => {},
-  );
+  if (streamedText.includes(finalText)) return state;
+  return {
+    ...state,
+    blocks: [...state.blocks, { kind: 'text', content: state.finalText!, streaming: false }],
+  };
 }
 
 /**

@@ -228,9 +228,9 @@ describe('markdown stream startup failures', () => {
         path: { message_id: 'om_first', reaction_id: 'reaction_1' },
       }),
     );
-    const sentCards = JSON.stringify(h.channel.sent.map((entry) => entry.content));
-    expect(sentCards).toContain('Agent 运行失败');
-    expect(sentCards).toContain('codex exited with code 1');
+    const sentMessages = JSON.stringify(h.channel.sent.map((entry) => entry.content));
+    expect(sentMessages).toContain('agent 失败');
+    expect(sentMessages).toContain('codex exited with code 1');
   });
 
   it('does not wait for the working reaction before draining a failed agent run', async () => {
@@ -246,7 +246,7 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_second', 'second'));
     await waitFor(() => h.agent.runOptions.length === 2, 1000);
 
-    expect(JSON.stringify(h.channel.sent.map((entry) => entry.content))).toContain('Agent 运行失败');
+    expect(JSON.stringify(h.channel.sent.map((entry) => entry.content))).toContain('agent 失败');
 
     reaction.resolve({ data: { reaction_id: 'reaction_1' } });
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
@@ -398,7 +398,7 @@ describe('markdown stream startup failures', () => {
 
     expect(visibleProgress.some((markdown) => markdown.includes('progress update'))).toBe(false);
     expect(h.channel.sent).toHaveLength(1);
-    expect(lastCard(h.channel)).toContain('FINAL_SENTINEL');
+    expect(lastMarkdown(h.channel)).toContain('FINAL_SENTINEL');
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_final' });
   });
 
@@ -507,7 +507,7 @@ describe('markdown stream startup failures', () => {
 
     expect(streamCalls).toHaveLength(0);
     expect(h.channel.sent).toHaveLength(1);
-    expect(lastCard(h.channel)).toContain('FINAL_ONLY_SENTINEL');
+    expect(lastMarkdown(h.channel)).toContain('FINAL_ONLY_SENTINEL');
   });
 
   it('Codex 未返回最终答复时省略过程文本并展示空结果状态', async () => {
@@ -517,17 +517,18 @@ describe('markdown stream startup failures', () => {
     // dedicated final reply must not post the same words a second time.
     const visibleProgress: string[] = [];
     const h = await createHarness({
+      messageReply: 'card',
       events: [
         { type: 'text', delta: '这是答案' },
         { type: 'done', terminationReason: 'normal' },
       ],
       stream: async (_chatId, input) => {
         const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
+          card?: { producer?: (ctrl: { update(next: object): Promise<void> }) => Promise<void> };
+        }).card?.producer;
         await producer?.({
-          setContent: vi.fn(async (markdown: string) => {
-            visibleProgress.push(markdown);
+          update: vi.fn(async (next: object) => {
+            visibleProgress.push(JSON.stringify(next));
           }),
         });
       },
@@ -574,8 +575,8 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => visibleProgress.some((markdown) => markdown.includes('ANSWER_ONCE')));
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(h.channel.sent).toHaveLength(1);
-    expect(lastCard(h.channel)).not.toContain('ANSWER_ONCE');
+    expect(h.channel.sent).toHaveLength(0);
+    expect(h.channel.recalled).toHaveLength(0);
   });
 
   it('renders nothing in a progress stream it already gave up on', async () => {
@@ -605,7 +606,7 @@ describe('markdown stream startup failures', () => {
     gate.resolve();
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(lastCard(h.channel)).toContain('ANSWER_ONCE');
+    expect(lastMarkdown(h.channel)).toContain('ANSWER_ONCE');
     expect(h.channel.sent).toHaveLength(1);
     expect(setContent).not.toHaveBeenCalled();
   }, 15_000);
@@ -631,7 +632,7 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_stream_fail', 'run'));
     await waitFor(() => h.channel.sent.length === 1);
 
-    expect(lastCard(h.channel)).toContain('FINAL_AFTER_STREAM_FAILURE');
+    expect(lastMarkdown(h.channel)).toContain('FINAL_AFTER_STREAM_FAILURE');
     expect(
       fail.mock.calls.some(
         (call) =>
@@ -1038,6 +1039,21 @@ describe('CoT 与最终结果卡片联动', () => {
       await startTestBridge(h);
 
       await h.channel.handlers.message?.(message(`om_matrix_${cotMessages}_${showToolCalls}_${messageReply}`, 'run'));
+      const keepsMarkdownStream = cotMessages === 'off' && messageReply === 'markdown' && showToolCalls;
+      if (keepsMarkdownStream) {
+        await waitFor(() => progressContent.some((text) => text.includes('MATRIX_FINAL_ANSWER')));
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(streamCalls).toHaveLength(1);
+        expect(h.channel.sent).toHaveLength(0);
+        expect(h.channel.recalled).toHaveLength(0);
+        expect(cotUrls.some((url) => url.includes('/open-apis/im/v1/message_cot'))).toBe(false);
+        const streamed = progressContent.join('\n');
+        expect(streamed).toContain('Bash');
+        expect(streamed).toContain('MATRIX_FINAL_ANSWER');
+        expect(streamed).not.toContain('MATRIX_PROCESS_TEXT');
+        return;
+      }
+
       await waitFor(() => h.channel.sent.length === 1);
 
       const sent = h.channel.sent[0];
@@ -1048,7 +1064,7 @@ describe('CoT 与最终结果卡片联动', () => {
       expect(finalJson.split('MATRIX_FINAL_ANSWER').length - 1).toBe(1);
       expect(finalJson).not.toContain('MATRIX_PROCESS_TEXT');
 
-      if (messageReply === 'text') {
+      if (messageReply === 'text' || (cotMessages === 'off' && messageReply === 'markdown')) {
         expect(finalContent.card).toBeUndefined();
         expect(finalContent.markdown).toContain('MATRIX_FINAL_ANSWER');
       } else {
@@ -1261,7 +1277,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(resultJson).not.toMatch(/中断前的过程文本|Bash|Read|hidden failure|hidden error|hidden path/);
   });
 
-  it('CoT 关闭且工具隐藏时省略过程流并以结果卡片收尾', async () => {
+  it('CoT 关闭且工具隐藏时省略过程流并以普通 markdown 消息收尾', async () => {
     const cotUrls = mockCotApi(false);
     const streamInputs: unknown[] = [];
     const streamedContent: string[] = [];
@@ -1295,16 +1311,16 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(streamedContent.some((content) => content.includes('旧模式的过程消息'))).toBe(false);
     expect(JSON.stringify(streamedContent)).not.toMatch(/Bash|hidden off command|hidden off output/);
     const result = h.channel.sent[0]?.content as { card?: unknown; markdown?: string };
-    expect(result.card).toBeDefined();
-    expect(result.markdown).toBeUndefined();
-    expect(JSON.stringify(result.card)).toContain('旧模式的最终答复');
-    expect(JSON.stringify(result.card)).not.toContain('旧模式的过程消息');
+    expect(result.card).toBeUndefined();
+    expect(result.markdown).toContain('旧模式的最终答复');
+    expect(result.markdown).not.toContain('旧模式的过程消息');
+    expect(h.channel.recalled).toEqual([]);
   });
 
   it.each([
     { cotMessages: 'off' as const, createFails: false },
     { cotMessages: 'brief' as const, createFails: true },
-  ])('markdown 过程流结束后用结果卡片收尾，并撤回重复答案载体：$cotMessages', async ({ cotMessages, createFails }) => {
+  ])('markdown 过程流原地保留最终答复，不另发结果卡也不撤回：$cotMessages', async ({ cotMessages, createFails }) => {
     const cotUrls = mockCotApi(createFails);
     const streamedContent: string[] = [];
     const h = await createHarness({
@@ -1332,24 +1348,16 @@ describe('CoT 与最终结果卡片联动', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_markdown_final_card', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => streamedContent.some((content) => content.includes('这是最终答复。')));
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
     expect(streamedContent.some((content) => content.includes('这是最终答复。'))).toBe(true);
-    expect(h.channel.recalled).toEqual([
-      'om_progress_chunk_1',
-      'om_progress_chunk_2',
-      'om_progress_with_answer',
-    ]);
-    expect(h.channel.sent).toHaveLength(1);
-    const content = h.channel.sent[0]?.content as { card?: unknown; markdown?: string };
-    expect(content.card).toBeDefined();
-    expect(content.markdown).toBeUndefined();
-    expect(JSON.stringify(content.card)).toContain('这是最终答复。');
-    expect(JSON.stringify(content.card)).not.toContain('先检查现状。');
+    expect(h.channel.sent).toEqual([]);
+    expect(h.channel.recalled).toEqual([]);
     expect(cotMessages === 'off' || cotUrls.some((url) => url.includes('/open-apis/im/v1/message_cot'))).toBe(true);
   });
 
-  it('结果卡发送失败时不撤回仍可见的 markdown 最终答案', async () => {
+  it('markdown 流式输出最终答案后不触发额外 send 或 recallMessage', async () => {
     const streamedContent: string[] = [];
     const h = await createHarness({
       agentKind: 'claude',
@@ -1357,8 +1365,8 @@ describe('CoT 与最终结果卡片联动', () => {
       showToolCalls: false,
       cotMessages: 'off',
       events: [
-        { type: 'text', delta: '流式最终答复不能被提前撤回' },
-        { type: 'final_text', content: '流式最终答复不能被提前撤回' },
+        { type: 'text', delta: '流式最终答复直接保留' },
+        { type: 'final_text', content: '流式最终答复直接保留' },
         { type: 'done', terminationReason: 'normal' },
       ],
       stream: async (_chatId, input) => {
@@ -1366,20 +1374,20 @@ describe('CoT 与最终结果卡片联动', () => {
           markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
         }).markdown;
         await producer?.({ setContent: async (markdown) => { streamedContent.push(markdown); } });
-        return { messageId: 'om_stream_kept_after_card_failure' };
+        return { messageId: 'om_stream_kept_in_place' };
       },
-      send: async (_chatId, content) => {
-        if ((content as { card?: unknown }).card) throw new Error('result card send failed');
-        return { messageId: 'sent_fallback' };
+      send: async () => {
+        throw new Error('markdown stream should not trigger extra send');
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_card_send_failure', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await waitFor(() => streamedContent.some((content) => content.includes('流式最终答复直接保留')));
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(streamedContent.join('\n')).toContain('流式最终答复不能被提前撤回');
+    expect(streamedContent.join('\n')).toContain('流式最终答复直接保留');
+    expect(h.channel.sent).toEqual([]);
     expect(h.channel.recalled).toEqual([]);
   });
 
@@ -1677,7 +1685,7 @@ describe('CoT 与最终结果卡片联动', () => {
     }
   });
 
-  it('markdown 进度流超过 330 次工具调用且收尾时始终只建 1 张进度卡并在结果卡后撤回', async () => {
+  it('markdown 进度流超过 330 次工具调用且收尾时始终只建 1 张流式卡并原地保留', async () => {
     const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
     const createdCards: string[] = [];
     const sentProgressMessages: string[] = [];
@@ -1763,14 +1771,16 @@ describe('CoT 与最终结果卡片联动', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_long_markdown_run', 'run long task'));
-    await waitFor(() => h.channel.sent.length === 1 && h.channel.recalled.length === 1);
+    await waitFor(() => pushedSnapshots.some((s) => s.includes('长任务最终结论。')));
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
     expect(createdCards).toHaveLength(1);
     expect(sentProgressMessages).toEqual(['om_prog_1']);
     expect(pushedSnapshots.length).toBeGreaterThan(0);
     expect(Math.max(...pushedSnapshots.map((s) => s.length))).toBeLessThanOrEqual(16_000);
-    expect(h.channel.recalled).toEqual(['om_prog_1']);
-    expect(JSON.stringify(h.channel.sent[0]?.content)).toContain('长任务最终结论。');
+    expect(pushedSnapshots.at(-1)).toContain('长任务最终结论。');
+    expect(h.channel.sent).toEqual([]);
+    expect(h.channel.recalled).toEqual([]);
   });
 
   it('SDK markdown 流发生 rollover 时返回值包含全部 chunkIds 以支持完整撤回', async () => {
@@ -2105,6 +2115,13 @@ function lastCard(channel: FakeLarkChannel): string {
   const content = channel.sent.at(-1)?.content as { card?: unknown } | undefined;
   expect(content?.card).toBeDefined();
   return JSON.stringify(content?.card);
+}
+
+function lastMarkdown(channel: FakeLarkChannel): string {
+  const content = channel.sent.at(-1)?.content as { card?: unknown; markdown?: unknown } | undefined;
+  expect(content?.card).toBeUndefined();
+  expect(typeof content?.markdown).toBe('string');
+  return content?.markdown as string;
 }
 
 function terminalActionButtonValues(card: unknown): Array<Record<string, unknown>> {

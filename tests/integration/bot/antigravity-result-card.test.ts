@@ -109,7 +109,7 @@ async function setupBridge(agentKind: AgentKind) {
     access: { allowedUsers: ['ou_user'] },
     ...(agentKind === 'codex' ? { codex: { binaryPath: '/usr/local/bin/codex' } } : {}),
     ...(agentKind === 'antigravity' ? { antigravity: { binaryPath: '/usr/local/bin/agy' } } : {}),
-    preferences: { messageReply: 'markdown', showToolCalls: false, cotMessages: 'off' },
+    preferences: { messageReply: 'card', showToolCalls: false, cotMessages: 'off' },
   });
   const profileConfig = {
     ...baseProfileConfig,

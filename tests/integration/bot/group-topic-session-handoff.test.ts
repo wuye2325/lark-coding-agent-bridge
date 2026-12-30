@@ -384,48 +384,34 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
     },
   );
 
-  it('普通群 markdown 流先开话题时，结果卡终态动作直接绑定话题 scope 并 resume 首轮 session', async () => {
+  it('普通群 markdown 流先开话题时，流式卡原地留存（不另发卡不撤回），绑定话题 scope 并 resume 首轮 session', async () => {
     const h = await setupBridge({
       agentKind: 'claude',
       chatMode: 'group',
       messageReply: 'markdown',
-      onRun: async (opts, runIdx, registry) => {
-        if (runIdx === 1 && opts.callbackToken) {
-          await registry.addTerminalAction(opts.callbackToken, {
-            label: '继续处理',
-            prompt: '基于流式结果继续',
-          });
-        }
-        return [
-          { type: 'system', sessionId: 'sess-md-open' },
-          { type: 'text', delta: '流式进展' },
-          { type: 'final_text', content: `MD答复-${runIdx}` },
-          { type: 'done', terminationReason: 'normal' },
-        ];
-      },
+      onRun: async () => [
+        { type: 'system', sessionId: 'sess-md-open' },
+        { type: 'text', delta: '流式进展' },
+        { type: 'final_text', content: 'MD答复' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
     });
 
+    const recallSpy = vi.spyOn(h.channel, 'recallMessage');
     await h.channel.handlers.message?.(groupRootMessage('om_md_root', '@Bridge 流式开话题'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.streams.length === 1);
+    await waitFor(() => h.runOptions.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(h.channel.streams).toHaveLength(1);
-    const cardMsg = h.channel.sent[0]!;
+    expect(h.channel.sent).toHaveLength(0);
+    expect(recallSpy).not.toHaveBeenCalled();
     const openedThreadId = h.channel.rawThreadIds.get(h.channel.streams[0]!.messageId)!;
     expect(openedThreadId).toBe('omt_om_md_root');
-    h.channel.rawThreadIds.set(cardMsg.messageId, openedThreadId);
 
-    const values = terminalActionButtonValues((cardMsg.content as { card?: unknown })?.card);
-    const customAction = values.find((v) => v.cmd === 'prompt.custom');
-    expect(customAction?.terminal_action_token).toBeTruthy();
-
-    const actionResp = await h.channel.handlers.cardAction?.({
-      messageId: cardMsg.messageId,
-      chatId: 'oc_group',
-      operator: { openId: 'ou_user', name: 'User' },
-      action: { tag: 'button', value: customAction! },
-    } as CardActionEvent);
-    expect(actionResp).toEqual({ toast: { type: 'info', content: '已发起，准备处理' } });
-    await waitFor(() => h.channel.sent.length === 2);
+    await h.channel.handlers.message?.(
+      groupThreadMessage('om_md_followup', 'om_md_root', openedThreadId, '@Bridge 继续聊'),
+    );
+    await waitFor(() => h.runOptions.length === 2);
     expect(h.runOptions[1]?.sessionId).toBe('sess-md-open');
   });
 

@@ -156,7 +156,7 @@ export function ConfigView({ profile }: { profile: string }) {
           )}
           <Field label="消息回复方式">
             <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
-              options={[["markdown", "消息卡片（默认）"], ["text", "纯文本"]]} />
+              options={[["text", "纯文本"], ["markdown", "流式 Markdown 卡片(默认)"], ["card", "CardKit 2.0 卡片"]]} />
           </Field>
           <ToggleRow label="工具调用显示" hint="显示 bot 执行的命令与文件读写过程" checked={cfg.showToolCalls}
             onChange={(v) => set("showToolCalls", v)} />

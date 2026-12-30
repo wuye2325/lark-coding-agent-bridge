@@ -257,6 +257,7 @@ describe('topic message quote handling', () => {
   it('passes a fresh topic slash command through and keeps the next ordinary message structured', async () => {
     const h = await createHarness({
       chatMode: 'topic',
+      messageReply: 'card',
       agentEvents: [
         { type: 'system', sessionId: 'sess_slash_topic' },
         { type: 'done', terminationReason: 'normal' },
@@ -307,7 +308,7 @@ describe('topic message quote handling', () => {
       messageId: 'om_after_slash', rootId: 'om_topic_root', parentId: 'om_topic_root',
       threadId: 'omt_slash', content: '继续检查',
     }));
-    await waitFor(() => h.channel.sent.length === 2);
+    await waitFor(() => h.channel.streams.length === 1);
 
     expect(h.agent.runOptions).toHaveLength(2);
     const next = h.agent.runOptions[1];
@@ -363,6 +364,7 @@ describe('topic message quote handling', () => {
   it('does not open a progress stream when the agent produces no content and sends one result card', async () => {
     const h = await createHarness({
       chatMode: 'group',
+      messageReply: 'card',
       agentEvents: [{ type: 'done', terminationReason: 'normal' }],
     });
 
@@ -903,7 +905,7 @@ describe('merge_forward fetch failure', () => {
   });
 
   it('still runs a genuinely empty merge_forward and returns its status card', async () => {
-    const h = await createHarness({ chatMode: 'group' });
+    const h = await createHarness({ chatMode: 'group', messageReply: 'card' });
 
     await startTestBridge(h);
 
@@ -931,6 +933,7 @@ describe('merge_forward fetch failure', () => {
 
 async function createHarness(options: {
   chatMode?: 'group' | 'topic';
+  messageReply?: 'card' | 'markdown' | 'text';
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
   threadMessages?: Array<Record<string, unknown>>;
@@ -959,6 +962,7 @@ async function createHarness(options: {
       allowedChats: ['oc_topic_chat'],
       allowedUsers: ['ou_user'],
     },
+    ...(options.messageReply ? { preferences: { messageReply: options.messageReply } } : {}),
   });
   const profileConfig = {
     ...baseProfileConfig,
