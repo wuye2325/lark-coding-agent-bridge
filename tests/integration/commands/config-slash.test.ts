@@ -165,6 +165,36 @@ describe('/config slash command', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(h.remote.size).toBe(0);
   });
+
+  it('does not send an auth card or sync when cancelled before requestScopeGrantLink resolves', async () => {
+    let resolveLink!: (value: { url: string; expireIn: number; completion: Promise<void> }) => void;
+    let rejectCompletion!: (err: Error) => void;
+    wizardMock.requestScopeGrantLink.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLink = resolve;
+        }),
+    );
+
+    const h = await createHarness({ grantedScopes: [] });
+    const pending = h.command('/config slash', 'ou_owner');
+    await vi.waitFor(() => expect(wizardMock.requestScopeGrantLink).toHaveBeenCalledTimes(1));
+
+    cancelPendingSlashScopeGrants('claude');
+    resolveLink({
+      url: 'https://open.feishu.cn/auth/stale-link',
+      expireIn: 600,
+      completion: new Promise<void>((_resolve, reject) => {
+        rejectCompletion = reject;
+      }),
+    });
+    await pending;
+    rejectCompletion(new Error('aborted'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(h.channel.sent).toHaveLength(0);
+    expect(h.remote.size).toBe(0);
+  });
 });
 
 async function createHarness(opts: {

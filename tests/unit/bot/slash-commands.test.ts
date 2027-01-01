@@ -193,9 +193,14 @@ describe('syncSlashCommands', () => {
     expect(res2.created).toEqual([{ command: 'new', commandId: 'id_1' }]);
   });
 
-  it('reports per-request timeout as failed instead of aborted', async () => {
-    const client: SlashCommandRequestClient = {
-      request<T>(payload: { signal?: AbortSignal }): Promise<T> {
+  it('breaks on POST timeout and preserves non-timeout AbortError messages', async () => {
+    const postAttempts: string[] = [];
+    const timeoutClient: SlashCommandRequestClient = {
+      request<T>(payload: { method: string; data?: unknown; signal?: AbortSignal }): Promise<T> {
+        if (payload.method === 'GET') {
+          return Promise.resolve({ code: 0, data: { items: [] } } as T);
+        }
+        postAttempts.push((payload.data as { command: string }).command);
         return new Promise<T>((_resolve, reject) => {
           payload.signal?.addEventListener('abort', () => {
             const err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
@@ -204,15 +209,34 @@ describe('syncSlashCommands', () => {
         });
       },
     };
-    const res = await syncSlashCommands({
-      client,
-      manifest: [{ command: 'new', icon: 'ai-deepthink_outlined', zhCn: '新会话', enUs: 'New' }],
+    const timedOut = await syncSlashCommands({
+      client: timeoutClient,
+      manifest: [
+        { command: 'new', icon: 'ai-deepthink_outlined', zhCn: '新会话', enUs: 'New' },
+        { command: 'status', icon: 'ai-functions_outlined', zhCn: '状态', enUs: 'Status' },
+      ],
       timeoutMs: 20,
     });
-    expect(res.aborted).toBe(false);
-    expect(res.missingPermission).toBe(false);
-    expect(res.failed).toHaveLength(1);
-    expect(res.failed[0]?.error).toContain('timed out');
+    expect(timedOut.aborted).toBe(false);
+    expect(timedOut.missingPermission).toBe(false);
+    expect(timedOut.failed).toHaveLength(1);
+    expect(timedOut.failed[0]).toMatchObject({ command: 'new' });
+    expect(timedOut.failed[0]?.error).toContain('timed out');
+    expect(postAttempts).toEqual(['new']);
+
+    const canceledClient: SlashCommandRequestClient = {
+      async request(): Promise<never> {
+        throw Object.assign(new Error('upstream reset canceled'), { name: 'AbortError' });
+      },
+    };
+    const canceled = await syncSlashCommands({
+      client: canceledClient,
+      manifest: [{ command: 'new', icon: 'ai-deepthink_outlined', zhCn: '新会话', enUs: 'New' }],
+      timeoutMs: 500,
+    });
+    expect(canceled.aborted).toBe(false);
+    expect(canceled.failed[0]?.error).toContain('upstream reset canceled');
+    expect(canceled.failed[0]?.error).not.toContain('timed out');
   });
 });
 

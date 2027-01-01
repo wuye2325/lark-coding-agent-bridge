@@ -74,17 +74,18 @@ function normalizeCode(value: unknown): string | undefined {
   return undefined;
 }
 
-function isAbortError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const name = (err as { name?: unknown }).name;
-  const code = (err as { code?: unknown }).code;
-  return name === 'AbortError' || name === 'CanceledError' || code === 'ERR_CANCELED';
-}
-
-function buildRequestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal | undefined {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return signal;
+function buildRequestSignal(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): { requestSignal?: AbortSignal; timedOut: () => boolean } {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return { requestSignal: signal, timedOut: () => false };
+  }
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  return {
+    requestSignal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+    timedOut: () => timeoutSignal.aborted,
+  };
 }
 
 /** Extract the generic OpenAPI request client from a channel when supported. */
@@ -262,7 +263,7 @@ export async function listSlashCommands(
   signal?: AbortSignal,
   timeoutMs = DEFAULT_SLASH_COMMAND_TIMEOUT_MS,
 ): Promise<SlashCommandItem[]> {
-  const requestSignal = buildRequestSignal(signal, timeoutMs);
+  const { requestSignal } = buildRequestSignal(signal, timeoutMs);
   const body = await client.request<unknown>({
     method: 'GET',
     url: SLASH_ENDPOINT,
@@ -292,9 +293,9 @@ export async function syncSlashCommands(opts: {
     return { created, existing: [], failed, missingPermission: false, aborted: true };
   }
 
-  const listSignal = buildRequestSignal(signal, timeoutMs);
+  const listReq = buildRequestSignal(signal, timeoutMs);
   try {
-    const items = await listSlashCommands(client, listSignal, 0);
+    const items = await listSlashCommands(client, listReq.requestSignal, 0);
     for (const item of items) {
       if (typeof item?.command === 'string' && item.command) {
         const name = item.command.replace(/^\//, '');
@@ -306,7 +307,7 @@ export async function syncSlashCommands(opts: {
     if (signal?.aborted) {
       return { created, existing: [], failed, missingPermission: false, aborted: true };
     }
-    if (listSignal?.aborted || isAbortError(err)) {
+    if (listReq.timedOut()) {
       failed.push({
         command: '*',
         error: `Feishu slash command request timed out (${timeoutMs}ms)`,
@@ -336,7 +337,7 @@ export async function syncSlashCommands(opts: {
     }
     const command = entry.command.trim().replace(/^\//, '');
     if (!command || knownSet.has(command)) continue;
-    const postSignal = buildRequestSignal(signal, timeoutMs);
+    const postReq = buildRequestSignal(signal, timeoutMs);
     try {
       const body = await client.request<unknown>({
         method: 'POST',
@@ -349,7 +350,7 @@ export async function syncSlashCommands(opts: {
             icon: { icon_key: entry.icon || DEFAULT_SLASH_COMMAND_ICON },
           },
         },
-        ...(postSignal ? { signal: postSignal } : {}),
+        ...(postReq.requestSignal ? { signal: postReq.requestSignal } : {}),
       });
       const data = unwrapEnvelope<{ command_id?: string }>(
         body,
@@ -370,12 +371,12 @@ export async function syncSlashCommands(opts: {
           aborted: true,
         };
       }
-      if (postSignal?.aborted || isAbortError(err)) {
+      if (postReq.timedOut()) {
         failed.push({
           command,
           error: `Feishu slash command request timed out (${timeoutMs}ms)`,
         });
-        continue;
+        break;
       }
       const info = extractApiError(err);
       if (info.code === '40000000' && info.msg && ALREADY_EXISTS_RE.test(info.msg)) {

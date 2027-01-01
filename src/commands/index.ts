@@ -2126,6 +2126,14 @@ async function promptSlashCommandScopeGrant(
     return;
   }
 
+  if (controller.signal.aborted) {
+    if (activeSlashScopeGrants.get(grantKey) === controller) {
+      activeSlashScopeGrants.delete(grantKey);
+    }
+    void link.completion.catch(() => {});
+    return;
+  }
+
   const expireMins = Math.max(1, Math.round(link.expireIn / 60));
   let sent: { messageId: string } | undefined;
   try {
