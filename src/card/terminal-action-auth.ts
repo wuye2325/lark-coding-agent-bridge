@@ -9,6 +9,7 @@ export interface TerminalActionSignInput {
   chatId: string;
   scope: string;
   prompt: string;
+  label?: string;
 }
 
 export interface TerminalActionVerifyExpected {
@@ -17,7 +18,7 @@ export interface TerminalActionVerifyExpected {
 }
 
 export type TerminalActionVerifyResult =
-  | { ok: true; prompt: string }
+  | { ok: true; prompt: string; label?: string }
   | { ok: false; reason: 'malformed' | 'bad-signature' | 'context-mismatch' };
 
 interface TerminalActionPayload {
@@ -25,6 +26,7 @@ interface TerminalActionPayload {
   c: string;
   s: string;
   p: string;
+  l?: string;
 }
 
 const PREFIX = 'bridge_action.v1';
@@ -40,8 +42,17 @@ export class TerminalActionAuth {
 
   sign(input: TerminalActionSignInput): string {
     if (!input.chatId || !input.scope) throw new Error('终态快捷动作签名上下文无效');
-    const { prompt } = validateTerminalAction({ label: '动作', prompt: input.prompt });
-    const payload: TerminalActionPayload = { v: 1, c: input.chatId, s: input.scope, p: prompt };
+    const { prompt, label } = validateTerminalAction({
+      label: input.label ?? '动作',
+      prompt: input.prompt,
+    });
+    const payload: TerminalActionPayload = {
+      v: 1,
+      c: input.chatId,
+      s: input.scope,
+      p: prompt,
+      ...(input.label !== undefined ? { l: label } : {}),
+    };
     const encoded = encodeJson(payload);
     return `${PREFIX}.${encoded}.${sign(encoded, this.secret)}`;
   }
@@ -63,8 +74,14 @@ export class TerminalActionAuth {
       return { ok: false, reason: 'bad-signature' };
     }
     try {
-      const normalized = validateTerminalAction({ label: '动作', prompt: payload.p }).prompt;
-      if (normalized !== payload.p) return { ok: false, reason: 'malformed' };
+      const normalized = validateTerminalAction({
+        label: payload.l ?? '动作',
+        prompt: payload.p,
+      });
+      if (normalized.prompt !== payload.p) return { ok: false, reason: 'malformed' };
+      if (payload.l !== undefined && normalized.label !== payload.l) {
+        return { ok: false, reason: 'malformed' };
+      }
     } catch {
       return { ok: false, reason: 'malformed' };
     }
@@ -74,7 +91,11 @@ export class TerminalActionAuth {
     ) {
       return { ok: false, reason: 'context-mismatch' };
     }
-    return { ok: true, prompt: payload.p };
+    return {
+      ok: true,
+      prompt: payload.p,
+      ...(payload.l !== undefined ? { label: payload.l } : {}),
+    };
   }
 }
 
@@ -90,7 +111,14 @@ function decodePayload(encoded: string): TerminalActionPayload | undefined {
     if (raw.v !== 1 || typeof raw.c !== 'string' || !raw.c || typeof raw.s !== 'string' || !raw.s || typeof raw.p !== 'string') {
       return undefined;
     }
-    return { v: 1, c: raw.c, s: raw.s, p: raw.p };
+    if (raw.l !== undefined && (typeof raw.l !== 'string' || !raw.l)) return undefined;
+    return {
+      v: 1,
+      c: raw.c,
+      s: raw.s,
+      p: raw.p,
+      ...(raw.l !== undefined ? { l: raw.l } : {}),
+    };
   } catch {
     return undefined;
   }

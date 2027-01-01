@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { closeLogger, configureLogger, flushLogger, withTrace } from '../../../src/core/logger.js';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
+import { extractRunTopic } from '../../../src/bot/run-topic.js';
 import type { ChatModeCache } from '../../../src/bot/chat-mode-cache.js';
 import { commandSessionCatalogIdentity } from '../../../src/bot/session-catalog-identity.js';
 import { PendingQueue } from '../../../src/bot/pending-queue.js';
@@ -215,6 +216,7 @@ describe('signed card callback dispatch', () => {
       '运行当前项目的单元测试并报告结果',
       '查看 git diff 变更并总结改动要点',
     ]);
+    expect(queued.map((msg) => msg.runTopicHint)).toEqual(['运行单测', '查看 Diff']);
     expect(queued.map((msg) => msg.chatType)).toEqual([chatType, chatType]);
     expect(queued.map((msg) => msg.threadId)).toEqual(
       chatMode === 'topic' ? ['th_topic', 'th_topic'] : [undefined, undefined],
@@ -246,6 +248,34 @@ describe('signed card callback dispatch', () => {
     expect(content).not.toContain('SECRET_PROMPT_CONTENT');
     expect(h.pending.cancel('oc_group')).toHaveLength(1);
     await closeLogger();
+  });
+
+  it('prompt.custom 携带签名 label 时写入 runTopicHint 且不污染 prompt，老 token 保持 undefined', async () => {
+    const h = await createHarness({ chatMode: 'p2p' });
+    h.controls.profileConfig.access.allowedUsers.push('ou_operator');
+    const longPrompt = '严格按灰度顺序先通过 uu-ssh duanyu 升级再串行升级 deng 并核验';
+    const labeledToken = h.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group',
+      prompt: longPrompt,
+      label: '串行升段煜+邓',
+    });
+    const legacyToken = h.terminalActionAuth.sign({
+      chatId: 'oc_group',
+      scope: 'oc_group',
+      prompt: longPrompt,
+    });
+
+    await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: labeledToken });
+    await h.dispatch({ cmd: 'prompt.custom', terminal_action_token: legacyToken });
+    const queued = h.pending.cancel('oc_group');
+    expect(queued).toHaveLength(2);
+    expect(queued[0]?.content).toBe(longPrompt);
+    expect(queued[0]?.runTopicHint).toBe('串行升段煜+邓');
+    expect(extractRunTopic([queued[0]!])).toBe('串行升段煜+邓');
+    expect(queued[1]?.content).toBe(longPrompt);
+    expect(queued[1]?.runTopicHint).toBeUndefined();
+    expect(extractRunTopic([queued[1]!])).toBe('严格按灰度顺序先通过…');
   });
 
   it.each(['prompt.test', 'prompt.diff', 'prompt.custom'])('忙碌话题的 %s 提示排队，其他空闲话题提示已发起', async (cmd) => {

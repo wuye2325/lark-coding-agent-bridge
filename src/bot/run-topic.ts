@@ -2,15 +2,20 @@ import { maskEmails } from '../card/mask-email';
 
 export interface RunTopicMessage {
   content: string;
+  runTopicHint?: string;
   rawContentType?: string;
   resources: readonly { fileKey: string }[];
   mentions?: readonly { key?: string; name?: string }[];
 }
 
-const DEFAULT_TOPIC_CODE_POINTS = 30;
+const DEFAULT_TOPIC_MAX_WIDTH = 22;
+const ELLIPSIS_DISPLAY_WIDTH = 2;
+const TOPIC_BOUNDARY_LOOKBACK_WIDTH = 6;
+const ZERO_WIDTH_CODE_POINT = /^[\p{Mark}\u200D\uFE0E\uFE0F]$/u;
+const WIDE_CODE_POINT =
+  /[\u1100-\u115F\u2E80-\u303E\u3040-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF01-\uFF60\uFFE0-\uFFE6\p{Extended_Pictographic}]/u;
 const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?）】》」』”’〕〉—–…⋯]/u;
 const TOPIC_CLOSING_BOUNDARY = /[）】》」』”’〕〉]/u;
-const TOPIC_BOUNDARY_LOOKBACK = 10;
 
 const REACTION_EMOJI_LABELS: Record<string, string> = {
   OK: 'OK',
@@ -108,6 +113,10 @@ export function extractRunTopic(messages: readonly RunTopicMessage[]): string | 
   const fileKeys = messages.flatMap((message) => message.resources.map(({ fileKey }) => fileKey));
   for (const message of messages) {
     if (isReactionMessage(message) || isMergeForwardMessage(message)) continue;
+    const hint = message.runTopicHint ? normalizeTopicText(message.runTopicHint) : '';
+    if (hint) {
+      return truncateTopic(maskEmails(hint));
+    }
     const withAttachmentsRemoved = stripAttachmentRefs(message.content, fileKeys)
       .replace(/<sticker\b[^>]*\/?>/gi, '');
     const withoutMentions = normalizeTopicText(stripMentionRefs(withAttachmentsRemoved, message.mentions));
@@ -123,23 +132,42 @@ export function extractRunTopic(messages: readonly RunTopicMessage[]): string | 
   return undefined;
 }
 
+function codePointDisplayWidth(ch: string): number {
+  if (ZERO_WIDTH_CODE_POINT.test(ch)) return 0;
+  return WIDE_CODE_POINT.test(ch) ? 2 : 1;
+}
+
 function truncateTopic(text: string): string {
   const points = Array.from(text);
-  if (points.length <= DEFAULT_TOPIC_CODE_POINTS) return text;
-  // 省略号占用 1 个码点，正文最多保留 DEFAULT_TOPIC_CODE_POINTS - 1 个。
-  const budget = DEFAULT_TOPIC_CODE_POINTS - 1;
-  let cut = budget;
-  // 只在接近上限的窗口内找标点，避免为早先的标点牺牲过多正文。
-  const lowestBoundary = Math.max(0, budget - TOPIC_BOUNDARY_LOOKBACK);
-  for (let index = budget - 1; index >= lowestBoundary; index -= 1) {
+  const cumulativeWidths: number[] = [];
+  let totalWidth = 0;
+  for (const point of points) {
+    totalWidth += codePointDisplayWidth(point);
+    cumulativeWidths.push(totalWidth);
+  }
+  if (totalWidth <= DEFAULT_TOPIC_MAX_WIDTH) return text;
+  // 省略号按宽 2 计算，正文最多保留 DEFAULT_TOPIC_MAX_WIDTH - 2。
+  const budget = DEFAULT_TOPIC_MAX_WIDTH - ELLIPSIS_DISPLAY_WIDTH;
+  let cut = 0;
+  while (cut < points.length && (cumulativeWidths[cut] ?? 0) <= budget) {
+    cut += 1;
+  }
+  const cutWidth = cut > 0 ? (cumulativeWidths[cut - 1] ?? 0) : 0;
+  const lowestWidth = Math.max(0, cutWidth - TOPIC_BOUNDARY_LOOKBACK_WIDTH);
+  // 只在接近上限的视觉宽度窗口内找标点，避免为早先的标点牺牲过多正文。
+  for (let index = cut - 1; index > 0; index -= 1) {
+    const widthAfter = cumulativeWidths[index] ?? 0;
+    if (widthAfter < lowestWidth) break;
     const boundary = points[index] ?? '';
     if (TOPIC_TRUNCATION_BOUNDARY.test(boundary)) {
-      // 收尾类标点保留在标题内，其余标点取其之前的正文。
-      cut = TOPIC_CLOSING_BOUNDARY.test(boundary) ? index + 1 : index;
-      break;
+      const candidate = TOPIC_CLOSING_BOUNDARY.test(boundary) ? index + 1 : index;
+      if (candidate > 0) {
+        cut = candidate;
+        break;
+      }
     }
   }
-  return `${points.slice(0, cut).join('')}…`;
+  return `${points.slice(0, cut).join('').trimEnd()}…`;
 }
 
 function normalizeTopicText(text: string): string {

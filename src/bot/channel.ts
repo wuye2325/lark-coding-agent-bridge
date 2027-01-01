@@ -1727,7 +1727,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               }),
           }
         : {}),
-      signTerminalAction: (prompt) => terminalActionAuth.sign({ chatId, scope: terminalScope, prompt }),
+      signTerminalAction: (prompt, label) =>
+        terminalActionAuth.sign({
+          chatId,
+          scope: terminalScope,
+          prompt,
+          ...(label ? { label } : {}),
+        }),
     };
   };
   let terminalActionDeclaration: TerminalActionDeclaration | undefined;

@@ -1,12 +1,14 @@
 import type { NormalizedMessage } from '@larksuite/channel';
 import { log } from '../core/logger';
 
+export type QueuedMessage = NormalizedMessage & { runTopicHint?: string };
+
 interface PendingEntry {
-  messages: NormalizedMessage[];
+  messages: QueuedMessage[];
   timer?: NodeJS.Timeout;
 }
 
-export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
+export type FlushHandler = (scope: string, batch: QueuedMessage[]) => void;
 
 /**
  * Per-scope debounce queue. `scope` is the session scope string (typically
@@ -31,7 +33,7 @@ export class PendingQueue {
     this.onFlush = onFlush;
   }
 
-  push(scope: string, msg: NormalizedMessage): number {
+  push(scope: string, msg: QueuedMessage): number {
     const existing = this.map.get(scope);
     if (existing) {
       if (existing.timer) clearTimeout(existing.timer);
@@ -46,7 +48,7 @@ export class PendingQueue {
     return 1;
   }
 
-  cancel(scope: string): NormalizedMessage[] {
+  cancel(scope: string): QueuedMessage[] {
     const entry = this.map.get(scope);
     if (!entry) return [];
     if (entry.timer) clearTimeout(entry.timer);

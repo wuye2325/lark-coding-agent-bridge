@@ -42,7 +42,7 @@ type Group = ToolGroup | TextGroup;
 
 export interface RunCardRenderOptions {
   signCallback?: (action: string) => string;
-  signTerminalAction?: (prompt: string) => string;
+  signTerminalAction?: (prompt: string, label?: string) => string;
   terminalActions?: TerminalActionDeclaration;
   terminalActionsMode?: 'auto' | 'off';
   cwd?: string;
@@ -717,7 +717,6 @@ function compactHeader<T extends { header?: unknown }>(card: T): void {
 
 function runHeader(state: RunState, options: RunCardRenderOptions, writtenFileCount: number): object {
   const status = runStatus(state);
-  const subtitle = state.terminal === 'running' ? runningStage(state) : '';
   const tags: object[] = [
     {
       tag: 'text_tag',
@@ -736,7 +735,6 @@ function runHeader(state: RunState, options: RunCardRenderOptions, writtenFileCo
   return {
     template: status.template,
     title: { tag: 'plain_text', content: options.runTopic || options.workspaceName || '任务' },
-    ...(subtitle ? { subtitle: { tag: 'plain_text', content: subtitle } } : {}),
     icon: standardIcon(status.iconToken, status.iconColor),
     text_tag_list: tags,
   };
@@ -802,12 +800,6 @@ function formatWaitDuration(seconds: number): string {
   const minutes = Math.floor(sec / 60);
   const rest = sec % 60;
   return `${minutes} 分 ${String(rest).padStart(2, '0')} 秒`;
-}
-
-function runningStage(state: RunState): string {
-  if (state.footer === 'tool_running') return '正在调用工具';
-  if (state.footer === 'streaming') return '正在输出';
-  return '正在思考';
 }
 
 function writtenFilesPanel(

@@ -35,7 +35,7 @@ export function validateTerminalAction(value: unknown): TerminalAction {
 
 export function terminalActionElements(
   declaration: TerminalActionDeclaration | undefined,
-  signTerminalAction: ((prompt: string) => string) | undefined,
+  signTerminalAction: ((prompt: string, label?: string) => string) | undefined,
 ): object[] {
   if (!declaration || declaration.actions.length === 0 || !signTerminalAction) return [];
 
@@ -76,7 +76,7 @@ export function terminalActionElements(
             type: 'callback',
             value: {
               cmd: 'prompt.custom',
-              terminal_action_token: signTerminalAction(prompt),
+              terminal_action_token: signTerminalAction(prompt, label),
             },
           }],
         }],

@@ -232,7 +232,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       log.warn('terminal-action', 'denied', { scope, reason: result?.reason ?? 'missing-token-or-auth' });
       return callbackToast('卡片不可用，请重新打开结果卡片');
     }
-    return enqueueTerminalPrompt(deps, result.prompt, targetScope, targetThreadId, mode, cmd);
+    return enqueueTerminalPrompt(deps, result.prompt, targetScope, targetThreadId, mode, cmd, result.label);
   }
 
   if (cmd === 'prompt.test' || cmd === 'prompt.diff') {
@@ -255,7 +255,8 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
     const prompt = cmd === 'prompt.test'
       ? '运行当前项目的单元测试并报告结果'
       : '查看 git diff 变更并总结改动要点';
-    return enqueueTerminalPrompt(deps, prompt, targetScope, targetThreadId, mode, cmd);
+    const topicHint = cmd === 'prompt.test' ? '运行单测' : '查看 Diff';
+    return enqueueTerminalPrompt(deps, prompt, targetScope, targetThreadId, mode, cmd, topicHint);
   }
 
   if (cmd) {
@@ -429,6 +430,7 @@ function enqueueTerminalPrompt(
   threadId: string | undefined,
   mode: 'p2p' | 'group' | 'topic',
   cmd: string,
+  topicHint?: string,
 ): CardActionResponse {
   try {
     const busy = deps.pending.isBlocked(scope) || Boolean(deps.activeRuns.get(scope));
@@ -440,6 +442,7 @@ function enqueueTerminalPrompt(
       senderId: deps.evt.operator.openId,
       senderName: deps.evt.operator.name,
       content: prompt,
+      ...(topicHint ? { runTopicHint: topicHint } : {}),
       rawContentType: 'text',
       resources: [],
       mentions: [],

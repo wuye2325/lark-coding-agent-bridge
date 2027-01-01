@@ -22,33 +22,67 @@ describe('任务主题提取', () => {
     ])).toBe('审查 XX 合同付款条款');
   });
 
-  it('先脱敏再按 Unicode 码点截断，避免邮箱被切成未识别的 @ 片段', () => {
-    expect(extractRunTopic([{
-      content: `${'前'.repeat(22)}foo@example.com`,
+  it('先脱敏再按视觉宽度截断，避免邮箱泄露裸 @ 或切半 emoji', () => {
+    const emailTopic = extractRunTopic([{
+      content: `${'前'.repeat(8)}foo@example.com`,
       mentions: [],
       resources: [],
-    }])).toBe(`${'前'.repeat(22)}foo[at]…`);
-    const emojiTopic = extractRunTopic([{ content: `${'😀'.repeat(30)}尾`, mentions: [], resources: [] }]);
-    expect(emojiTopic).toBe(`${'😀'.repeat(29)}…`);
-    expect(Array.from(emojiTopic ?? '')).toHaveLength(30);
+    }]);
+    expect(emailTopic).toBe(`${'前'.repeat(8)}foo[…`);
+    expect(emailTopic).not.toContain('@');
+
+    expect(extractRunTopic([{ content: `${'😀'.repeat(11)}`, mentions: [], resources: [] }]))
+      .toBe('😀'.repeat(11));
+    const emojiTopic = extractRunTopic([{ content: `${'😀'.repeat(12)}`, mentions: [], resources: [] }]);
+    expect(emojiTopic).toBe(`${'😀'.repeat(10)}…`);
+    expect(Array.from(emojiTopic ?? '')).toHaveLength(11);
   });
 
-  it('30 码点以内完整保留，超出时在接近上限的标点处收尾', () => {
+  it('视觉宽度 22 以内完整保留，超出时在接近上限的标点或括号边界收尾', () => {
+    expect(extractRunTopic([{ content: '甲'.repeat(11), mentions: [], resources: [] }]))
+      .toBe('甲'.repeat(11));
+    expect(extractRunTopic([{ content: '甲'.repeat(12), mentions: [], resources: [] }]))
+      .toBe(`${'甲'.repeat(10)}…`);
+    expect(extractRunTopic([{ content: 'a'.repeat(22), mentions: [], resources: [] }]))
+      .toBe('a'.repeat(22));
+    expect(extractRunTopic([{ content: 'a'.repeat(25), mentions: [], resources: [] }]))
+      .toBe(`${'a'.repeat(20)}…`);
     expect(extractRunTopic([{
-      content: '甲'.repeat(30),
+      content: '严格按灰度顺序先通过 uu-ssh duanyu 升级 /Users/wuye/Downloads',
       mentions: [],
       resources: [],
-    }])).toBe('甲'.repeat(30));
+    }])).toBe('严格按灰度顺序先通过…');
     expect(extractRunTopic([{
-      content: `${'甲'.repeat(22)}，${'乙'.repeat(20)}`,
+      content: '审查合同付款条款，然后再看附件',
       mentions: [],
       resources: [],
-    }])).toBe(`${'甲'.repeat(22)}…`);
+    }])).toBe('审查合同付款条款…');
     expect(extractRunTopic([{
-      content: `${'第'.repeat(25)}（一期）${'内容'.repeat(10)}`,
+      content: '合同审查（一期）补充内容说明',
       mentions: [],
       resources: [],
-    }])).toBe(`${'第'.repeat(25)}（一期）…`);
+    }])).toBe('合同审查（一期）…');
+  });
+
+  it('优先使用非空 runTopicHint 作初始标题，纯空白时回退到正文', () => {
+    expect(extractRunTopic([{
+      content: '这是一段非常非常长的按钮背后提示词，不应该直接显示在手机卡片顶栏上',
+      runTopicHint: '  串行升段煜+邓  ',
+      mentions: [],
+      resources: [],
+    }])).toBe('串行升段煜+邓');
+
+    expect(extractRunTopic([{
+      content: '普通短问题',
+      runTopicHint: '   ',
+      mentions: [],
+      resources: [],
+    }])).toBe('普通短问题');
+
+    expect(extractRunTopic([
+      { content: '首条消息标题', mentions: [], resources: [] },
+      { content: '次条长提示词', runTopicHint: '不应覆盖首条', mentions: [], resources: [] },
+    ])).toBe('首条消息标题');
   });
 
   it('有正文时保留结构化的人类 @ 对象，纯 @ 消息才跳过', () => {

@@ -878,7 +878,7 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(firstValues.map((value) => value.cmd)).toEqual(['prompt.custom']);
     expect(new TerminalActionAuth({ secret: 'secret' }).verify(
       String(firstValues[0]?.terminal_action_token), { chatId: 'oc_dm', scope: 'oc_dm' },
-    )).toEqual({ ok: true, prompt: actionPrompt });
+    )).toEqual({ ok: true, prompt: actionPrompt, label: '提取差异' });
 
     await h.channel.handlers.message?.(message('om_action_off', '关闭后续动作'));
     await waitFor(() => h.channel.sent.length >= 2);

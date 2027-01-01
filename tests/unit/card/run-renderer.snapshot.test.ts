@@ -489,7 +489,8 @@ describe('run card renderer snapshots', () => {
     };
 
     expect(card.header?.template).toBe('wathet');
-    expect(card.header?.subtitle?.content).toBe('正在调用工具');
+    expect(card.header?.subtitle).toBeUndefined();
+    expect(JSON.stringify(card.body?.elements)).toContain('正在调用工具');
     expect(card.body?.elements?.at(-1)).toMatchObject({
       tag: 'markdown',
       content: "<font color='grey'>Codex · bridge</font>",
