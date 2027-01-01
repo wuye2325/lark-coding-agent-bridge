@@ -6,6 +6,8 @@ import {
   configSavedCard,
   groupMsgScopeGrantCard,
   groupMsgScopeGrantedCard,
+  slashCommandScopeGrantCard,
+  slashCommandScopeGrantedCard,
   type ConfigFormOpts,
 } from '../../../src/card/config-card';
 
@@ -201,5 +203,31 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
       template: 'green',
       icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
     });
+    const slashGrant = slashCommandScopeGrantCard('https://example.com/slash-auth', 15);
+    expect((slashGrant as { header?: unknown }).header).toMatchObject({
+      template: 'orange',
+      icon: { tag: 'standard_icon', token: 'warning_outlined', color: 'orange' },
+    });
+    expect(JSON.stringify(slashGrant)).toContain('https://example.com/slash-auth');
+    expect(JSON.stringify(slashGrant)).toContain('application:app_slash_command:read');
+    expect(JSON.stringify(slashGrant)).toContain('application:app_slash_command:write');
+
+    const slashGrantedOk = slashCommandScopeGrantedCard({ created: 5, existing: 2, failed: 0 });
+    expect((slashGrantedOk as { header?: unknown }).header).toMatchObject({
+      template: 'green',
+      icon: { tag: 'standard_icon', token: 'done_outlined', color: 'green' },
+    });
+    expect(JSON.stringify(slashGrantedOk)).toContain('新增 5 条');
+    expect(JSON.stringify(slashGrantedOk)).toContain('已有 2 条');
+
+    const slashGrantedPartial = slashCommandScopeGrantedCard({
+      created: 2,
+      existing: 1,
+      failed: 1,
+      error: 'boom',
+    });
+    expect(JSON.stringify(slashGrantedPartial)).toContain('失败 1 条');
+    expect(JSON.stringify(slashGrantedPartial)).toContain('boom');
+    expect(JSON.stringify(slashCommandScopeGrantedCard())).toContain('斜杠指令权限已生效');
   });
 });

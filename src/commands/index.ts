@@ -28,8 +28,17 @@ import {
   configSavedCard,
   groupMsgScopeGrantCard,
   groupMsgScopeGrantedCard,
+  slashCommandScopeGrantCard,
+  slashCommandScopeGrantedCard,
 } from '../card/config-card';
-import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
+import { GROUP_MSG_SCOPE, hasGroupMsgScope, hasSlashCommandScopes } from '../bot/app-scope';
+import {
+  buildSlashCommandManifest,
+  SLASH_COMMAND_TENANT_SCOPES,
+  syncSlashCommands,
+  type SlashCommandRequestClient,
+  type SlashCommandSpec,
+} from '../bot/slash-commands';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, isManaged, sendManagedCard, updateManagedCard } from '../card/managed';
 import {
@@ -233,6 +242,9 @@ const handlers: Record<string, Handler> = {
   '/remove': handleRemove,
   '/meeting': handleMeeting,
 };
+
+/** Built-in slash command names (with leading `/`), exported for manifest contract tests. */
+export const BUILTIN_COMMAND_NAMES = Object.freeze(Object.keys(handlers));
 
 /**
  * Commands that can mutate credentials, lifecycle, filesystem reach, or
@@ -2019,9 +2031,127 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
       return submitConfig(ctx);
     case 'cancel':
       return cancelConfig(ctx);
+    case 'slash':
+      return handleConfigSlash(ctx);
     default:
-      await reply(ctx, '用法:`/config`');
+      await reply(ctx, '用法：`/config` 或 `/config slash`');
   }
+}
+
+async function handleConfigSlash(ctx: CommandContext): Promise<void> {
+  const appId = ctx.controls.cfg.accounts.app.id;
+  const manifest = buildSlashCommandManifest({
+    agentKind: ctx.controls.profileConfig.agentKind,
+    meetingEnabled: Boolean(ctx.controls.profileConfig.meeting?.enabled),
+  });
+  const hasScopes = await hasSlashCommandScopes(ctx.channel, appId);
+  if (hasScopes === false) {
+    await promptSlashCommandScopeGrant(ctx, appId, manifest);
+    return;
+  }
+
+  const rawClient = (ctx.channel as { rawClient?: Partial<SlashCommandRequestClient> }).rawClient;
+  if (typeof rawClient?.request !== 'function') {
+    await reply(ctx, '⚠️ 当前通道不支持直接调用斜杠指令接口，请检查运行环境。');
+    return;
+  }
+
+  const res = await syncSlashCommands({
+    client: rawClient as SlashCommandRequestClient,
+    manifest,
+  });
+  if (res.missingPermission) {
+    await promptSlashCommandScopeGrant(ctx, appId, manifest);
+    return;
+  }
+  if (res.failed.length > 0) {
+    await reply(
+      ctx,
+      `⚠️ 飞书 \`/\` 指令面板同步部分失败（新增 ${res.created.length} 条，已有 ${res.existing.length} 条，失败 ${res.failed.length} 条）：${res.failed[0]?.error ?? '未知错误'}`,
+    );
+    return;
+  }
+  await reply(
+    ctx,
+    `✅ 飞书 \`/\` 指令面板已同步（新增 ${res.created.length} 条，已有 ${res.existing.length} 条）。\n飞书客户端缓存刷新后，在输入框打 \`/\` 即可看到指令列表。`,
+  );
+}
+
+async function promptSlashCommandScopeGrant(
+  ctx: CommandContext,
+  appId: string,
+  manifest: readonly SlashCommandSpec[],
+): Promise<void> {
+  let link;
+  try {
+    link = await requestScopeGrantLink({
+      appId,
+      tenantScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+    });
+  } catch (err) {
+    log.warn('command', 'slash-scope-grant-link-failed', { err: String(err) });
+    await reply(
+      ctx,
+      '⚠️ 缺少飞书斜杠指令权限（`application:app_slash_command:read` / `application:app_slash_command:write`），' +
+        '且生成一键补授权链接失败。请在飞书开放平台手动开通后重试 `/config slash`。',
+    );
+    return;
+  }
+
+  const expireMins = Math.max(1, Math.round(link.expireIn / 60));
+  let sent;
+  try {
+    sent = await sendManagedCard(
+      ctx.channel,
+      ctx.msg.chatId,
+      slashCommandScopeGrantCard(link.url, expireMins),
+      commandReplyOptions(ctx),
+    );
+  } catch (err) {
+    log.warn('command', 'slash-scope-grant-card-send-failed', { err: String(err) });
+    await reply(
+      ctx,
+      `缺少斜杠指令权限，请点此一键补授权（约 ${expireMins} 分钟内有效）：\n${link.url}`,
+    );
+    return;
+  }
+
+  void link.completion.then(
+    async () => {
+      log.info('command', 'slash-scope-granted', { appId });
+      const rawClient = (ctx.channel as { rawClient?: Partial<SlashCommandRequestClient> }).rawClient;
+      let summary: { created: number; existing: number; failed: number; error?: string };
+      if (typeof rawClient?.request === 'function') {
+        const res = await syncSlashCommands({
+          client: rawClient as SlashCommandRequestClient,
+          manifest,
+        });
+        summary = {
+          created: res.created.length,
+          existing: res.existing.length,
+          failed: res.failed.length,
+          ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
+        };
+      } else {
+        summary = {
+          created: 0,
+          existing: 0,
+          failed: manifest.length,
+          error: '当前通道不支持直接调用斜杠指令接口',
+        };
+      }
+      await updateManagedCard(
+        ctx.channel,
+        sent.messageId,
+        slashCommandScopeGrantedCard(summary),
+      ).catch(() => {});
+      forgetManagedCard(sent.messageId);
+    },
+    (err) => {
+      log.info('command', 'slash-scope-grant-not-completed', { err: String(err) });
+      forgetManagedCard(sent.messageId);
+    },
+  );
 }
 
 function warmAntigravityCatalogBounded(

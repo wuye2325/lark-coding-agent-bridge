@@ -5,6 +5,7 @@ import { loadRootConfig } from '../config/profile-store';
 import type { TenantBrand } from '../config/schema';
 import type { AgentKind } from '../config/profile-schema';
 import { validateAppCredentials } from '../utils/feishu-auth';
+import { SLASH_COMMAND_TENANT_SCOPES } from '../bot/slash-commands';
 import { log } from '../core/logger';
 import { HttpError } from './http';
 import { writeNewProfile } from './onboard';
@@ -88,6 +89,11 @@ export async function startQrRegistration(rootDir?: string): Promise<{
     let readied = false;
     registerApp({
       source: 'lark-channel-bridge',
+      addons: {
+        scopes: {
+          tenant: [...SLASH_COMMAND_TENANT_SCOPES],
+        },
+      },
       onQRCodeReady: (info) => {
         session.qrUrl = info.url;
         session.expireIn = info.expireIn;

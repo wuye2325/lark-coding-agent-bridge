@@ -411,6 +411,7 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
 
   const adminLines = [
     '- `/config` — 调整偏好、访问控制和 lark-cli 身份策略',
+    '- `/config slash` — 同步飞书 `/` 指令面板（缺权限时给一键补授权链接）',
     '- `/status` — 查看当前状态',
     '- `/account` — 查看当前应用；`/account change` 换 appId/secret 并重连',
     '- `/timeout [N|off|default]` — 当前 session 的探活分钟数，`/config` 改全局默认',

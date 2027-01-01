@@ -1,5 +1,6 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { log } from '../core/logger';
+import { SLASH_COMMAND_TENANT_SCOPES } from './slash-commands';
 
 /**
  * Scope that lets the app receive group messages that DON'T @ the bot.
@@ -48,4 +49,17 @@ export async function hasGroupMsgScope(
   const scopes = await fetchGrantedScopes(channel, appId);
   if (scopes === null) return null;
   return scopes.has(GROUP_MSG_SCOPE);
+}
+
+/**
+ * Whether the app holds both scopes required to read and register Feishu
+ * native slash commands. Returns `null` when the scope lookup fails.
+ */
+export async function hasSlashCommandScopes(
+  channel: LarkChannel,
+  appId: string,
+): Promise<boolean | null> {
+  const scopes = await fetchGrantedScopes(channel, appId);
+  if (scopes === null) return null;
+  return SLASH_COMMAND_TENANT_SCOPES.every((scope) => scopes.has(scope));
 }

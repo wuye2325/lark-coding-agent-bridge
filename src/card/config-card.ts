@@ -528,6 +528,58 @@ export function groupMsgScopeGrantedCard(): object {
   };
 }
 
+/**
+ * Shown when `/config slash` detects missing slash-command tenant scopes.
+ * Guides the admin through one-click incremental authorization via `requestScopeGrantLink`.
+ */
+export function slashCommandScopeGrantCard(url: string, expireMins: number): object {
+  return {
+    schema: '2.0',
+    config: { summary: { content: '需要补授权' } },
+    header: {
+      template: 'orange',
+      title: { tag: 'plain_text', content: '同步 `/` 指令面板还差两个权限' },
+      icon: standardIcon('warning_outlined', 'orange'),
+    },
+    body: cardBody([
+      {
+        tag: 'markdown',
+        content:
+          '当前应用缺少 **查看 Slash Command 列表**（`application:app_slash_command:read`）或 ' +
+          '**管理 Slash Command**（`application:app_slash_command:write`）权限。\n\n' +
+          `**点下面的链接补授权**（约 ${expireMins} 分钟内有效）：\n` +
+          `[点此一键授权](${url})\n\n` +
+          '_确认授权后会自动同步内建指令面板，无需重启 bot。_\n' +
+          `_若链接打不开，可复制：_\n\`${url}\``,
+      },
+    ]),
+  };
+}
+
+/** Replaces {@link slashCommandScopeGrantCard} in place once authorization completes. */
+export function slashCommandScopeGrantedCard(summary?: {
+  created: number;
+  existing: number;
+  failed: number;
+  error?: string;
+}): object {
+  const detail = !summary
+    ? '斜杠指令权限已生效。飞书客户端缓存刷新后，输入 `/` 即可看到指令面板。'
+    : summary.failed > 0
+      ? `权限已生效，但同步存在失败（新增 ${summary.created} 条，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。\n\n_请稍后再执行 \`/config slash\` 重试。_`
+      : `权限已生效，并已自动同步（新增 ${summary.created} 条，已有 ${summary.existing} 条）。\n\n_飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。_`;
+  return {
+    schema: '2.0',
+    config: { summary: { content: '授权成功' } },
+    header: {
+      template: 'green',
+      title: { tag: 'plain_text', content: '授权成功' },
+      icon: standardIcon('done_outlined', 'green'),
+    },
+    body: cardBody([{ tag: 'markdown', content: detail }]),
+  };
+}
+
 export function configCancelledCard(): object {
   return {
     schema: '2.0',

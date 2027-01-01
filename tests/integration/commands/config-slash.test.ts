@@ -1,0 +1,202 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ActiveRuns } from '../../../src/bot/active-runs';
+import { SLASH_COMMAND_TENANT_SCOPES } from '../../../src/bot/slash-commands';
+import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index';
+import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
+import { runtimeProfileConfig } from '../../../src/config/profile-store';
+import { SessionStore } from '../../../src/session/store';
+import { WorkspaceStore } from '../../../src/workspace/store';
+import { FakeAgentAdapter } from '../../helpers/fake-agent';
+import { createFakeChannel } from '../../helpers/fake-channel';
+
+const wizardMock = vi.hoisted(() => ({
+  requestScopeGrantLink: vi.fn(),
+}));
+
+vi.mock('../../../src/bot/wizard', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/bot/wizard')>('../../../src/bot/wizard');
+  return {
+    ...actual,
+    requestScopeGrantLink: wizardMock.requestScopeGrantLink,
+  };
+});
+
+const roots: string[] = [];
+
+beforeEach(() => {
+  wizardMock.requestScopeGrantLink.mockReset();
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe('/config slash command', () => {
+  it('syncs slash commands directly when the app already has both scopes', async () => {
+    const h = await createHarness({
+      grantedScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+      existingCommands: ['new', 'external_keep'],
+    });
+
+    expect(await h.command('/config slash', 'ou_owner')).toBe(true);
+    expect(wizardMock.requestScopeGrantLink).not.toHaveBeenCalled();
+
+    const replyText = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(replyText).toContain('指令面板已同步');
+    expect(replyText).toContain('新增');
+    expect(replyText).toContain('已有 2 条');
+    expect(h.remote.has('external_keep')).toBe(true);
+    expect(h.remote.has('help')).toBe(true);
+    expect(h.remote.has('config')).toBe(true);
+  });
+
+  it('sends an incremental auth link card when scopes are missing and auto-syncs after completion', async () => {
+    let resolveAuth!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      resolveAuth = resolve;
+    });
+    wizardMock.requestScopeGrantLink.mockResolvedValue({
+      url: 'https://open.feishu.cn/auth/slash-test',
+      expireIn: 600,
+      completion,
+    });
+
+    const h = await createHarness({ grantedScopes: [] });
+    expect(await h.command('/config slash', 'ou_owner')).toBe(true);
+
+    expect(wizardMock.requestScopeGrantLink).toHaveBeenCalledWith({
+      appId: 'cli_slash',
+      tenantScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+    });
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain(
+      'https://open.feishu.cn/auth/slash-test',
+    );
+    expect(h.remote.size).toBe(0);
+
+    resolveAuth();
+    await vi.waitFor(() => {
+      const updates = h.channel.rawClient.requests.filter((r) => r.method === 'cardkit.v1.card.update');
+      expect(updates).toHaveLength(1);
+    });
+
+    expect(h.remote.has('new')).toBe(true);
+    expect(h.remote.has('help')).toBe(true);
+    const updateJson = JSON.stringify(
+      h.channel.rawClient.requests.find((r) => r.method === 'cardkit.v1.card.update')?.params,
+    );
+    expect(updateJson).toContain('授权成功');
+    expect(updateJson).toContain('已自动同步');
+  });
+
+  it('rejects non-admin users', async () => {
+    const h = await createHarness({ grantedScopes: [...SLASH_COMMAND_TENANT_SCOPES] });
+    expect(await h.command('/config slash', 'ou_stranger')).toBe(true);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('仅管理员可用');
+    expect(wizardMock.requestScopeGrantLink).not.toHaveBeenCalled();
+  });
+});
+
+async function createHarness(opts: {
+  grantedScopes: string[];
+  existingCommands?: string[];
+}) {
+  const rootDir = await mkdtemp(join(tmpdir(), 'config-slash-'));
+  roots.push(rootDir);
+  const profileConfig = createDefaultProfileConfig({
+    agentKind: 'claude',
+    accounts: { app: { id: 'cli_slash', secret: 'secret', tenant: 'feishu' } },
+    access: { allowedUsers: ['ou_owner'], allowedChats: [], admins: [] },
+  });
+  const cfg = runtimeProfileConfig(
+    {
+      schemaVersion: 2,
+      activeProfile: 'claude',
+      preferences: {},
+      profiles: { claude: profileConfig },
+    },
+    'claude',
+  );
+  const remote = new Map<string, Record<string, unknown>>(
+    (opts.existingCommands ?? []).map((command) => [command, { command, command_id: `id_${command}` }]),
+  );
+
+  const channel = createFakeChannel();
+  const raw = channel.rawClient as unknown as {
+    application: { application: { get: () => Promise<unknown> } };
+    request: (payload: { method: string; url: string; data?: unknown }) => Promise<unknown>;
+  };
+  raw.application = {
+    application: {
+      get: async () => ({
+        data: { app: { scopes: opts.grantedScopes.map((scope) => ({ scope })) } },
+      }),
+    },
+  };
+  raw.request = async (payload) => {
+    if (payload.method === 'GET' && payload.url === '/open-apis/application/v7/app_slash_commands') {
+      return { code: 0, data: { items: [...remote.values()] } };
+    }
+    if (payload.method === 'POST' && payload.url === '/open-apis/application/v7/app_slash_commands') {
+      const data = payload.data as { command: string; description: Record<string, unknown> };
+      const id = `created_${data.command}`;
+      remote.set(data.command, { ...data, command_id: id });
+      return { code: 0, data: { command_id: id } };
+    }
+    throw new Error(`Unexpected request: ${payload.method} ${payload.url}`);
+  };
+
+  const controls: Controls = {
+    profile: 'claude',
+    profileConfig,
+    botOwnerId: 'ou_owner',
+    ownerRefreshState: 'ok',
+    async refreshOwner() {},
+    async restart() {},
+    async exit() {},
+    configPath: join(rootDir, 'config.json'),
+    cfg,
+    processId: 'proc-1',
+  };
+  const sessions = new SessionStore(join(rootDir, 'sessions.json'));
+  const workspaces = new WorkspaceStore(join(rootDir, 'workspaces.json'));
+  const activeRuns = new ActiveRuns();
+  const agent = new FakeAgentAdapter({ id: 'claude', events: [] });
+
+  return {
+    channel,
+    remote,
+    async command(content: string, senderId: string): Promise<boolean> {
+      const msg: NormalizedMessage = {
+        messageId: 'om_cmd',
+        chatId: 'oc_p2p',
+        chatType: 'p2p',
+        senderId,
+        senderName: senderId,
+        content,
+        rawContentType: 'text',
+        resources: [],
+        mentions: [],
+        mentionAll: false,
+        mentionedBot: false,
+        createTime: Date.now(),
+      };
+      const ctx: CommandContext = {
+        channel: channel as unknown as LarkChannel,
+        msg,
+        scope: 'oc_p2p',
+        chatMode: 'p2p',
+        sessions,
+        workspaces,
+        agent,
+        activeRuns,
+        controls,
+      };
+      return tryHandleCommand(ctx);
+    },
+  };
+}
