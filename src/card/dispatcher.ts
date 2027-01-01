@@ -232,7 +232,14 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       log.warn('terminal-action', 'denied', { scope, reason: result?.reason ?? 'missing-token-or-auth' });
       return callbackToast('卡片不可用，请重新打开结果卡片');
     }
-    return enqueueTerminalPrompt(deps, result.prompt, targetScope, targetThreadId, mode, cmd, result.label);
+    return enqueueTerminalPrompt(deps, {
+      prompt: result.prompt,
+      scope: targetScope,
+      threadId: targetThreadId,
+      mode,
+      cmd,
+      runTopicHint: result.label,
+    });
   }
 
   if (cmd === 'prompt.test' || cmd === 'prompt.diff') {
@@ -252,11 +259,14 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
         targetThreadId = undefined;
       }
     }
-    const prompt = cmd === 'prompt.test'
-      ? '运行当前项目的单元测试并报告结果'
-      : '查看 git diff 变更并总结改动要点';
-    const topicHint = cmd === 'prompt.test' ? '运行单测' : '查看 Diff';
-    return enqueueTerminalPrompt(deps, prompt, targetScope, targetThreadId, mode, cmd, topicHint);
+    const builtin = BUILTIN_TERMINAL_PROMPTS[cmd];
+    return enqueueTerminalPrompt(deps, {
+      ...builtin,
+      scope: targetScope,
+      threadId: targetThreadId,
+      mode,
+      cmd,
+    });
   }
 
   if (cmd) {
@@ -423,15 +433,26 @@ function callbackToast(content: string, type = 'warning'): CardActionResponse {
   return { toast: { type, content } };
 }
 
+const BUILTIN_TERMINAL_PROMPTS: Record<
+  'prompt.test' | 'prompt.diff',
+  { prompt: string; runTopicHint: string }
+> = {
+  'prompt.test': { prompt: '运行当前项目的单元测试并报告结果', runTopicHint: '运行单测' },
+  'prompt.diff': { prompt: '查看 git diff 变更并总结改动要点', runTopicHint: '查看 Diff' },
+};
+
 function enqueueTerminalPrompt(
   deps: CardDispatchDeps,
-  prompt: string,
-  scope: string,
-  threadId: string | undefined,
-  mode: 'p2p' | 'group' | 'topic',
-  cmd: string,
-  topicHint?: string,
+  input: {
+    prompt: string;
+    scope: string;
+    threadId: string | undefined;
+    mode: 'p2p' | 'group' | 'topic';
+    cmd: string;
+    runTopicHint?: string;
+  },
 ): CardActionResponse {
+  const { prompt, scope, threadId, mode, cmd, runTopicHint } = input;
   try {
     const busy = deps.pending.isBlocked(scope) || Boolean(deps.activeRuns.get(scope));
     const queued = deps.pending.push(scope, {
@@ -442,7 +463,7 @@ function enqueueTerminalPrompt(
       senderId: deps.evt.operator.openId,
       senderName: deps.evt.operator.name,
       content: prompt,
-      ...(topicHint ? { runTopicHint: topicHint } : {}),
+      ...(runTopicHint ? { runTopicHint } : {}),
       rawContentType: 'text',
       resources: [],
       mentions: [],

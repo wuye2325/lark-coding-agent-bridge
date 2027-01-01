@@ -11,9 +11,11 @@ export interface RunTopicMessage {
 const DEFAULT_TOPIC_MAX_WIDTH = 22;
 const ELLIPSIS_DISPLAY_WIDTH = 2;
 const TOPIC_BOUNDARY_LOOKBACK_WIDTH = 6;
-const ZERO_WIDTH_CODE_POINT = /^[\p{Mark}\u200D\uFE0E\uFE0F]$/u;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const ZERO_WIDTH_CODE_POINT = /^[\p{Mark}\p{Emoji_Modifier}\u200D\uFE0E\uFE0F]$/u;
+const WIDE_GRAPHEME_PATTERN = /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u;
 const WIDE_CODE_POINT =
-  /[\u1100-\u115F\u2E80-\u303E\u3040-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF01-\uFF60\uFFE0-\uFFE6\p{Extended_Pictographic}]/u;
+  /[\u1100-\u115F\u2E80-\u303E\u3040-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF01-\uFF60\uFFE0-\uFFE6]/u;
 const TOPIC_TRUNCATION_BOUNDARY = /[\s，。；：！？、,.;:!?）】》」』”’〕〉—–…⋯]/u;
 const TOPIC_CLOSING_BOUNDARY = /[）】》」』”’〕〉]/u;
 
@@ -132,24 +134,29 @@ export function extractRunTopic(messages: readonly RunTopicMessage[]): string | 
   return undefined;
 }
 
-function codePointDisplayWidth(ch: string): number {
-  if (ZERO_WIDTH_CODE_POINT.test(ch)) return 0;
-  return WIDE_CODE_POINT.test(ch) ? 2 : 1;
+function graphemeDisplayWidth(grapheme: string): number {
+  if (WIDE_GRAPHEME_PATTERN.test(grapheme)) return 2;
+  let width = 0;
+  for (const ch of Array.from(grapheme)) {
+    if (ZERO_WIDTH_CODE_POINT.test(ch)) continue;
+    width += WIDE_CODE_POINT.test(ch) ? 2 : 1;
+  }
+  return width;
 }
 
 function truncateTopic(text: string): string {
-  const points = Array.from(text);
+  const graphemes = Array.from(GRAPHEME_SEGMENTER.segment(text), (item) => item.segment);
   const cumulativeWidths: number[] = [];
   let totalWidth = 0;
-  for (const point of points) {
-    totalWidth += codePointDisplayWidth(point);
+  for (const grapheme of graphemes) {
+    totalWidth += graphemeDisplayWidth(grapheme);
     cumulativeWidths.push(totalWidth);
   }
   if (totalWidth <= DEFAULT_TOPIC_MAX_WIDTH) return text;
   // 省略号按宽 2 计算，正文最多保留 DEFAULT_TOPIC_MAX_WIDTH - 2。
   const budget = DEFAULT_TOPIC_MAX_WIDTH - ELLIPSIS_DISPLAY_WIDTH;
   let cut = 0;
-  while (cut < points.length && (cumulativeWidths[cut] ?? 0) <= budget) {
+  while (cut < graphemes.length && (cumulativeWidths[cut] ?? 0) <= budget) {
     cut += 1;
   }
   const cutWidth = cut > 0 ? (cumulativeWidths[cut - 1] ?? 0) : 0;
@@ -158,7 +165,7 @@ function truncateTopic(text: string): string {
   for (let index = cut - 1; index > 0; index -= 1) {
     const widthAfter = cumulativeWidths[index] ?? 0;
     if (widthAfter < lowestWidth) break;
-    const boundary = points[index] ?? '';
+    const boundary = graphemes[index] ?? '';
     if (TOPIC_TRUNCATION_BOUNDARY.test(boundary)) {
       const candidate = TOPIC_CLOSING_BOUNDARY.test(boundary) ? index + 1 : index;
       if (candidate > 0) {
@@ -167,7 +174,7 @@ function truncateTopic(text: string): string {
       }
     }
   }
-  return `${points.slice(0, cut).join('').trimEnd()}…`;
+  return `${graphemes.slice(0, cut).join('').trimEnd()}…`;
 }
 
 function normalizeTopicText(text: string): string {

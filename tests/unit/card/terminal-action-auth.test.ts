@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { TerminalActionAuth } from '../../../src/card/terminal-action-auth.js';
 
@@ -61,10 +62,13 @@ describe('终态快捷动作签名', () => {
       p: '合法 prompt',
       l: '超过十二个字符的非法按钮名称',
     }), 'utf8').toString('base64url');
-    expect(auth.verify(`bridge_action.v1.${forgedTooLong}.AAAA`, {
+    const forgedSig = createHmac('sha256', 'stable-app-secret')
+      .update(`bridge_action.v1.${forgedTooLong}`)
+      .digest('base64url');
+    expect(auth.verify(`bridge_action.v1.${forgedTooLong}.${forgedSig}`, {
       chatId: 'oc_group',
       scope: 'oc_group',
-    })).toMatchObject({ ok: false });
+    })).toEqual({ ok: false, reason: 'malformed' });
 
     const parts = withLabel.split('.');
     const decoded = JSON.parse(Buffer.from(parts[2]!, 'base64url').toString('utf8')) as Record<string, unknown>;

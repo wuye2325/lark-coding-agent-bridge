@@ -36,6 +36,33 @@ describe('任务主题提取', () => {
     const emojiTopic = extractRunTopic([{ content: `${'😀'.repeat(12)}`, mentions: [], resources: [] }]);
     expect(emojiTopic).toBe(`${'😀'.repeat(10)}…`);
     expect(Array.from(emojiTopic ?? '')).toHaveLength(11);
+
+    // 复合 emoji（ZWJ、肤色修饰符、国旗区位符）按字素簇原子截断，不留残片。
+    expect(extractRunTopic([{
+      content: `${'前'.repeat(9)}👨‍💻${'后'.repeat(5)}`,
+      mentions: [],
+      resources: [],
+    }])).toBe(`${'前'.repeat(9)}👨‍💻…`);
+    expect(extractRunTopic([{
+      content: `${'前'.repeat(10)}👨‍💻后`,
+      mentions: [],
+      resources: [],
+    }])).toBe(`${'前'.repeat(10)}…`);
+    expect(extractRunTopic([{
+      content: `${'前'.repeat(9)}👍🏽${'后'.repeat(5)}`,
+      mentions: [],
+      resources: [],
+    }])).toBe(`${'前'.repeat(9)}👍🏽…`);
+    expect(extractRunTopic([{
+      content: '🇨🇳'.repeat(11),
+      mentions: [],
+      resources: [],
+    }])).toBe('🇨🇳'.repeat(11));
+    expect(extractRunTopic([{
+      content: '🇨🇳'.repeat(12),
+      mentions: [],
+      resources: [],
+    }])).toBe(`${'🇨🇳'.repeat(10)}…`);
   });
 
   it('视觉宽度 22 以内完整保留，超出时在接近上限的标点或括号边界收尾', () => {

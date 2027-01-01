@@ -105,7 +105,7 @@ import { InterruptedRunStore, recoverInterruptedRuns } from './interrupted-runs'
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
-import { PendingQueue } from './pending-queue';
+import { PendingQueue, type QueuedMessage } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { extractRunTopic, stripAttachmentRefs } from './run-topic';
@@ -1244,7 +1244,7 @@ interface RunBatchDeps {
   media: MediaCache;
   /** Profile state dir, used to locate an isolated Codex home. */
   profileDir?: string;
-  batch: NormalizedMessage[];
+  batch: QueuedMessage[];
   controls: Controls;
   cotClient: CotClient;
   interruptedRuns?: InterruptedRunStore;
@@ -1732,7 +1732,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           chatId,
           scope: terminalScope,
           prompt,
-          ...(label ? { label } : {}),
+          ...(label !== undefined ? { label } : {}),
         }),
     };
   };
