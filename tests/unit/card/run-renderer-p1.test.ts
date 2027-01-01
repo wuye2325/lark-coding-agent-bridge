@@ -194,4 +194,47 @@ describe('renderCard P1-1 terminal process consolidation and 22KB overflow', () 
     expect(Buffer.byteLength(singleJson, 'utf8')).toBeLessThan(22_000);
     expect(singleJson).toContain('正文因载荷预算截断');
   });
+
+  it('刚好在 22KB 边界仅余单个换行符时不输出悬空续发提示', () => {
+    const emptyBaseBytes = Buffer.byteLength(
+      JSON.stringify(renderCard(stateFrom([{ type: 'text', delta: 'a' }, { type: 'done', terminationReason: 'normal' }]))),
+      'utf8',
+    ) - 1;
+    const exactFill = 'a'.repeat(CARD_BUDGET_BYTES - emptyBaseBytes - 1);
+    const state = stateFrom([
+      { type: 'text', delta: `${exactFill}\n` },
+      { type: 'final_text', content: `${exactFill}\n` },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+
+    const { card, overflowChunks } = renderCardWithOverflow(state);
+    const json = JSON.stringify(card);
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(CARD_BUDGET_BYTES);
+    expect(overflowChunks).toEqual([]);
+    expect(json).not.toContain('见下方续发消息');
+  });
+
+  it('超 22KB 且含 7 张表格的终态答复在续发消息中保留原生表格而非降级为代码块', () => {
+    const preamble = 'p'.repeat(21_900);
+    const sevenTables = Array.from({ length: 7 }, (_, i) => makeTable(i + 1)).join('\n\n');
+    const answer = `${preamble}\n\n${sevenTables}`;
+    const state = stateFrom([
+      { type: 'text', delta: answer },
+      { type: 'final_text', content: answer },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+
+    const { card, overflowChunks } = renderCardWithOverflow(state);
+    const mainMd = (card as CardShape).body?.elements?.find((el) => el.tag === 'markdown')?.content ?? '';
+    expect(Buffer.byteLength(JSON.stringify(card), 'utf8')).toBeLessThan(CARD_BUDGET_BYTES);
+    expect(countMarkdownTables(mainMd)).toBeLessThanOrEqual(CARD_MAX_TABLES);
+    expect(overflowChunks.length).toBeGreaterThanOrEqual(2);
+    const joined = overflowChunks.join('\n\n');
+    expect(joined).not.toContain('```text\n| 表6A |');
+    expect(joined).not.toContain('```text\n| 表7A |');
+    expect(countMarkdownTables(joined)).toBe(7);
+    for (const chunk of overflowChunks) {
+      expect(countMarkdownTables(chunk)).toBeLessThanOrEqual(CARD_MAX_TABLES);
+    }
+  });
 });

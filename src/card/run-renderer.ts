@@ -261,8 +261,9 @@ function renderCardInternal(
     ...(agentError ? { agentError } : {}),
   };
   sanitizeCardMarkdown(card, refs);
+  const rawAnswerContent = refs.answerElement?.content;
   enforceCardTableBudget(card, refs);
-  return fitCardPayload(card, refs, collectOverflow);
+  return fitCardPayload(card, refs, collectOverflow, rawAnswerContent);
 }
 
 export function writtenFilesFromState(state: RunState): string[] {
@@ -455,6 +456,7 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
   card: T,
   refs: CardBudgetRefs,
   collectOverflow: boolean,
+  rawAnswerContent?: string,
 ): { card: T; overflowChunks: string[] } {
   const measure = (): { masked: T; bytes: number } => {
     const masked = deepMaskEmails(card);
@@ -525,7 +527,16 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
 
   if (current.bytes >= CARD_BUDGET_BYTES && refs.answerElement) {
     if (collectOverflow) {
-      overflowChunks = splitAnswerForOverflow(card, refs.answerElement);
+      const nonAnswerTables = collectMarkdownElements(card.body.elements)
+        .filter((md) => md !== refs.answerElement)
+        .reduce((sum, md) => sum + countMarkdownTables(md.content), 0);
+      const allowedForAnswer = Math.max(0, CARD_MAX_TABLES - nonAnswerTables);
+      overflowChunks = splitAnswerForOverflow(
+        card,
+        refs.answerElement,
+        rawAnswerContent ?? refs.answerElement.content,
+        allowedForAnswer,
+      );
     } else {
       fitMarkdownContent(card, refs.answerElement, refs.answerElement.content, '正文');
     }
@@ -603,22 +614,45 @@ function truncatedText(characters: string[], visibleCount: number, label: string
   return `${prefix}${prefix ? '\n\n' : ''}${omissionNotice}`;
 }
 
-/** 将超预算正文按代码围栏与换行边界切分，主卡保留续发提示，尾部脱敏后拆片续发。 */
+/** 将超预算正文按代码围栏与换行边界切分，主卡控表并保留续发提示，尾部保留原生表格脱敏后拆片续发。 */
 function splitAnswerForOverflow<T extends { body: { elements: object[] }; header?: unknown }>(
   card: T,
   element: MarkdownElement,
+  original: string,
+  allowedTables: number,
 ): string[] {
-  const original = element.content;
   const characters = Array.from(original);
+  const computeTail = (count: number): string => {
+    const tail = characters.slice(count).join('');
+    return tail.startsWith('\n') ? tail.slice(1) : tail;
+  };
   const buildPrefix = (count: number) => {
     const rawPrefix = characters.slice(0, count).join('');
-    const fence = openFenceAtEnd(rawPrefix);
-    const closedPrefix = fence ? `${rawPrefix}\n${fence.marker}` : rawPrefix;
-    const omitted = characters.length - count;
-    const notice = `<font color='grey'>正文较长，其余 ${omitted} 个字符见下方续发消息。</font>`;
-    const content = omitted > 0 ? `${closedPrefix}${closedPrefix ? '\n\n' : ''}${notice}` : closedPrefix;
-    return { content, fence, omitted };
+    const cappedPrefix = capMarkdownTables(rawPrefix, allowedTables).content;
+    const fence = openFenceAtEnd(cappedPrefix);
+    const closedPrefix = fence ? `${cappedPrefix}\n${fence.marker}` : cappedPrefix;
+    const rawTail = computeTail(count);
+    const tailChars = Array.from(rawTail).length;
+    if (tailChars === 0) {
+      return { content: closedPrefix, fence, rawTail, tailChars: 0 };
+    }
+    const notice = `<font color='grey'>正文较长，其余 ${tailChars} 个字符见下方续发消息。</font>`;
+    return {
+      content: `${closedPrefix}${closedPrefix ? '\n\n' : ''}${notice}`,
+      fence,
+      rawTail,
+      tailChars,
+    };
   };
+
+  // 若仅余单个末尾换行符即可装入主卡，直接省去续发提示避免非单调二分漏判。
+  if (characters.length > 0 && characters.at(-1) === '\n') {
+    const withoutTrailingNewline = buildPrefix(characters.length - 1);
+    element.content = withoutTrailingNewline.content;
+    if (cardByteLength(deepMaskEmails(card)) < CARD_BUDGET_BYTES) {
+      return [];
+    }
+  }
 
   let low = 0;
   let high = characters.length;
@@ -658,14 +692,11 @@ function splitAnswerForOverflow<T extends { body: { elements: object[] }; header
 
   const chosen = buildPrefix(splitIndex);
   element.content = chosen.content;
-  if (chosen.omitted <= 0) return [];
+  if (chosen.tailChars === 0) return [];
 
-  let rawTail = characters.slice(splitIndex).join('');
-  if (rawTail.startsWith('\n')) rawTail = rawTail.slice(1);
-  if (!rawTail) return [];
   const tailWithFence = chosen.fence
-    ? `${chosen.fence.marker}${chosen.fence.info}\n${rawTail}`
-    : rawTail;
+    ? `${chosen.fence.marker}${chosen.fence.info}\n${chosen.rawTail}`
+    : chosen.rawTail;
   const maskedTail = maskEmails(tailWithFence);
   return splitMarkdownForCardChunks(maskedTail, { maxChars: CARD_OVERFLOW_CHUNK_MAX_CHARS });
 }

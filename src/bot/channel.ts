@@ -1950,8 +1950,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         }
         const serialized = JSON.stringify(card);
         if (serialized === lastCardJson) return;
+        const previousCardJson = lastCardJson;
         lastCardJson = serialized;
-        await ctrl.update(card);
+        try {
+          await ctrl.update(card);
+        } catch (err) {
+          if (lastCardJson === serialized) lastCardJson = previousCardJson;
+          throw err;
+        }
       };
       const progress = createLazyProgressStream(scope, replyMode, () =>
         channel.stream(
@@ -2105,11 +2111,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         !progress.abandoned() &&
         !progressStreamFailed
       ) {
-        for (const chunk of terminalCardOverflowChunks) {
-          const result = await channel.send(chatId, { markdown: chunk }, sendOpts);
-          requireMessageReceipt(result, 'markdown');
-          log.info('outbound', 'sent', outboundLogFields({ scope, replyMode, sendOpts }, 'markdown', chunk, result));
-        }
+        await sendMarkdownChunks(channel, chatId, terminalCardOverflowChunks, {
+          scope,
+          replyMode,
+          sendOpts,
+        });
       }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
@@ -2204,11 +2210,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         !progressStreamFailed &&
         renderText(finalMarkdownState).trim() !== '';
       if (streamSurvived) {
-        for (const chunk of terminalOverflowChunks) {
-          const result = await channel.send(chatId, { markdown: chunk }, sendOpts);
-          requireMessageReceipt(result, 'markdown');
-          log.info('outbound', 'sent', outboundLogFields({ scope, replyMode, sendOpts }, 'markdown', chunk, result));
-        }
+        await sendMarkdownChunks(channel, chatId, terminalOverflowChunks, {
+          scope,
+          replyMode,
+          sendOpts,
+        });
       } else {
         const sentMsgId = await sendFinalReply({
           channel,
@@ -2481,11 +2487,7 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'card');
     log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
-    for (const chunk of overflowChunks) {
-      const chunkResult = await input.channel.send(input.chatId, { markdown: chunk }, input.sendOpts);
-      requireMessageReceipt(chunkResult, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', chunk, chunkResult));
-    }
+    await sendMarkdownChunks(input.channel, input.chatId, overflowChunks, input);
     return result.messageId;
   } else if (input.replyMode === 'markdown') {
     if (body.trim()) {
@@ -2519,6 +2521,23 @@ function cotResultState(state: RunState): RunState {
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {
   if (!result.messageId?.trim()) {
     throw new Error(`final ${type} reply missing message receipt`);
+  }
+}
+
+async function sendMarkdownChunks(
+  channel: LarkChannel,
+  chatId: string,
+  chunks: readonly string[],
+  meta: {
+    scope?: string;
+    replyMode: ReturnType<typeof getMessageReplyMode>;
+    sendOpts: { replyTo: string; replyInThread?: boolean };
+  },
+): Promise<void> {
+  for (const chunk of chunks) {
+    const result = await channel.send(chatId, { markdown: chunk }, meta.sendOpts);
+    requireMessageReceipt(result, 'markdown');
+    log.info('outbound', 'sent', outboundLogFields(meta, 'markdown', chunk, result));
   }
 }
 

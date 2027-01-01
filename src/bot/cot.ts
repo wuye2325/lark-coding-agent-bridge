@@ -638,22 +638,19 @@ function trimCotPayloadToBytes(content: unknown, maxBytes: number): unknown {
   if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
     copy.input = { ...(nestedInput as Record<string, unknown>) };
   }
-  const nestedContent = copy.content;
-  if (nestedContent && typeof nestedContent === 'object' && !Array.isArray(nestedContent)) {
-    copy.content = { ...(nestedContent as Record<string, unknown>) };
-  }
+  const rawNestedContent = copy.content;
+  const nestedContent =
+    rawNestedContent && typeof rawNestedContent === 'object' && !Array.isArray(rawNestedContent)
+      ? ({ ...(rawNestedContent as Record<string, unknown>) })
+      : undefined;
+  if (nestedContent) copy.content = nestedContent;
   const fields: Array<{ get(): unknown; set(v: string): void }> = [
     { get: () => copy.delta, set: (v) => { copy.delta = v; } },
     { get: () => copy.content, set: (v) => { copy.content = v; } },
     {
-      get: () =>
-        copy.content && typeof copy.content === 'object' && !Array.isArray(copy.content)
-          ? (copy.content as Record<string, unknown>).code
-          : undefined,
+      get: () => nestedContent?.code,
       set: (v) => {
-        if (copy.content && typeof copy.content === 'object' && !Array.isArray(copy.content)) {
-          (copy.content as Record<string, unknown>).code = v;
-        }
+        if (nestedContent) nestedContent.code = v;
       },
     },
     { get: () => copy.message, set: (v) => { copy.message = v; } },
