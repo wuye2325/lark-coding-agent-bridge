@@ -33,7 +33,6 @@ describe('stripLocalImageMarkdown', () => {
     const kept = [
       '![远程https](https://example.com/a.png)',
       '![远程http](http://example.com/b.png)',
-      '![协议相对](//cdn.example.com/c.png)',
       '![飞书key](img_v3_02ab_1234-5678)',
       '![空目标]()',
       '[普通链接](/tmp/x.png)',
@@ -42,6 +41,7 @@ describe('stripLocalImageMarkdown', () => {
     for (const sample of kept) {
       expect(stripLocalImageMarkdown(sample)).toBe(sample);
     }
+    expect(stripLocalImageMarkdown('![协议相对](//cdn.example.com/c.png)')).toBe('协议相对');
   });
 
   it('跳过围栏代码块中的本地图片示例，兼容反引号与波浪线长度闭合规则', () => {

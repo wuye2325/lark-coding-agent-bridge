@@ -58,9 +58,14 @@ export function renderText(state: RunState): string {
 }
 
 function finalizeProgressSafety(rendered: string, maxChars: number): string {
-  const sanitized = stripLocalImageMarkdown(rendered);
-  const capped = capMarkdownTables(sanitized, CARD_MAX_TABLES).content;
-  return hardSlice(capped, maxChars);
+  const capped = capMarkdownTables(stripLocalImageMarkdown(rendered), CARD_MAX_TABLES).content;
+  if (capped.length <= maxChars) return capped;
+  const sliced = hardSlice(capped, maxChars);
+  // 若硬截断落在未闭合代码围栏内，补全闭合围栏防止破坏后续渲染。
+  if ((sliced.match(/```/g) ?? []).length % 2 === 1 && maxChars > 4) {
+    return `${hardSlice(capped, maxChars - 4)}\n\`\`\``;
+  }
+  return sliced;
 }
 
 /**

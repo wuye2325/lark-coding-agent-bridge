@@ -269,6 +269,8 @@ function collectMarkdownElements(node: unknown, out: MarkdownElement[] = []): Ma
   if (rec.tag === 'markdown' && typeof rec.content === 'string') {
     out.push(rec as unknown as MarkdownElement);
   }
+  if (rec.header && typeof rec.header === 'object') collectMarkdownElements(rec.header, out);
+  if (rec.title && typeof rec.title === 'object') collectMarkdownElements(rec.title, out);
   if (Array.isArray(rec.elements)) collectMarkdownElements(rec.elements, out);
   if (Array.isArray(rec.columns)) collectMarkdownElements(rec.columns, out);
   return out;
@@ -338,6 +340,15 @@ function enforceCardTableBudget(
     if (countAll() <= CARD_MAX_TABLES) return;
   }
 
+  // 先降级其他未追踪元素（如诊断记录/标题），再动正文表格，避免误伤最终答复。
+  for (const md of collectMarkdownElements(card.body.elements)) {
+    if (countAll() <= CARD_MAX_TABLES) break;
+    if (md === refs.answerElement) continue;
+    if (countMarkdownTables(md.content) > 0) {
+      md.content = capMarkdownTables(md.content, 0).content;
+    }
+  }
+
   const answerRef = refs.answerElement
     ? refs.textElements.find(({ element }) => element === refs.answerElement)
     : undefined;
@@ -348,15 +359,6 @@ function enforceCardTableBudget(
     if (answerTables > allowedForAnswer) {
       answerRef.element.content = capMarkdownTables(answerRef.element.content, allowedForAnswer).content;
       answerRef.content = answerRef.element.content;
-    }
-  }
-
-  // 兜底：若其他未追踪元素（如诊断面板）仍使总表数超限，将其表格转为代码块。
-  for (const md of collectMarkdownElements(card.body.elements)) {
-    if (countAll() <= CARD_MAX_TABLES) break;
-    if (md === refs.answerElement) continue;
-    if (countMarkdownTables(md.content) > 0) {
-      md.content = capMarkdownTables(md.content, 0).content;
     }
   }
 }

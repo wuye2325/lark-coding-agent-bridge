@@ -1,4 +1,4 @@
-const REMOTE_IMAGE_TARGET = /^(?:https?:)?\/\//i;
+const REMOTE_IMAGE_TARGET = /^https?:\/\//i;
 const FEISHU_IMAGE_KEY = /^img_[A-Za-z0-9_-]+$/;
 const IMAGE_MARKDOWN_RE = /!\[([^\]]*)\]\(([^)\n]*)\)/g;
 

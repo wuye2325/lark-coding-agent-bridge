@@ -22,6 +22,8 @@ function collectMarkdownContents(node: unknown, out: string[] = []): string[] {
   if (rec.tag === 'markdown' && typeof rec.content === 'string') {
     out.push(rec.content);
   }
+  if (rec.header && typeof rec.header === 'object') collectMarkdownContents(rec.header, out);
+  if (rec.title && typeof rec.title === 'object') collectMarkdownContents(rec.title, out);
   if (rec.body && typeof rec.body === 'object') collectMarkdownContents(rec.body, out);
   if (Array.isArray(rec.elements)) collectMarkdownContents(rec.elements, out);
   if (Array.isArray(rec.columns)) collectMarkdownContents(rec.columns, out);
@@ -61,6 +63,42 @@ describe('renderCard platform safety guards', () => {
     expect(json).toContain('![远图](https://example.com/ok.png)');
     expect(json).toContain('![key](img_v3_001)');
     expect(json).toContain('/Users/example/secret.txt');
+  });
+
+  it('降级折叠面板 header.title 中的本地图片 Markdown', () => {
+    const state = stateFrom([
+      {
+        type: 'tool_use',
+        id: 't1',
+        name: 'Bash',
+        input: { command: 'echo ![头图](/tmp/hdr.png)' },
+      },
+      { type: 'tool_result', id: 't1', output: 'ok', isError: false },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    const card = renderCard(state) as {
+      body?: { elements?: Array<{ header?: { title?: { content?: string } } }> };
+    };
+    const headerTitle = card.body?.elements?.[0]?.header?.title?.content ?? '';
+    expect(headerTitle).not.toContain('![头图](/tmp/hdr.png)');
+    expect(headerTitle).toContain('头图');
+  });
+
+  it('诊断记录面板等未追踪元素含表格时先降级它们，保住正文表格配额', () => {
+    const threeTables = [makeTable(1), makeTable(2), makeTable(3)].join('\n\n');
+    const state = stateFrom([
+      { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'fail' } },
+      { type: 'tool_result', id: 't1', output: threeTables, isError: true },
+      { type: 'text', delta: threeTables },
+      { type: 'final_text', content: threeTables },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    const card = renderCard(state);
+    const mdList = collectMarkdownContents(card);
+    const totalTables = mdList.reduce((sum, text) => sum + countMarkdownTables(text), 0);
+    expect(totalTables).toBeLessThanOrEqual(CARD_MAX_TABLES);
+    const answerMd = mdList.find((text) => text.includes('val_1_a') && !text.includes('**错误输出**')) ?? '';
+    expect(countMarkdownTables(answerMd)).toBe(3);
   });
 
   it('折叠过程说明面板 3 表 + 正文 3 表时优先保留正文表格，整卡总表数不超过 5', () => {
