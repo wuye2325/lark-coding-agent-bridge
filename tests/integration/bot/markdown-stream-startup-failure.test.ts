@@ -1828,6 +1828,133 @@ describe('CoT 与最终结果卡片联动', () => {
       chunkIds: ['om_roll_2', 'om_roll_3'],
     });
   });
+
+  it('SDK markdown 流更新失败时返回 failed=true，通道自动补发完整终稿且不静默丢答案', async () => {
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    const fakeSdkClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ code: 0, data: { card_id: 'card_fail_1' } }),
+            settings: async () => ({ code: 0, data: {} }),
+          },
+          cardElement: {
+            content: async () => {
+              throw new Error('400 card update rejected');
+            },
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_fail_card_1' } }),
+            reply: async () => ({ code: 0, data: { message_id: 'om_fail_card_1' } }),
+          },
+        },
+      },
+    };
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamThrottleMs: 1, streamThrottleChars: 1, streamMaxElementChars: 30_000 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'markdown',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events: [
+        { type: 'text', delta: 'RECOVER_FULL_ANSWER_BODY' },
+        { type: 'final_text', content: 'RECOVER_FULL_ANSWER_BODY' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (chatId, input, opts) =>
+        sdkChannel.stream(chatId, input as Parameters<typeof sdkChannel.stream>[1], opts as Parameters<typeof sdkChannel.stream>[2]),
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_stream_fail_recover', 'test fail'));
+    await waitFor(() =>
+      h.channel.sent.some((entry) => JSON.stringify(entry.content).includes('RECOVER_FULL_ANSWER_BODY')),
+    );
+    expect(h.channel.sent).toHaveLength(1);
+    expect((h.channel.sent[0]?.content as { markdown?: string }).markdown).toContain('RECOVER_FULL_ANSWER_BODY');
+  });
+
+  it('markdown 模式 22k 字长终稿运行中控屏 <=16k，终态完整保留 START_MARKER 与 END_MARKER', async () => {
+    const pushedSnapshots: string[] = [];
+    const longAnswer = `START_MARKER\n${'长'.repeat(22_000)}\nEND_MARKER`;
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'markdown',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events: [
+        { type: 'text', delta: longAnswer },
+        { type: 'final_text', content: longAnswer },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const mdProducer = (input as { markdown?: (ctrl: { setContent(text: string): Promise<void> }) => Promise<void> }).markdown;
+        await mdProducer?.({
+          setContent: async (text) => { pushedSnapshots.push(text); },
+        });
+        return { messageId: 'om_long_22k' };
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_long_22k_req', 'long'));
+    await waitFor(() => pushedSnapshots.some((s) => s.includes('START_MARKER') && s.includes('END_MARKER')));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(pushedSnapshots[0]!.length).toBeLessThanOrEqual(16_000);
+    expect(pushedSnapshots[0]).not.toContain('START_MARKER');
+    expect(pushedSnapshots.at(-1)).toContain('START_MARKER');
+    expect(pushedSnapshots.at(-1)).toContain('END_MARKER');
+    expect(h.channel.sent).toHaveLength(0);
+  });
+
+  it('markdown 模式 7 张表格终稿首段 <=5 表，溢出第 6–7 表经 channel.send 完整补发', async () => {
+    const pushedSnapshots: string[] = [];
+    const sevenTables = Array.from(
+      { length: 7 },
+      (_, i) => `| 表${i + 1}A | 表${i + 1}B |\n| --- | --- |\n| cell_${i + 1}_a | cell_${i + 1}_b |`,
+    ).join('\n\n');
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'markdown',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events: [
+        { type: 'text', delta: sevenTables },
+        { type: 'final_text', content: sevenTables },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const mdProducer = (input as { markdown?: (ctrl: { setContent(text: string): Promise<void> }) => Promise<void> }).markdown;
+        await mdProducer?.({
+          setContent: async (text) => { pushedSnapshots.push(text); },
+        });
+        return { messageId: 'om_seven_tables' };
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_seven_tables_req', 'tables'));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    const lastCard = pushedSnapshots.at(-1) ?? '';
+    const overflowMd = (h.channel.sent[0]?.content as { markdown?: string }).markdown ?? '';
+    expect(lastCard).toContain('cell_5_a');
+    expect(lastCard).not.toContain('cell_6_a');
+    expect(overflowMd).toContain('| 表6A | 表6B |\n| --- | --- |\n| cell_6_a | cell_6_b |');
+    expect(overflowMd).toContain('| 表7A | 表7B |\n| --- | --- |\n| cell_7_a | cell_7_b |');
+  });
 });
 
 async function createHarness(options: {

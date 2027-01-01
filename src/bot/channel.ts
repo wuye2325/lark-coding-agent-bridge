@@ -43,6 +43,7 @@ import {
 } from '../card/run-state';
 import {
   renderProgressMarkdown,
+  renderTerminalMarkdownChunks,
   renderText,
   STREAM_MAX_ELEMENT_CHARS,
 } from '../card/text-renderer';
@@ -2062,11 +2063,21 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let progressStreamFailed = false;
       let markdownCtrl: { setContent(markdown: string): Promise<void> } | undefined;
       let lastStreamedMarkdown: string | undefined;
+      let terminalOverflowChunks: string[] = [];
       const pushProgressMarkdown = async (
         ctrl: { setContent(markdown: string): Promise<void> },
         state: RunState,
       ): Promise<void> => {
-        const rendered = renderProgressMarkdown(withMissingFinalTextBlock(filterForPrefs(state)));
+        const projected = withMissingFinalTextBlock(filterForPrefs(state));
+        let rendered: string;
+        if (state.terminal !== 'running') {
+          const chunks = renderTerminalMarkdownChunks(projected);
+          rendered = chunks[0] ?? '';
+          terminalOverflowChunks = chunks.slice(1);
+        } else {
+          rendered = renderProgressMarkdown(projected);
+          terminalOverflowChunks = [];
+        }
         if (rendered === lastStreamedMarkdown) return;
         lastStreamedMarkdown = rendered;
         await ctrl.setContent(rendered);
@@ -2118,8 +2129,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         progressStreamFailed = true;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
+      const streamResult =
+        progress.opened() && !progress.abandoned() && !progressStreamFailed
+          ? await progress.settled.catch(() => undefined)
+          : undefined;
+      if (isStreamResultFailed(streamResult)) {
+        progressStreamFailed = true;
+        log.warn('stream', 'markdown-stream-failed', { scope });
+      }
       if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
-        const streamResult = await progress.settled.catch(() => undefined);
         await tryBindOpenedTopic(extractStreamMessageId(streamResult));
       }
       const filteredFinalState = filterForPrefs(latestState);
@@ -2131,7 +2149,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         !progress.abandoned() &&
         !progressStreamFailed &&
         renderText(finalMarkdownState).trim() !== '';
-      if (!streamSurvived) {
+      if (streamSurvived) {
+        for (const chunk of terminalOverflowChunks) {
+          const result = await channel.send(chatId, { markdown: chunk }, sendOpts);
+          requireMessageReceipt(result, 'markdown');
+          log.info('outbound', 'sent', outboundLogFields({ scope, replyMode, sendOpts }, 'markdown', chunk, result));
+        }
+      } else {
         const sentMsgId = await sendFinalReply({
           channel,
           chatId,
@@ -2370,6 +2394,10 @@ function extractStreamMessageId(streamResult: unknown): string | undefined {
   return typeof receipt?.messageId === 'string' && receipt.messageId.trim()
     ? receipt.messageId
     : undefined;
+}
+
+function isStreamResultFailed(streamResult: unknown): boolean {
+  return (streamResult as { failed?: unknown } | undefined)?.failed === true;
 }
 
 async function sendFinalReply(input: {

@@ -1,10 +1,27 @@
 import { maskEmails } from './mask-email';
+import {
+  CARD_MAX_TABLES,
+  capMarkdownTables,
+  countMarkdownTables,
+  splitMarkdownForCardChunks,
+  stripLocalImageMarkdown,
+} from './sanitize-markdown';
 import type { Block, RunState, ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
 
 export const PROGRESS_MAX_TOOLS = 10;
 export const PROGRESS_MAX_CHARS = 16_000;
+export const TERMINAL_STREAM_MAX_CHARS = 28_000;
 export const STREAM_MAX_ELEMENT_CHARS = 30_000;
+
+export interface TerminalMarkdownOptions {
+  /** Max recent tool lines expanded before folding older ones. */
+  maxTools?: number;
+  /** Per-chunk character budget (after sanitization) for final delivery. */
+  maxChars?: number;
+  /** Per-chunk GFM table budget matching Feishu's 5-table card limit. */
+  maxTables?: number;
+}
 
 export interface ProgressMarkdownOptions {
   /** Max recent tool lines expanded in the progress card before folding older ones. */
@@ -40,6 +57,12 @@ export function renderText(state: RunState): string {
   return maskEmails(parts.join('\n\n'));
 }
 
+function finalizeProgressSafety(rendered: string, maxChars: number): string {
+  const sanitized = stripLocalImageMarkdown(rendered);
+  const capped = capMarkdownTables(sanitized, CARD_MAX_TABLES).content;
+  return hardSlice(capped, maxChars);
+}
+
 /**
  * Render `RunState` for the streaming `markdown` progress card.
  *
@@ -56,7 +79,7 @@ export function renderProgressMarkdown(
   const maxChars = Math.max(1, options.maxChars ?? PROGRESS_MAX_CHARS);
 
   const rawTail = terminalOrFooterLine(state);
-  const tail = rawTail ? maskEmails(rawTail) : '';
+  const tail = rawTail ? sanitizePlainSegment(rawTail) : '';
   const allBlocks = state.blocks;
 
   // Stage 1: fold older tools beyond `maxTools`, keep all text blocks.
@@ -64,7 +87,7 @@ export function renderProgressMarkdown(
     maxVisibleTools: maxTools,
     omitEarlierTextCount: 0,
   });
-  if (firstPass.length <= maxChars) return firstPass;
+  if (firstPass.length <= maxChars) return finalizeProgressSafety(firstPass, maxChars);
 
   // Stage 2: omit earlier non-final text blocks one by one.
   const textBlockCount = allBlocks.filter((b) => b.kind === 'text' && b.content.trim()).length;
@@ -74,7 +97,7 @@ export function renderProgressMarkdown(
       maxVisibleTools: maxTools,
       omitEarlierTextCount: omitTexts,
     });
-    if (candidate.length <= maxChars) return candidate;
+    if (candidate.length <= maxChars) return finalizeProgressSafety(candidate, maxChars);
   }
 
   // Stage 3: tighten visible tool lines (down to 3, then 0 = single folded summary line).
@@ -84,11 +107,77 @@ export function renderProgressMarkdown(
       maxVisibleTools: toolBudget,
       omitEarlierTextCount: maxOmittableTexts,
     });
-    if (candidate.length <= maxChars) return candidate;
+    if (candidate.length <= maxChars) return finalizeProgressSafety(candidate, maxChars);
   }
 
   // Stage 4: hard-cap the remaining latest text block (preserving tail + fence balance).
-  return assembleHardCappedProgress(allBlocks, tail, maxOmittableTexts, maxChars);
+  return finalizeProgressSafety(
+    assembleHardCappedProgress(allBlocks, tail, maxOmittableTexts, maxChars),
+    maxChars,
+  );
+}
+
+/**
+ * 渲染 `markdown` 模式终态的完整交付片段：
+ * - 先在 PROGRESS_MAX_CHARS 与表格上限内尝试单段输出（兼容既有长工具链短结论场景）；
+ * - 否则优先折叠旧工具与早期过程说明，放宽至 TERMINAL_STREAM_MAX_CHARS（28k）保住完整正文；
+ * - 仍超字符或超 5 张表时，绝不砍前文，而是按表格/代码围栏安全拆为多段完整送达。
+ */
+export function renderTerminalMarkdownChunks(
+  state: RunState,
+  options: TerminalMarkdownOptions = {},
+): string[] {
+  const maxTools = Math.max(0, options.maxTools ?? PROGRESS_MAX_TOOLS);
+  const maxChars = Math.max(1, options.maxChars ?? TERMINAL_STREAM_MAX_CHARS);
+  const maxTables = Math.max(1, options.maxTables ?? CARD_MAX_TABLES);
+
+  const rawTail = terminalOrFooterLine(state);
+  const tail = rawTail ? sanitizePlainSegment(rawTail) : '';
+  const allBlocks = state.blocks;
+
+  const firstPass = assembleProgress(allBlocks, tail, {
+    maxVisibleTools: maxTools,
+    omitEarlierTextCount: 0,
+  });
+  if (!firstPass) return [];
+  if (firstPass.length <= maxChars && countMarkdownTables(firstPass) <= maxTables) {
+    return [firstPass];
+  }
+
+  const textBlockCount = allBlocks.filter((b) => b.kind === 'text' && b.content.trim()).length;
+  const maxOmittableTexts = Math.max(0, textBlockCount - 1);
+  for (let omitTexts = 1; omitTexts <= maxOmittableTexts; omitTexts++) {
+    const candidate = assembleProgress(allBlocks, tail, {
+      maxVisibleTools: maxTools,
+      omitEarlierTextCount: omitTexts,
+    });
+    if (candidate.length <= maxChars && countMarkdownTables(candidate) <= maxTables) {
+      return [candidate];
+    }
+  }
+
+  const tightToolBudgets = [Math.min(3, maxTools), 0].filter((n, i, arr) => n < maxTools && arr.indexOf(n) === i);
+  for (const toolBudget of tightToolBudgets) {
+    const candidate = assembleProgress(allBlocks, tail, {
+      maxVisibleTools: toolBudget,
+      omitEarlierTextCount: maxOmittableTexts,
+    });
+    if (candidate.length <= maxChars && countMarkdownTables(candidate) <= maxTables) {
+      return [candidate];
+    }
+  }
+
+  const compacted = assembleProgress(allBlocks, tail, {
+    maxVisibleTools: 0,
+    omitEarlierTextCount: maxOmittableTexts,
+  });
+  return splitMarkdownForCardChunks(compacted, { maxChars, maxTables })
+    .map((chunk) => sanitizePlainSegment(chunk))
+    .filter((chunk) => chunk.length > 0);
+}
+
+function sanitizePlainSegment(text: string): string {
+  return maskEmails(stripLocalImageMarkdown(text));
 }
 
 function terminalOrFooterLine(state: RunState): string | undefined {
@@ -166,7 +255,7 @@ function assembleProgress(
     parts.push(trimmed);
   });
 
-  const maskedParts = parts.map((p) => maskEmails(p));
+  const maskedParts = parts.map((p) => sanitizePlainSegment(p));
   if (maskedTail) maskedParts.push(maskedTail);
   return maskedParts.join('\n\n');
 }

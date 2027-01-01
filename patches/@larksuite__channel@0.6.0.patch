@@ -2,15 +2,16 @@ diff --git a/dist/index.cjs b/dist/index.cjs
 index 923b5355b4460746f1f047f7c64500ce719c8a63..4acc51910cf4998d3d5ff9f971190cd88b17e7f4 100644
 --- a/dist/index.cjs
 +++ b/dist/index.cjs
-@@ -4130,7 +4130,10 @@ var MarkdownStreamControllerImpl = class {
+@@ -4130,7 +4130,11 @@ var MarkdownStreamControllerImpl = class {
  			throw e;
  		}
  		await this.completeTerminal();
 -		return { messageId: this._messageId };
-+		return this.rolloverMessageIds.length > 0 ? {
++		return {
 +			messageId: this._messageId,
-+			chunkIds: [...this.rolloverMessageIds]
-+		} : { messageId: this._messageId };
++			...(this.rolloverMessageIds.length > 0 ? { chunkIds: [...this.rolloverMessageIds] } : {}),
++			...(this.streamingFailed ? { failed: true } : {})
++		};
  	}
  	async ensureStarted() {
  		if (this.started) return;
@@ -37,15 +38,16 @@ diff --git a/dist/index.mjs b/dist/index.mjs
 index 708ddbcf0c43b79f01b72d39ba88cd507ff9a02b..952c8284b6f17e1fe4e2c27c8664cb4fbf4cd223 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
-@@ -4103,7 +4103,10 @@ var MarkdownStreamControllerImpl = class {
+@@ -4103,7 +4103,11 @@ var MarkdownStreamControllerImpl = class {
  			throw e;
  		}
  		await this.completeTerminal();
 -		return { messageId: this._messageId };
-+		return this.rolloverMessageIds.length > 0 ? {
++		return {
 +			messageId: this._messageId,
-+			chunkIds: [...this.rolloverMessageIds]
-+		} : { messageId: this._messageId };
++			...(this.rolloverMessageIds.length > 0 ? { chunkIds: [...this.rolloverMessageIds] } : {}),
++			...(this.streamingFailed ? { failed: true } : {})
++		};
  	}
  	async ensureStarted() {
  		if (this.started) return;

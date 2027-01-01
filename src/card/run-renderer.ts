@@ -8,6 +8,12 @@ import {
   type CardIconToken,
 } from './cardkit-primitives';
 import { deepMaskEmails, maskEmails } from './mask-email';
+import {
+  CARD_MAX_TABLES,
+  capMarkdownTables,
+  countMarkdownTables,
+  stripLocalImageMarkdown,
+} from './sanitize-markdown';
 import { terminalActionElements } from './terminal-actions';
 import type { TerminalActionDeclaration } from './terminal-actions';
 import type { Block, FooterStatus, RunState, ToolEntry } from './run-state';
@@ -176,7 +182,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     body: cardBody(elements),
   };
   const answerElement = findAnswerElement(textElements, state.finalText);
-  return fitCardPayload(card, {
+  const refs: CardBudgetRefs = {
     elements,
     toolElements,
     toolCount,
@@ -185,7 +191,10 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     ...(reasoningElement ? { reasoningElement } : {}),
     ...(writtenFilesElement && writtenFiles.length > 0 ? { writtenFilesElement, writtenFiles } : {}),
     ...(agentError ? { agentError } : {}),
-  });
+  };
+  sanitizeCardMarkdown(card, refs);
+  enforceCardTableBudget(card, refs);
+  return fitCardPayload(card, refs);
 }
 
 export function writtenFilesFromState(state: RunState): string[] {
@@ -248,6 +257,108 @@ function findAnswerElement(
     ? [...textElements].reverse().find(({ content }) => content.includes(finalAnswer))
     : undefined;
   return match?.element ?? textElements.at(-1)?.element;
+}
+
+function collectMarkdownElements(node: unknown, out: MarkdownElement[] = []): MarkdownElement[] {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const item of node) collectMarkdownElements(item, out);
+    return out;
+  }
+  const rec = node as Record<string, unknown>;
+  if (rec.tag === 'markdown' && typeof rec.content === 'string') {
+    out.push(rec as unknown as MarkdownElement);
+  }
+  if (Array.isArray(rec.elements)) collectMarkdownElements(rec.elements, out);
+  if (Array.isArray(rec.columns)) collectMarkdownElements(rec.columns, out);
+  return out;
+}
+
+/** 降级卡片正文与嵌套元素内的本地图片 Markdown，同步刷新载荷预算引用。 */
+function sanitizeCardMarkdown(
+  card: { body: { elements: object[] } },
+  refs: CardBudgetRefs,
+): void {
+  for (const el of collectMarkdownElements(card.body.elements)) {
+    if (el.content.includes('![')) {
+      el.content = stripLocalImageMarkdown(el.content);
+    }
+  }
+  for (const textRef of refs.textElements) {
+    textRef.content = textRef.element.content;
+  }
+  if (refs.agentError) {
+    refs.agentError.body = stripLocalImageMarkdown(refs.agentError.body);
+  }
+}
+
+function capElementsTables(elements: readonly object[]): void {
+  for (const md of collectMarkdownElements(elements)) {
+    if (countMarkdownTables(md.content) > 0) {
+      md.content = capMarkdownTables(md.content, 0).content;
+    }
+  }
+}
+
+/** 飞书单卡最多 5 张表格（含折叠面板）；超限时优先收拢工具/过程/诊断表格，保住最终答复。 */
+function enforceCardTableBudget(
+  card: { body: { elements: object[] } },
+  refs: CardBudgetRefs,
+): void {
+  const countAll = (): number =>
+    collectMarkdownElements(card.body.elements).reduce(
+      (sum, md) => sum + countMarkdownTables(md.content),
+      0,
+    );
+  if (countAll() <= CARD_MAX_TABLES) return;
+
+  if (refs.toolElements.length > 0) {
+    capElementsTables(refs.toolElements);
+    if (countAll() <= CARD_MAX_TABLES) return;
+  }
+
+  if (refs.reasoningElement) {
+    capElementsTables([refs.reasoningElement]);
+    if (countAll() <= CARD_MAX_TABLES) return;
+  }
+
+  const processTexts = refs.textElements.filter(({ element }) => element !== refs.answerElement);
+  for (const ref of processTexts) {
+    if (countAll() <= CARD_MAX_TABLES) return;
+    if (countMarkdownTables(ref.element.content) > 0) {
+      ref.element.content = capMarkdownTables(ref.element.content, 0).content;
+      ref.content = ref.element.content;
+    }
+  }
+
+  if (countAll() <= CARD_MAX_TABLES) return;
+  if (refs.agentError && countMarkdownTables(refs.agentError.element.content) > 0) {
+    refs.agentError.body = capMarkdownTables(refs.agentError.body, 0).content;
+    refs.agentError.element.content = `${refs.agentError.prefix}${refs.agentError.body}`;
+    if (countAll() <= CARD_MAX_TABLES) return;
+  }
+
+  const answerRef = refs.answerElement
+    ? refs.textElements.find(({ element }) => element === refs.answerElement)
+    : undefined;
+  if (answerRef) {
+    const answerTables = countMarkdownTables(answerRef.element.content);
+    const nonAnswerTables = countAll() - answerTables;
+    const allowedForAnswer = Math.max(0, CARD_MAX_TABLES - nonAnswerTables);
+    if (answerTables > allowedForAnswer) {
+      answerRef.element.content = capMarkdownTables(answerRef.element.content, allowedForAnswer).content;
+      answerRef.content = answerRef.element.content;
+    }
+  }
+
+  // 兜底：若其他未追踪元素（如诊断面板）仍使总表数超限，将其表格转为代码块。
+  for (const md of collectMarkdownElements(card.body.elements)) {
+    if (countAll() <= CARD_MAX_TABLES) break;
+    if (md === refs.answerElement) continue;
+    if (countMarkdownTables(md.content) > 0) {
+      md.content = capMarkdownTables(md.content, 0).content;
+    }
+  }
 }
 
 function fitCardPayload<T extends { body: { elements: object[] }; header?: unknown }>(
