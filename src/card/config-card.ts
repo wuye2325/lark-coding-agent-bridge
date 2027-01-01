@@ -9,7 +9,10 @@ import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
 import {
   REPLY_STYLE_PRESETS,
+  busyMessageModeLabel,
+  cotMessagesLabel,
   formatCustomReplyStyleSummary,
+  replyModeLabel,
   replyStyleDisplayLabel,
   resolveReplyStylePreset,
   type ReplyStylePreferences,
@@ -415,12 +418,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
 export function configSavedCard(opts: ConfigFormOpts): object {
   const replyStylePrefs = replyStylePrefsFromOpts(opts);
   const replyStyle = resolveReplyStylePreset(replyStylePrefs);
-  const replyLabel =
-    opts.messageReply === 'card'
-      ? 'CardKit 2.0 卡片'
-      : opts.messageReply === 'markdown'
-        ? '流式 Markdown 卡片'
-        : '纯文本';
+  const replyLabel = replyModeLabel(opts.messageReply);
   const summarize = (list: string[]): string =>
     list.length === 0 ? '_(空)_' : `${list.length} 项`;
   const cotLabel = cotMessagesLabel(opts.cotMessages);
@@ -444,12 +442,12 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           `**消息回复方式**:${replyLabel}\n` +
           `**工具调用显示**:\`${opts.showToolCalls ? '显示' : '隐藏'}\`\n` +
           `**卡片后续动作**:\`${(opts.terminalActionsMode ?? 'auto') === 'auto' ? '自动' : '关闭'}\`\n` +
-          `**COT 过程消息**:\`${cotLabel}\`\n` +
+          `**CoT 过程消息**:\`${cotLabel}\`\n` +
           `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
           `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
           `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
           `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n` +
-          `**运行中收到新消息**:\`${opts.busyMessageMode === 'steer' ? '实时插话（steer）' : '排队等待'}\`\n\n` +
+          `**运行中收到新消息**:\`${busyMessageModeLabel(replyStylePrefs.busyMessageMode)}\`\n\n` +
           `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
           '**访问控制**' +
           (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +
@@ -461,12 +459,6 @@ export function configSavedCard(opts: ConfigFormOpts): object {
       },
     ]),
   };
-}
-
-function cotMessagesLabel(value: CotMessagesMode): string {
-  if (value === 'brief') return '简略';
-  if (value === 'detailed') return '详细';
-  return '关闭';
 }
 
 /**

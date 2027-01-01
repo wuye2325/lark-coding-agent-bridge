@@ -216,6 +216,26 @@ describe('profile-aware account and config commands', () => {
       busyMessageMode: 'steer',
     });
     await vi.waitFor(() => expect(h.controls.cfg.preferences?.busyMessageMode).toBe('steer'));
+
+    // Unknown non-empty reply_style fails closed and ignores legacy fields.
+    await h.command('/config submit', {
+      reply_style: 'unknown_preset',
+      message_reply: 'text',
+      show_tool_calls: 'show',
+      cot_messages: 'detailed',
+      busy_message_mode: 'queue',
+      model: 'claude-opus-4-8',
+    });
+    const unchanged = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.model === 'claude-opus-4-8',
+    );
+    expect(unchanged.profiles.claude?.preferences).toMatchObject({
+      model: 'claude-opus-4-8',
+      messageReply: 'card',
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {

@@ -20,6 +20,7 @@ export interface ReplyStylePreset {
   name: string;
   optionLabel: string;
   shortDesc: string;
+  isDefault?: boolean;
   preferences: ReplyStylePreferences;
 }
 
@@ -29,6 +30,7 @@ export const REPLY_STYLE_PRESETS: readonly ReplyStylePreset[] = [
     name: '简洁卡片',
     optionLabel: '简洁卡片（推荐默认）',
     shortDesc: '卡片流式进度，跑完只留干净结果，支持随时插话',
+    isDefault: true,
     preferences: {
       messageReply: 'card',
       showToolCalls: false,
@@ -52,7 +54,7 @@ export const REPLY_STYLE_PRESETS: readonly ReplyStylePreset[] = [
     id: 'cot_bubble',
     name: '独立思考气泡',
     optionLabel: '独立思考气泡',
-    shortDesc: '卡片主回复 + 独立思考摘要气泡，支持随时插话',
+    shortDesc: '卡片主回复 + 独立 CoT 过程消息气泡，支持随时插话',
     preferences: {
       messageReply: 'card',
       showToolCalls: false,
@@ -116,20 +118,23 @@ export function replyStyleDisplayLabel(selection: ReplyStyleSelection): string {
   return getReplyStylePreset(selection).name;
 }
 
+export function replyModeLabel(mode: MessageReplyMode): string {
+  if (mode === 'card') return 'CardKit 2.0 卡片';
+  if (mode === 'markdown') return '流式 Markdown 卡片';
+  return '纯文本';
+}
+
+export function cotMessagesLabel(mode: CotMessagesMode): string {
+  if (mode === 'brief') return '简略';
+  if (mode === 'detailed') return '详细';
+  return '关闭';
+}
+
+export function busyMessageModeLabel(mode: BusyMessageMode): string {
+  return mode === 'steer' ? '实时插话（steer）' : '排队等待';
+}
+
 export function formatCustomReplyStyleSummary(prefs: ReplyStylePreferences): string {
-  const reply =
-    prefs.messageReply === 'card'
-      ? 'CardKit 2.0 卡片'
-      : prefs.messageReply === 'markdown'
-        ? '流式 Markdown 卡片'
-        : '纯文本';
   const tools = prefs.showToolCalls ? '显示工具' : '隐藏工具';
-  const cot =
-    prefs.cotMessages === 'brief'
-      ? '思考简略'
-      : prefs.cotMessages === 'detailed'
-        ? '思考详细'
-        : '无思考气泡';
-  const busy = prefs.busyMessageMode === 'steer' ? '实时插话' : '排队等待';
-  return `${reply} / ${tools} / ${cot} / ${busy}`;
+  return `${replyModeLabel(prefs.messageReply)} / ${tools} / CoT 过程消息：${cotMessagesLabel(prefs.cotMessages)} / ${busyMessageModeLabel(prefs.busyMessageMode)}`;
 }

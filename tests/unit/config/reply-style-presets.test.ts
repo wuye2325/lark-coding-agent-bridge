@@ -96,6 +96,8 @@ describe('reply-style-presets', () => {
 
   it('defaults new profiles to concise_card with messageReplyMigrated true', () => {
     expect(DEFAULT_NEW_PROFILE_REPLY_PRESET).toBe('concise_card');
+    expect(getReplyStylePreset('concise_card').isDefault).toBe(true);
+    expect(REPLY_STYLE_PRESETS.filter((p) => p.isDefault).map((p) => p.id)).toEqual(['concise_card']);
     expect(NEW_PROFILE_DEFAULT_REPLY_PREFERENCES).toEqual({
       messageReply: 'card',
       messageReplyMigrated: true,
@@ -113,7 +115,7 @@ describe('reply-style-presets', () => {
         cotMessages: 'detailed',
         busyMessageMode: 'queue',
       }),
-    ).toBe('流式 Markdown 卡片 / 显示工具 / 思考详细 / 排队等待');
+    ).toBe('流式 Markdown 卡片 / 显示工具 / CoT 过程消息：详细 / 排队等待');
 
     expect(
       formatCustomReplyStyleSummary({
@@ -122,6 +124,6 @@ describe('reply-style-presets', () => {
         cotMessages: 'brief',
         busyMessageMode: 'steer',
       }),
-    ).toBe('CardKit 2.0 卡片 / 隐藏工具 / 思考简略 / 实时插话');
+    ).toBe('CardKit 2.0 卡片 / 隐藏工具 / CoT 过程消息：简略 / 实时插话（steer）');
   });
 });

@@ -2357,7 +2357,8 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     showToolCalls = preset.showToolCalls;
     cotMessages = preset.cotMessages;
     busyMessageMode = preset.busyMessageMode;
-  } else if (rawReplyStyle === 'custom') {
+  } else if (rawReplyStyle !== '') {
+    // Preserve current values on 'custom' or any unknown non-empty reply_style (fail-closed).
     messageReply = getMessageReplyMode(ctx.controls.cfg);
     showToolCalls = getShowToolCalls(ctx.controls.cfg);
     cotMessages = getCotMessages(ctx.controls.cfg);

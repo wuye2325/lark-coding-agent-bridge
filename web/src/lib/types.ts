@@ -16,6 +16,7 @@ export interface ReplyStylePreset {
   name: string;
   optionLabel: string;
   shortDesc: string;
+  isDefault?: boolean;
   preferences: {
     messageReply: MessageReply;
     showToolCalls: boolean;

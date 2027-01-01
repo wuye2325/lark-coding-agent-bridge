@@ -181,7 +181,7 @@ describe('configFormCard reply_style preset picker', () => {
     );
     expect(customForm).toContain('"name":"reply_style","initial_option":"custom"');
     expect(customForm).toContain('自定义（保留当前底层设置）');
-    expect(customForm).toContain('流式 Markdown 卡片 / 显示工具 / 思考详细 / 排队等待');
+    expect(customForm).toContain('流式 Markdown 卡片 / 显示工具 / CoT 过程消息：详细 / 排队等待');
 
     const savedCustom = JSON.stringify(
       configSavedCard({

@@ -70,6 +70,7 @@ export function ConfigView({ profile }: { profile: string }) {
   const set = <K extends keyof ConfigData>(k: K, v: ConfigData[K]) =>
     setCfg({ ...cfg, [k]: v });
   const team = cfg.mode === "team";
+  // Match locally against server-supplied presets so unsaved edits update highlight immediately.
   const matchedPreset = cfg.replyStylePresets.find(
     ({ preferences }) =>
       preferences.messageReply === cfg.messageReply &&
@@ -185,7 +186,7 @@ export function ConfigView({ profile }: { profile: string }) {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-medium">{preset.name}</span>
-                      {preset.id === "concise_card" && (
+                      {preset.isDefault && (
                         <Badge variant="outline" className="text-[11px]">推荐默认</Badge>
                       )}
                     </div>
@@ -212,7 +213,7 @@ export function ConfigView({ profile }: { profile: string }) {
               </Field>
               <ToggleRow label="工具调用显示" hint="显示 bot 执行的命令与文件读写过程" checked={cfg.showToolCalls}
                 onChange={(v) => set("showToolCalls", v)} />
-              <Field label="COT 过程消息">
+              <Field label="CoT 过程消息">
                 <SelectRow value={cfg.cotMessages} onChange={(v) => set("cotMessages", v as ConfigData["cotMessages"])}
                   options={[["off", "关闭"], ["brief", "简略"], ["detailed", "详细"]]} />
               </Field>
