@@ -50,7 +50,18 @@ import {
   statusCard,
   workspacesCard,
 } from '../card/templates';
-import type { AppConfig, AppPreferences, BusyMessageMode, MessageReplyMode, TenantBrand } from '../config/schema';
+import {
+  isReplyStylePresetId,
+  replyStylePresetPreferences,
+} from '../config/reply-style-presets';
+import type {
+  AppConfig,
+  AppPreferences,
+  BusyMessageMode,
+  CotMessagesMode,
+  MessageReplyMode,
+  TenantBrand,
+} from '../config/schema';
 import {
   getAgentStopGraceMs,
   getBusyMessageMode,
@@ -2335,13 +2346,51 @@ async function cancelConfig(ctx: CommandContext): Promise<void> {
 
 async function submitConfig(ctx: CommandContext): Promise<void> {
   const fv = ctx.formValue ?? {};
-  const rawReply = String(fv.message_reply ?? '').trim();
-  const messageReply: MessageReplyMode =
-    rawReply === 'markdown' || rawReply === 'text' || rawReply === 'card'
-      ? (rawReply as MessageReplyMode)
-      : getMessageReplyMode(ctx.controls.cfg);
-  const rawTools = String(fv.show_tool_calls ?? '').trim();
-  const showToolCalls = rawTools !== 'hide';
+  const rawReplyStyle = String(fv.reply_style ?? '').trim();
+  let messageReply: MessageReplyMode;
+  let showToolCalls: boolean;
+  let cotMessages: CotMessagesMode;
+  let busyMessageMode: BusyMessageMode;
+  if (isReplyStylePresetId(rawReplyStyle)) {
+    const preset = replyStylePresetPreferences(rawReplyStyle);
+    messageReply = preset.messageReply;
+    showToolCalls = preset.showToolCalls;
+    cotMessages = preset.cotMessages;
+    busyMessageMode = preset.busyMessageMode;
+  } else if (rawReplyStyle === 'custom') {
+    messageReply = getMessageReplyMode(ctx.controls.cfg);
+    showToolCalls = getShowToolCalls(ctx.controls.cfg);
+    cotMessages = getCotMessages(ctx.controls.cfg);
+    busyMessageMode = getBusyMessageMode(ctx.controls.cfg);
+  } else {
+    // Backward compatibility for legacy /config cards without reply_style.
+    const rawReply = String(fv.message_reply ?? '').trim();
+    messageReply =
+      rawReply === 'markdown' || rawReply === 'text' || rawReply === 'card'
+        ? rawReply
+        : getMessageReplyMode(ctx.controls.cfg);
+    const rawTools = String(fv.show_tool_calls ?? '').trim();
+    showToolCalls =
+      rawTools === 'show'
+        ? true
+        : rawTools === 'hide'
+          ? false
+          : getShowToolCalls(ctx.controls.cfg);
+    const rawCotMessages = String(fv.cot_messages ?? '').trim();
+    cotMessages =
+      rawCotMessages === 'brief'
+        ? 'brief'
+        : rawCotMessages === 'detailed' || rawCotMessages === 'on'
+          ? 'detailed'
+          : rawCotMessages === 'off'
+            ? 'off'
+            : getCotMessages(ctx.controls.cfg);
+    const rawBusyMode = String(fv.busy_message_mode ?? '').trim();
+    busyMessageMode =
+      rawBusyMode === 'steer' || rawBusyMode === 'queue'
+        ? rawBusyMode
+        : getBusyMessageMode(ctx.controls.cfg);
+  }
   const rawTerminalActions = String(fv.terminal_actions ?? '').trim();
   const terminalActionsMode = rawTerminalActions === 'auto' || rawTerminalActions === 'off'
     ? rawTerminalActions
@@ -2384,15 +2433,6 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     );
   const reasoningEffort =
     reasoningEffortSelection === DEFAULT_MODEL ? undefined : reasoningEffortSelection;
-  const rawCotMessages = String(fv.cot_messages ?? '').trim();
-  const cotMessages =
-    rawCotMessages === 'brief'
-      ? 'brief'
-      : rawCotMessages === 'detailed' || rawCotMessages === 'on'
-        ? 'detailed'
-        : rawCotMessages === 'off'
-          ? 'off'
-          : getCotMessages(ctx.controls.cfg);
   // Parse max_concurrent_runs; invalid input falls back to current value.
   const rawMaxCC = String(fv.max_concurrent_runs ?? '').trim();
   const parsedMaxCC = Number(rawMaxCC);
@@ -2430,12 +2470,6 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   if (rawReplyInThread === 'yes') replyInThreadInGroup = true;
   else if (rawReplyInThread === 'no') replyInThreadInGroup = false;
   else replyInThreadInGroup = getReplyInThreadInGroup(ctx.controls.cfg);
-  // Parse busy_message_mode. Empty / unexpected keeps current.
-  const rawBusyMode = String(fv.busy_message_mode ?? '').trim();
-  const busyMessageMode: BusyMessageMode =
-    rawBusyMode === 'steer' || rawBusyMode === 'queue'
-      ? rawBusyMode
-      : getBusyMessageMode(ctx.controls.cfg);
   // Parse deployment mode. Empty / unexpected keeps current.
   const rawMode = String(fv.deploy_mode ?? '').trim();
   const mode: ProfileMode =

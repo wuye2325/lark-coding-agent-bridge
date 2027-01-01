@@ -70,6 +70,14 @@ export function ConfigView({ profile }: { profile: string }) {
   const set = <K extends keyof ConfigData>(k: K, v: ConfigData[K]) =>
     setCfg({ ...cfg, [k]: v });
   const team = cfg.mode === "team";
+  const matchedPreset = cfg.replyStylePresets.find(
+    ({ preferences }) =>
+      preferences.messageReply === cfg.messageReply &&
+      preferences.showToolCalls === cfg.showToolCalls &&
+      preferences.cotMessages === cfg.cotMessages &&
+      preferences.busyMessageMode === cfg.busyMessageMode,
+  );
+  const currentReplyStyle = matchedPreset?.id ?? "custom";
 
   async function save() {
     if (!cfg) return;
@@ -83,6 +91,7 @@ export function ConfigView({ profile }: { profile: string }) {
         messageReply: cfg.messageReply,
         showToolCalls: cfg.showToolCalls,
         cotMessages: cfg.cotMessages,
+        busyMessageMode: cfg.busyMessageMode,
         maxConcurrentRuns: cfg.maxConcurrentRuns,
         runIdleTimeoutMinutes: cfg.runIdleTimeoutMinutes,
         requireMentionInGroup: cfg.requireMentionInGroup,
@@ -154,25 +163,37 @@ export function ConfigView({ profile }: { profile: string }) {
                 options={cfg.reasoningEfforts.map((l) => [l.value, l.label])} />
             </Field>
           )}
-          <Field label="消息回复方式">
-            <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
-              options={[["text", "纯文本"], ["markdown", "流式 Markdown 卡片(默认)"], ["card", "CardKit 2.0 卡片"]]} />
-          </Field>
-          <ToggleRow label="工具调用显示" hint="显示 bot 执行的命令与文件读写过程" checked={cfg.showToolCalls}
-            onChange={(v) => set("showToolCalls", v)} />
-          <Field label="COT 过程消息">
-            <SelectRow value={cfg.cotMessages} onChange={(v) => set("cotMessages", v as ConfigData["cotMessages"])}
-              options={[["off", "关闭"], ["brief", "简略"], ["detailed", "详细"]]} />
-          </Field>
-          <div className="grid grid-cols-2 gap-4">
-            <Field label="并发上限（1-50）">
-              <Input type="number" min={1} max={50} value={cfg.maxConcurrentRuns}
-                onChange={(e) => set("maxConcurrentRuns", Number(e.target.value))} />
-            </Field>
-            <Field label="探活分钟（0=关闭）">
-              <Input type="number" min={0} max={120} value={cfg.runIdleTimeoutMinutes}
-                onChange={(e) => set("runIdleTimeoutMinutes", Number(e.target.value))} />
-            </Field>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <Label>回复风格</Label>
+              {currentReplyStyle === "custom" && <Badge variant="secondary">自定义</Badge>}
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {cfg.replyStylePresets.map((preset) => {
+                const active = currentReplyStyle === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setCfg({ ...cfg, ...preset.preferences })}
+                    className={`rounded-md border p-3 text-left transition-colors ${
+                      active
+                        ? "border-primary bg-primary/5"
+                        : "border-border hover:bg-muted/50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium">{preset.name}</span>
+                      {preset.id === "concise_card" && (
+                        <Badge variant="outline" className="text-[11px]">推荐默认</Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">{preset.shortDesc}</p>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <ToggleRow label="群里需要 @ bot（全局默认）"
             hint="关闭后群里任何消息都会触发（需 im:message.group_msg 权限）。可在下方「允许响应的群」为单个群单独设置，优先级高于此项。"
@@ -180,6 +201,37 @@ export function ConfigView({ profile }: { profile: string }) {
           <ToggleRow label="群聊默认话题内回复"
             hint="开启后，普通群回复会自动挂到触发消息下开话题；关闭后普通群恢复平铺回复（话题群已有话题不受影响，私聊始终平铺）。"
             checked={cfg.replyInThreadInGroup} onChange={(v) => set("replyInThreadInGroup", v)} />
+          <details className="rounded-md border p-3">
+            <summary className="cursor-pointer select-none text-sm font-medium">
+              高级显示与运行微调{currentReplyStyle === "custom" ? "（当前：自定义）" : ""}
+            </summary>
+            <div className="mt-4 space-y-4">
+              <Field label="消息回复方式">
+                <SelectRow value={cfg.messageReply} onChange={(v) => set("messageReply", v as ConfigData["messageReply"])}
+                  options={[["text", "纯文本"], ["markdown", "流式 Markdown 卡片"], ["card", "CardKit 2.0 卡片"]]} />
+              </Field>
+              <ToggleRow label="工具调用显示" hint="显示 bot 执行的命令与文件读写过程" checked={cfg.showToolCalls}
+                onChange={(v) => set("showToolCalls", v)} />
+              <Field label="COT 过程消息">
+                <SelectRow value={cfg.cotMessages} onChange={(v) => set("cotMessages", v as ConfigData["cotMessages"])}
+                  options={[["off", "关闭"], ["brief", "简略"], ["detailed", "详细"]]} />
+              </Field>
+              <Field label="运行中收到新消息">
+                <SelectRow value={cfg.busyMessageMode} onChange={(v) => set("busyMessageMode", v as ConfigData["busyMessageMode"])}
+                  options={[["queue", "排队等待"], ["steer", "实时插话（steer）"]]} />
+              </Field>
+              <div className="grid grid-cols-2 gap-4">
+                <Field label="并发上限（1-50）">
+                  <Input type="number" min={1} max={50} value={cfg.maxConcurrentRuns}
+                    onChange={(e) => set("maxConcurrentRuns", Number(e.target.value))} />
+                </Field>
+                <Field label="探活分钟（0=关闭）">
+                  <Input type="number" min={0} max={120} value={cfg.runIdleTimeoutMinutes}
+                    onChange={(e) => set("runIdleTimeoutMinutes", Number(e.target.value))} />
+                </Field>
+              </div>
+            </div>
+          </details>
         </CardContent>
       </Card>
 

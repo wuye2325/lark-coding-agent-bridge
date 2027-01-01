@@ -31,6 +31,15 @@ describe('writeNewProfile (new-profile is additive)', () => {
     const first = await writeNewProfile({ ...base, appId: 'cli_a' }, root);
     expect(first.profile).toBe('claude');
 
+    const createdRoot = (await loadRootConfig(join(root, 'config.json')))!;
+    expect(createdRoot.profiles.claude?.preferences).toMatchObject({
+      messageReply: 'card',
+      messageReplyMigrated: true,
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
+
     // Same name → refuse (do NOT clobber the existing profile).
     await expect(writeNewProfile({ ...base, appId: 'cli_b' }, root)).rejects.toThrow(/已存在/);
 

@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { AgentPreflightError } from '../agent/preflight';
 import { resolveAntigravityBinary } from '../agent/antigravity/binary';
 import { createDefaultProfileConfig, type AgentKind, type ProfileConfig } from '../config/profile-schema';
-import type { AppConfig } from '../config/schema';
+import { NEW_PROFILE_DEFAULT_REPLY_PREFERENCES } from '../config/reply-style-presets';
+import type { AppConfig, AppPreferences } from '../config/schema';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { resolveExecutablePath } from './agent-detection';
 
@@ -35,10 +36,16 @@ export async function createBootstrapProfileConfig(
     input.agentKind === 'antigravity'
       ? await createBootstrapAntigravityConfig(input.antigravityBinaryPath)
       : undefined;
+  const definedPreferences = Object.fromEntries(
+    Object.entries(input.preferences ?? {}).filter(([, value]) => value !== undefined),
+  ) as Partial<AppPreferences>;
   const profile = createDefaultProfileConfig({
     agentKind: input.agentKind,
     accounts: input.accounts,
-    preferences: input.preferences,
+    preferences: {
+      ...NEW_PROFILE_DEFAULT_REPLY_PREFERENCES,
+      ...definedPreferences,
+    },
     secrets: input.secrets,
     ...(codex ? { codex } : {}),
     ...(antigravity ? { antigravity } : {}),

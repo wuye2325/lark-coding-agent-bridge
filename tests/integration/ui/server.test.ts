@@ -132,6 +132,55 @@ describe('ui server (supervisor-backed)', () => {
     expect(config.mode).toBe('personal');
     expect(config.replyInThreadInGroup).toBe(true);
     expect(config.live).toBe(true);
+    expect(config.replyStyle).toBe('custom');
+    expect(config.busyMessageMode).toBe('queue');
+    expect(config.replyStylePresets.map((p: { id: string }) => p.id)).toEqual([
+      'concise_card',
+      'transparent_process',
+      'cot_bubble',
+      'plain_text',
+    ]);
+  });
+
+  it('applies replyStyle presets, fine-grained overrides, and explicit field precedence via /api/config', async () => {
+    const presetView = await json(
+      await post('/api/config', handle.token, { replyStyle: 'concise_card' }),
+    );
+    expect(presetView).toMatchObject({
+      replyStyle: 'concise_card',
+      messageReply: 'card',
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
+
+    const overrideView = await json(
+      await post('/api/config', handle.token, {
+        replyStyle: 'plain_text',
+        busyMessageMode: 'steer',
+      }),
+    );
+    expect(overrideView).toMatchObject({
+      replyStyle: 'custom',
+      messageReply: 'text',
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
+
+    const customView = await json(
+      await post('/api/config', handle.token, {
+        messageReply: 'markdown',
+        busyMessageMode: 'queue',
+      }),
+    );
+    expect(customView).toMatchObject({
+      replyStyle: 'custom',
+      messageReply: 'markdown',
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'queue',
+    });
   });
 
   it('applies a config change live to an online profile and persists it', async () => {

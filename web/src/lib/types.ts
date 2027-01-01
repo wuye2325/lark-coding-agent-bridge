@@ -3,6 +3,26 @@ export type ProfileMode = "personal" | "team";
 export type LarkCliIdentity = "bot-only" | "user-default";
 export type MessageReply = "card" | "markdown" | "text";
 export type CotMessages = "off" | "brief" | "detailed";
+export type BusyMessageMode = "queue" | "steer";
+export type ReplyStylePresetId =
+  | "concise_card"
+  | "transparent_process"
+  | "cot_bubble"
+  | "plain_text";
+export type ReplyStyleSelection = ReplyStylePresetId | "custom";
+
+export interface ReplyStylePreset {
+  id: ReplyStylePresetId;
+  name: string;
+  optionLabel: string;
+  shortDesc: string;
+  preferences: {
+    messageReply: MessageReply;
+    showToolCalls: boolean;
+    cotMessages: CotMessages;
+    busyMessageMode: BusyMessageMode;
+  };
+}
 
 export interface Status {
   hosted: boolean;
@@ -50,6 +70,9 @@ export interface ConfigView {
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
   replyInThreadInGroup: boolean;
+  busyMessageMode: BusyMessageMode;
+  replyStyle: ReplyStyleSelection;
+  replyStylePresets: ReplyStylePreset[];
   larkCliIdentity: LarkCliIdentity;
   meeting: MeetingConfig;
   access: {

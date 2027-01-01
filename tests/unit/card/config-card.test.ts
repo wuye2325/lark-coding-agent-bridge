@@ -110,76 +110,174 @@ describe('configFormCard replyInThreadInGroup picker', () => {
   });
 });
 
-describe('configFormCard busyMessageMode picker', () => {
-  it('defaults to queue and reflects steer when enabled', () => {
-    const defaultForm = JSON.stringify(configFormCard(base));
-    expect(defaultForm).toContain('"name":"busy_message_mode","initial_option":"queue"');
-
-    const steerForm = JSON.stringify(configFormCard({ ...base, busyMessageMode: 'steer' }));
-    expect(steerForm).toContain('"name":"busy_message_mode","initial_option":"steer"');
-
-    expect(JSON.stringify(configSavedCard(base))).toContain('**运行中收到新消息**:`排队等待`');
-    expect(JSON.stringify(configSavedCard({ ...base, busyMessageMode: 'steer' }))).toContain(
-      '**运行中收到新消息**:`实时插话（steer）`',
+describe('configFormCard reply_style preset picker', () => {
+  it('replaces legacy reply dropdowns with 4-way reply_style preset picker and hides custom when matched', () => {
+    const conciseForm = JSON.stringify(
+      configFormCard({
+        ...base,
+        messageReply: 'card',
+        showToolCalls: false,
+        cotMessages: 'off',
+        busyMessageMode: 'steer',
+      }),
     );
+    expect(conciseForm).toContain('"name":"reply_style","initial_option":"concise_card"');
+    for (const preset of ['concise_card', 'transparent_process', 'cot_bubble', 'plain_text']) {
+      expect(conciseForm).toContain(`"value":"${preset}"`);
+    }
+    expect(conciseForm).not.toContain('"value":"custom"');
+    for (const legacyField of [
+      'message_reply',
+      'show_tool_calls',
+      'cot_messages',
+      'busy_message_mode',
+    ]) {
+      expect(conciseForm).not.toContain(`"name":"${legacyField}"`);
+    }
 
-    const codexForm = JSON.stringify(configFormCard({ ...base, agentKind: 'codex' }));
-    expect(codexForm).toContain('排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮');
-    expect(codexForm).not.toContain('当前仅 Claude 支持实时插话');
+    const transparentForm = JSON.stringify(
+      configFormCard({
+        ...base,
+        messageReply: 'card',
+        showToolCalls: true,
+        cotMessages: 'off',
+        busyMessageMode: 'steer',
+      }),
+    );
+    expect(transparentForm).toContain('"name":"reply_style","initial_option":"transparent_process"');
+
+    const cotForm = JSON.stringify(
+      configFormCard({
+        ...base,
+        messageReply: 'card',
+        showToolCalls: false,
+        cotMessages: 'brief',
+        busyMessageMode: 'steer',
+      }),
+    );
+    expect(cotForm).toContain('"name":"reply_style","initial_option":"cot_bubble"');
+
+    const textForm = JSON.stringify(
+      configFormCard({
+        ...base,
+        messageReply: 'text',
+        showToolCalls: false,
+        cotMessages: 'off',
+        busyMessageMode: 'queue',
+      }),
+    );
+    expect(textForm).toContain('"name":"reply_style","initial_option":"plain_text"');
   });
-});
 
-describe('configFormCard messageReply picker', () => {
-  it('shows all three reply modes (text, markdown, card) and preserves initial_option for markdown and card', () => {
-    const markdownForm = JSON.stringify(configFormCard(base));
-    expect(markdownForm).toContain('"value":"text"');
-    expect(markdownForm).toContain('纯文本');
-    expect(markdownForm).toContain('"value":"markdown"');
-    expect(markdownForm).toContain('流式 Markdown 卡片(默认)');
-    expect(markdownForm).toContain('"value":"card"');
-    expect(markdownForm).toContain('CardKit 2.0 卡片');
-    expect(markdownForm).toContain('"name":"message_reply","initial_option":"markdown"');
+  it('shows custom option and current underlying summary when config does not match any preset', () => {
+    const customForm = JSON.stringify(
+      configFormCard({
+        ...base,
+        messageReply: 'markdown',
+        showToolCalls: true,
+        cotMessages: 'detailed',
+        busyMessageMode: 'queue',
+      }),
+    );
+    expect(customForm).toContain('"name":"reply_style","initial_option":"custom"');
+    expect(customForm).toContain('自定义（保留当前底层设置）');
+    expect(customForm).toContain('流式 Markdown 卡片 / 显示工具 / 思考详细 / 排队等待');
 
-    const cardForm = JSON.stringify(configFormCard({ ...base, messageReply: 'card' }));
-    expect(cardForm).toContain('"name":"message_reply","initial_option":"card"');
+    const savedCustom = JSON.stringify(
+      configSavedCard({
+        ...base,
+        messageReply: 'markdown',
+        showToolCalls: true,
+        cotMessages: 'detailed',
+        busyMessageMode: 'queue',
+      }),
+    );
+    expect(savedCustom).toContain('**回复风格**:`自定义`');
+    expect(savedCustom).toContain('**工具调用显示**:`显示`');
 
-    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'text' }))).toContain('**消息回复方式**:纯文本');
-    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'markdown' }))).toContain('**消息回复方式**:流式 Markdown 卡片');
-    expect(JSON.stringify(configSavedCard({ ...base, messageReply: 'card' }))).toContain('**消息回复方式**:CardKit 2.0 卡片');
+    const savedConcise = JSON.stringify(
+      configSavedCard({
+        ...base,
+        messageReply: 'card',
+        showToolCalls: false,
+        cotMessages: 'off',
+        busyMessageMode: 'steer',
+      }),
+    );
+    expect(savedConcise).toContain('**回复风格**:`简洁卡片`');
+    expect(savedConcise).toContain('**消息回复方式**:CardKit 2.0 卡片');
+    expect(savedConcise).toContain('**工具调用显示**:`隐藏`');
+    expect(savedConcise).toContain('**运行中收到新消息**:`实时插话（steer）`');
   });
 });
 
 describe('configFormCard CardKit 2.0 layout and status cards', () => {
-  it('renders 2.0 header, bisect rows, grey-50 access panel, and primary_filled submit button', () => {
-    const card = configFormCard(base) as Record<string, unknown>;
+  it('renders 2.0 header, collapsed advanced/access panels without nested column_set, and primary_filled submit button', () => {
+    const card = configFormCard(base) as {
+      schema?: string;
+      header?: unknown;
+      body?: { elements?: Array<{ tag?: string; elements?: Array<Record<string, unknown>> }> };
+    };
     expect(card.schema).toBe('2.0');
     expect(card.header).toMatchObject({
       template: 'blue',
       icon: { tag: 'standard_icon', token: 'setting_outlined', color: 'blue' },
     });
     expect(card.body).toMatchObject({ vertical_spacing: '12px' });
+
+    const form = card.body?.elements?.find((el) => el.tag === 'form');
+    const formElements = form?.elements ?? [];
+    const panels = formElements.filter((el) => el.tag === 'collapsible_panel') as Array<{
+      expanded?: boolean;
+      header?: { title?: { content?: string } };
+      elements?: Array<Record<string, unknown>>;
+    }>;
+    const advancedPanel = panels.find((p) => p.header?.title?.content?.includes('高级设置'));
+    const accessPanel = panels.find((p) => p.header?.title?.content?.includes('访问控制'));
+    expect(advancedPanel).toBeDefined();
+    expect(advancedPanel?.expanded).toBe(false);
+    expect(accessPanel).toBeDefined();
+    expect(accessPanel?.expanded).toBe(false);
+
+    const advancedJson = JSON.stringify(advancedPanel);
+    expect(advancedJson).not.toContain('"tag":"column_set"');
+    for (const advField of [
+      'lark_cli_identity',
+      'terminal_actions',
+      'max_concurrent_runs',
+      'run_idle_timeout_minutes',
+    ]) {
+      expect(advancedJson).toContain(`"name":"${advField}"`);
+    }
+
+    const topLevelJson = JSON.stringify(
+      formElements.filter((el) => el.tag !== 'collapsible_panel'),
+    );
+    for (const primaryField of [
+      'deploy_mode',
+      'reply_style',
+      'model',
+      'reasoning_effort',
+      'require_mention_in_group',
+      'reply_in_thread_in_group',
+    ]) {
+      expect(topLevelJson).toContain(`"name":"${primaryField}"`);
+    }
+    for (const advField of [
+      'lark_cli_identity',
+      'terminal_actions',
+      'max_concurrent_runs',
+      'run_idle_timeout_minutes',
+    ]) {
+      expect(topLevelJson).not.toContain(`"name":"${advField}"`);
+    }
+
     const json = JSON.stringify(card);
     expect(json).toContain('"flex_mode":"bisect"');
     expect(json).toContain('"background_color":"grey-50"');
     expect(json).toContain('"icon_position":"right"');
     expect(json).toContain('"type":"primary_filled"');
     expect(json).toContain('"token":"check_outlined"');
-    for (const field of [
-      'deploy_mode',
-      'lark_cli_identity',
-      'model',
-      'message_reply',
-      'cot_messages',
-      'show_tool_calls',
-      'terminal_actions',
-      'max_concurrent_runs',
-      'run_idle_timeout_minutes',
-      'require_mention_in_group',
-      'reply_in_thread_in_group',
-      'busy_message_mode',
-    ]) {
-      expect(json).toContain(`"name":"${field}"`);
-    }
   });
 
   it('renders 2.0 headers on saved, cancelled, failed, and scope grant cards', () => {

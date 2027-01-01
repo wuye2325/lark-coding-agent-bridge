@@ -129,6 +129,37 @@ describe('first-run profile bootstrap', () => {
     });
   });
 
+  it('defaults new profiles to concise_card reply preferences and honors explicit overrides', async () => {
+    const defaultProfile = await createBootstrapProfileConfig({
+      agentKind: 'claude',
+      accounts: { app: { id: 'cli_claude', secret: '${APP_SECRET}', tenant: 'feishu' } },
+    });
+    expect(defaultProfile.preferences).toMatchObject({
+      messageReply: 'card',
+      messageReplyMigrated: true,
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
+
+    const overridden = await createBootstrapProfileConfig({
+      agentKind: 'claude',
+      accounts: { app: { id: 'cli_claude', secret: '${APP_SECRET}', tenant: 'feishu' } },
+      preferences: {
+        messageReply: 'text',
+        showToolCalls: undefined,
+        busyMessageMode: undefined,
+      },
+    });
+    expect(overridden.preferences).toMatchObject({
+      messageReply: 'text',
+      messageReplyMigrated: true,
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
+  });
+
   it('detects available agents from PATH without inventing missing tools', async () => {
     const root = await makeRoot();
     const codex = await writeVersionExecutable(root, 'codex', 'codex 1.2.3');

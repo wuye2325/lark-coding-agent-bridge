@@ -25,6 +25,14 @@ import {
   type MutableProfileState,
 } from '../config/config-ops';
 import {
+  REPLY_STYLE_PRESETS,
+  isReplyStylePresetId,
+  replyStylePresetPreferences,
+  resolveReplyStylePreset,
+  type ReplyStylePreset,
+  type ReplyStyleSelection,
+} from '../config/reply-style-presets';
+import {
   getBusyMessageMode,
   getCotMessages,
   getMaxConcurrentRuns,
@@ -75,6 +83,8 @@ export interface ConfigView {
   requireMentionInGroup: boolean;
   replyInThreadInGroup: boolean;
   busyMessageMode: BusyMessageMode;
+  replyStyle: ReplyStyleSelection;
+  replyStylePresets: readonly ReplyStylePreset[];
   larkCliIdentity: LarkCliIdentityPreset;
   meeting: MeetingConfig;
   access: {
@@ -95,6 +105,10 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
   const models = resolveAvailableModels(agentKind, catalogOptions);
   const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
   const ms = getRunIdleTimeoutMs(state.cfg);
+  const messageReply = getMessageReplyMode(state.cfg);
+  const showToolCalls = getShowToolCalls(state.cfg);
+  const cotMessages = getCotMessages(state.cfg);
+  const busyMessageMode = getBusyMessageMode(state.cfg);
   return {
     profile: state.profile,
     agentKind,
@@ -107,14 +121,21 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
       reasoningEfforts,
     ),
     reasoningEfforts,
-    messageReply: getMessageReplyMode(state.cfg),
-    showToolCalls: getShowToolCalls(state.cfg),
-    cotMessages: getCotMessages(state.cfg),
+    messageReply,
+    showToolCalls,
+    cotMessages,
     maxConcurrentRuns: getMaxConcurrentRuns(state.cfg),
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(state.cfg),
     replyInThreadInGroup: getReplyInThreadInGroup(state.cfg),
-    busyMessageMode: getBusyMessageMode(state.cfg),
+    busyMessageMode,
+    replyStyle: resolveReplyStylePreset({
+      messageReply,
+      showToolCalls,
+      cotMessages,
+      busyMessageMode,
+    }),
+    replyStylePresets: REPLY_STYLE_PRESETS,
     larkCliIdentity: state.profileConfig.larkCli.identityPreset,
     meeting: state.profileConfig.meeting,
     access: {
@@ -254,16 +275,22 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
   const reasoningEffort =
     reasoningEffortSelection === DEFAULT_MODEL ? undefined : reasoningEffortSelection;
 
+  const presetBase =
+    typeof fv.replyStyle === 'string' && isReplyStylePresetId(fv.replyStyle)
+      ? replyStylePresetPreferences(fv.replyStyle)
+      : undefined;
   const messageReply: MessageReplyMode =
     fv.messageReply === 'markdown' || fv.messageReply === 'text' || fv.messageReply === 'card'
       ? fv.messageReply
-      : getMessageReplyMode(state.cfg);
+      : (presetBase?.messageReply ?? getMessageReplyMode(state.cfg));
   const showToolCalls =
-    typeof fv.showToolCalls === 'boolean' ? fv.showToolCalls : getShowToolCalls(state.cfg);
+    typeof fv.showToolCalls === 'boolean'
+      ? fv.showToolCalls
+      : (presetBase?.showToolCalls ?? getShowToolCalls(state.cfg));
   const cotMessages: CotMessagesMode =
     fv.cotMessages === 'brief' || fv.cotMessages === 'detailed' || fv.cotMessages === 'off'
       ? fv.cotMessages
-      : getCotMessages(state.cfg);
+      : (presetBase?.cotMessages ?? getCotMessages(state.cfg));
   const maxConcurrentRuns =
     fv.maxConcurrentRuns === undefined
       ? getMaxConcurrentRuns(state.cfg)
@@ -291,7 +318,7 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
   const busyMessageMode: BusyMessageMode =
     fv.busyMessageMode === 'steer' || fv.busyMessageMode === 'queue'
       ? fv.busyMessageMode
-      : getBusyMessageMode(state.cfg);
+      : (presetBase?.busyMessageMode ?? getBusyMessageMode(state.cfg));
 
   const meeting = parseMeetingBody(fv.meeting, state.profileConfig.meeting);
 

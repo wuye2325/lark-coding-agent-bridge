@@ -104,28 +104,118 @@ describe('profile-aware account and config commands', () => {
     await vi.waitFor(() => expect(getReplyInThreadInGroup(h.controls.cfg)).toBe(true));
   });
 
-  it('/config exposes busy_message_mode defaulting to queue and applies steer/queue live', async () => {
+  it('/config exposes 4 reply_style presets and applies all 4 underlying fields together', async () => {
     vi.useFakeTimers();
-    const h = await createHarness();
+    const h = await createHarness({
+      preferences: {
+        messageReply: 'card',
+        messageReplyMigrated: true,
+        showToolCalls: false,
+        cotMessages: 'off',
+        busyMessageMode: 'steer',
+      },
+    });
 
     await h.command('/config');
     const form = JSON.stringify(h.channel.sent.at(-1)?.content);
-    expect(form).toContain('运行中收到新消息');
-    expect(form).toContain('"name":"busy_message_mode","initial_option":"queue"');
+    expect(form).toContain('"name":"reply_style","initial_option":"concise_card"');
+    expect(form).toContain('高级设置');
+    expect(form).not.toContain('"name":"busy_message_mode"');
+    expect(form).not.toContain('"name":"message_reply"');
+    expect(form).not.toContain('"name":"show_tool_calls"');
+    expect(form).not.toContain('"name":"cot_messages"');
+
+    const expected: Array<
+      [string, { messageReply: string; showToolCalls: boolean; cotMessages: string; busyMessageMode: string }]
+    > = [
+      ['transparent_process', { messageReply: 'card', showToolCalls: true, cotMessages: 'off', busyMessageMode: 'steer' }],
+      ['cot_bubble', { messageReply: 'card', showToolCalls: false, cotMessages: 'brief', busyMessageMode: 'steer' }],
+      ['plain_text', { messageReply: 'text', showToolCalls: false, cotMessages: 'off', busyMessageMode: 'queue' }],
+      ['concise_card', { messageReply: 'card', showToolCalls: false, cotMessages: 'off', busyMessageMode: 'steer' }],
+    ];
+    for (const [preset, prefs] of expected) {
+      await h.command('/config submit', { reply_style: preset });
+      const root = await waitForRoot(h.rootDir, (candidate) => {
+        const p = candidate.profiles.claude?.preferences;
+        return (
+          p?.messageReply === prefs.messageReply &&
+          p?.showToolCalls === prefs.showToolCalls &&
+          p?.cotMessages === prefs.cotMessages &&
+          p?.busyMessageMode === prefs.busyMessageMode
+        );
+      });
+      expect(root.profiles.claude?.preferences).toMatchObject({
+        ...prefs,
+        messageReplyMigrated: true,
+      });
+      await vi.waitFor(() => {
+        expect(h.controls.cfg.preferences).toMatchObject(prefs);
+      });
+    }
+  });
+
+  it('preserves all 4 custom reply fields when reply_style=custom and omitted advanced fields are submitted', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({
+      preferences: {
+        messageReply: 'markdown',
+        messageReplyMigrated: true,
+        showToolCalls: true,
+        cotMessages: 'detailed',
+        busyMessageMode: 'queue',
+        maxConcurrentRuns: 9,
+        runIdleTimeoutMinutes: 25,
+        terminalActions: 'off',
+      },
+    });
+
+    await h.command('/config');
+    const form = JSON.stringify(h.channel.sent.at(-1)?.content);
+    expect(form).toContain('"name":"reply_style","initial_option":"custom"');
+
+    await h.command('/config submit', {
+      reply_style: 'custom',
+      model: 'claude-opus-4-8',
+    });
+    const root = await waitForRoot(h.rootDir, (candidate) =>
+      candidate.profiles.claude?.preferences.model === 'claude-opus-4-8',
+    );
+    expect(root.profiles.claude?.preferences).toMatchObject({
+      model: 'claude-opus-4-8',
+      messageReply: 'markdown',
+      messageReplyMigrated: true,
+      showToolCalls: true,
+      cotMessages: 'detailed',
+      busyMessageMode: 'queue',
+      maxConcurrentRuns: 9,
+      runIdleTimeoutMinutes: 25,
+      terminalActions: 'off',
+    });
+  });
+
+  it('keeps backward compatibility for legacy submit payloads without reply_style and preserves showToolCalls when omitted', async () => {
+    vi.useFakeTimers();
+    const h = await createHarness({
+      preferences: {
+        messageReply: 'card',
+        messageReplyMigrated: true,
+        showToolCalls: false,
+        cotMessages: 'off',
+        busyMessageMode: 'queue',
+      },
+    });
 
     await h.command('/config submit', { busy_message_mode: 'steer' });
-    const steerRoot = await waitForRoot(h.rootDir, (candidate) =>
+    const root = await waitForRoot(h.rootDir, (candidate) =>
       candidate.profiles.claude?.preferences.busyMessageMode === 'steer',
     );
-    expect(steerRoot.profiles.claude?.preferences.busyMessageMode).toBe('steer');
+    expect(root.profiles.claude?.preferences).toMatchObject({
+      messageReply: 'card',
+      showToolCalls: false,
+      cotMessages: 'off',
+      busyMessageMode: 'steer',
+    });
     await vi.waitFor(() => expect(h.controls.cfg.preferences?.busyMessageMode).toBe('steer'));
-
-    await h.command('/config submit', { busy_message_mode: 'queue' });
-    const queueRoot = await waitForRoot(h.rootDir, (candidate) =>
-      candidate.profiles.claude?.preferences.busyMessageMode === 'queue',
-    );
-    expect(queueRoot.profiles.claude?.preferences.busyMessageMode).toBe('queue');
-    await vi.waitFor(() => expect(h.controls.cfg.preferences?.busyMessageMode).toBe('queue'));
   });
 
   it('saves /config submit into the active v2 profile without flattening root config', async () => {

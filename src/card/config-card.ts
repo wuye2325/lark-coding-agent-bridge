@@ -7,6 +7,13 @@ import {
 } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
+import {
+  REPLY_STYLE_PRESETS,
+  formatCustomReplyStyleSummary,
+  replyStyleDisplayLabel,
+  resolveReplyStylePreset,
+  type ReplyStylePreferences,
+} from '../config/reply-style-presets';
 import type { BusyMessageMode, CotMessagesMode, MessageReplyMode } from '../config/schema';
 import {
   calloutBox,
@@ -81,9 +88,20 @@ function chatList(chatIds: string[], knownChats: KnownChat[]): string {
     .join('\n');
 }
 
+function replyStylePrefsFromOpts(opts: ConfigFormOpts): ReplyStylePreferences {
+  return {
+    messageReply: opts.messageReply,
+    showToolCalls: opts.showToolCalls,
+    cotMessages: opts.cotMessages,
+    busyMessageMode: opts.busyMessageMode === 'steer' ? 'steer' : 'queue',
+  };
+}
+
 /** Form card for `/config`. */
 export function configFormCard(opts: ConfigFormOpts): object {
   const teamMode = opts.mode === 'team';
+  const replyStylePrefs = replyStylePrefsFromOpts(opts);
+  const replyStyle = resolveReplyStylePreset(replyStylePrefs);
   const teamOverrideNote =
     '\n\n_⚠️ 团队版已开启：本项被覆盖 —— 身份强制为「只允许应用身份」、访问控制不生效。切回个人版后恢复。_';
   const accessElements: object[] = [
@@ -208,59 +226,33 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
-  const messageReplyField = [
-    {
-      tag: 'markdown',
-      content:
-        '**消息回复方式**\n' +
-        '_纯文本:跑完发普通富文本；流式 Markdown:打字机流式卡不撤回；CardKit 2.0:单卡原地更新至结果态_',
-    },
-    {
-      tag: 'select_static',
-      name: 'message_reply',
-      initial_option: opts.messageReply,
-      options: [
-        { text: { tag: 'plain_text', content: '纯文本' }, value: 'text' },
-        { text: { tag: 'plain_text', content: '流式 Markdown 卡片(默认)' }, value: 'markdown' },
-        { text: { tag: 'plain_text', content: 'CardKit 2.0 卡片' }, value: 'card' },
-      ],
-    },
+  const replyStyleOptions = [
+    ...REPLY_STYLE_PRESETS.map((preset) => ({
+      text: { tag: 'plain_text', content: preset.optionLabel },
+      value: preset.id,
+    })),
+    ...(replyStyle === 'custom'
+      ? [{ text: { tag: 'plain_text', content: '自定义（保留当前底层设置）' }, value: 'custom' }]
+      : []),
   ];
-
-  const cotMessagesField = [
+  const replyStyleDescLines = REPLY_STYLE_PRESETS.map(
+    (preset) => `_${preset.name}：${preset.shortDesc}_`,
+  ).join('\n');
+  const replyStyleField = [
     {
       tag: 'markdown',
       content:
-        '**COT 过程消息**\n' +
-        '_关闭:仅最终回复；简略:过程+工具摘要；详细:含参数输出_',
+        '**回复风格**\n' +
+        replyStyleDescLines +
+        (replyStyle === 'custom'
+          ? `\n_当前为自定义组合：${formatCustomReplyStyleSummary(replyStylePrefs)}；不改此项则保留原底层设置_`
+          : ''),
     },
     {
       tag: 'select_static',
-      name: 'cot_messages',
-      initial_option: opts.cotMessages,
-      options: [
-        { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
-        { text: { tag: 'plain_text', content: '简略' }, value: 'brief' },
-        { text: { tag: 'plain_text', content: '详细' }, value: 'detailed' },
-      ],
-    },
-  ];
-
-  const showToolCallsField = [
-    {
-      tag: 'markdown',
-      content:
-        '**工具调用显示**\n' +
-        '_控制普通回复里的工具块，不影响单独的 COT 过程消息_',
-    },
-    {
-      tag: 'select_static',
-      name: 'show_tool_calls',
-      initial_option: opts.showToolCalls ? 'show' : 'hide',
-      options: [
-        { text: { tag: 'plain_text', content: '显示(默认)' }, value: 'show' },
-        { text: { tag: 'plain_text', content: '隐藏' }, value: 'hide' },
-      ],
+      name: 'reply_style',
+      initial_option: replyStyle,
+      options: replyStyleOptions,
     },
   ];
 
@@ -350,21 +342,20 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
-  const busyMessageModeField = [
+  const advancedElements: object[] = [
+    ...larkCliIdentityField,
+    HR,
+    ...terminalActionsField,
+    HR,
+    ...maxConcurrentField,
+    HR,
+    ...idleTimeoutField,
+    HR,
     {
       tag: 'markdown',
-      content:
-        '**运行中收到新消息**\n' +
-        '_排队等待(默认):等本轮结束再处理；实时插话:直接并入当前轮_',
-    },
-    {
-      tag: 'select_static',
-      name: 'busy_message_mode',
-      initial_option: opts.busyMessageMode === 'steer' ? 'steer' : 'queue',
-      options: [
-        { text: { tag: 'plain_text', content: '排队等待(默认)' }, value: 'queue' },
-        { text: { tag: 'plain_text', content: '实时插话（steer）' }, value: 'steer' },
-      ],
+      content: opts.consoleUrl
+        ? '_如需单独微调流式 Markdown、详细思考或插话模式，请打开上方控制台链接调整。_'
+        : '_如需单独微调流式 Markdown、详细思考或插话模式，请运行 `lark-channel-bridge ui` 调整。_',
     },
   ];
 
@@ -404,17 +395,15 @@ export function configFormCard(opts: ConfigFormOpts): object {
         tag: 'form',
         name: 'config_form',
         elements: [
-          bisectRow(deployModeField, larkCliIdentityField),
+          ...deployModeField,
+          HR,
+          ...replyStyleField,
           HR,
           bisectRow(modelField, reasoningEffortField),
           HR,
-          bisectRow(messageReplyField, cotMessagesField),
-          bisectRow(showToolCallsField, terminalActionsField),
-          HR,
-          bisectRow(maxConcurrentField, idleTimeoutField),
           bisectRow(requireMentionField, replyInThreadField),
-          ...busyMessageModeField,
           HR,
+          collapsedAccessPanel('**高级设置**（点击展开）', advancedElements),
           collapsedAccessPanel('**访问控制**（点击展开）', accessElements),
           formActionRow('config.submit', 'config.cancel'),
         ],
@@ -424,6 +413,8 @@ export function configFormCard(opts: ConfigFormOpts): object {
 }
 
 export function configSavedCard(opts: ConfigFormOpts): object {
+  const replyStylePrefs = replyStylePrefsFromOpts(opts);
+  const replyStyle = resolveReplyStylePreset(replyStylePrefs);
   const replyLabel =
     opts.messageReply === 'card'
       ? 'CardKit 2.0 卡片'
@@ -449,8 +440,9 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
           `**模型**:\`${modelLabel(opts.agentKind, opts.model, opts.models)}\`\n` +
           effortLine +
+          `**回复风格**:\`${replyStyleDisplayLabel(replyStyle)}\`\n` +
           `**消息回复方式**:${replyLabel}\n` +
-          `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
+          `**工具调用显示**:\`${opts.showToolCalls ? '显示' : '隐藏'}\`\n` +
           `**卡片后续动作**:\`${(opts.terminalActionsMode ?? 'auto') === 'auto' ? '自动' : '关闭'}\`\n` +
           `**COT 过程消息**:\`${cotLabel}\`\n` +
           `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
