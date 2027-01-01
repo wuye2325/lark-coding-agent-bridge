@@ -232,6 +232,8 @@ callback.command('create')
   .requiredOption('--schema <file>', '回调数据的 JSON schema 文件')
   .option('--action <name>', '只支持 agent_callback')
   .option('--ttl-seconds <seconds>', '有效期，默认 3600 秒，最大 86400 秒')
+  .option('--receipt-title <text>', '可选：点选后原地回执卡片标题（最多 60 字）')
+  .option('--receipt-body <text>', '可选：点选后原地回执卡片原题正文（最多 1000 字）')
   .action(runCallbackCreate);
 
 callback.command('bind')

@@ -1160,6 +1160,107 @@ describe('signed card callback dispatch', () => {
     expect(activeRun.stopped).toBe(false);
     expect(h.pending.cancel('oc_group')).toHaveLength(0);
   });
+
+  it('带 receipt 的回调消费后原地更新为无按钮绿头回执卡，无 receipt 时不更新，updateCard 失败不阻塞入队', async () => {
+    const h = await createHarness();
+    const token = await h.registry.beginRun({
+      runId: 'run-receipt', scope: 'oc_group', chatId: 'oc_group',
+      operatorOpenId: 'ou_operator', policyFingerprint: 'fp-1', agentId: 'claude', agentSessionId: 'callback-session',
+    });
+    const schema = { type: 'object', properties: { choice: { type: 'string', enum: ['a', 'b'] } }, required: ['choice'] };
+    const withReceipt = await h.registry.register(token, {
+      schema,
+      receipt: { title: '审批确认', body: '是否继续？' },
+    });
+    const withoutReceipt = await h.registry.register(token, { schema });
+    const failingUpdate = await h.registry.register(token, {
+      schema,
+      receipt: { title: '审批确认', body: '会过期' },
+    });
+    await h.registry.bind(token, withReceipt.id, 'om_card');
+    await h.registry.bind(token, withoutReceipt.id, 'om_card');
+    await h.registry.bind(token, failingUpdate.id, 'om_card_expired');
+    await h.registry.endRun(token);
+
+    expect(await h.dispatch({ __bridge_cb: true, callback_id: withoutReceipt.id, choice: 'b' })).toEqual({
+      toast: { type: 'success', content: '已提交，正在处理' },
+    });
+    expect(h.channel.cardUpdates).toHaveLength(0);
+
+    expect(await h.dispatch({ __bridge_cb: true, callback_id: withReceipt.id, choice: 'a' })).toEqual({
+      toast: { type: 'success', content: '已提交，正在处理' },
+    });
+    expect(h.channel.cardUpdates).toHaveLength(1);
+    const updated = h.channel.cardUpdates[0]!;
+    expect(updated.messageId).toBe('om_card');
+    const updatedJson = JSON.stringify(updated.card);
+    expect(updatedJson).toContain('"template":"green"');
+    expect(updatedJson).toContain('审批确认');
+    expect(updatedJson).toContain('已处理');
+    expect(updatedJson).toContain('是否继续？');
+    expect(updatedJson).toContain('✅ **已选择**：a');
+    expect(updatedJson).not.toContain('"tag":"button"');
+
+    const origUpdate = h.channel.updateCard;
+    h.channel.updateCard = async () => {
+      throw Object.assign(new Error('Message has expired when updating message'), { code: 230031 });
+    };
+    try {
+      expect(
+        await h.dispatch(
+          { __bridge_cb: true, callback_id: failingUpdate.id, choice: 'a' },
+          undefined,
+          { messageId: 'om_card_expired' },
+        ),
+      ).toEqual({ toast: { type: 'success', content: '已提交，正在处理' } });
+    } finally {
+      h.channel.updateCard = origUpdate;
+    }
+
+    expect(h.pending.cancel('oc_group').map((msg) => msg.content)).toEqual([
+      '[card-click] {"choice":"b"}',
+      '[card-click] {"choice":"a"}',
+      '[card-click] {"choice":"a"}',
+    ]);
+  });
+
+  it('并发点击终止只调用一次 run.stop，5 秒内同操作者同卡片连点返回等待提示，新任务仍严格鉴权', async () => {
+    const h = await createHarness();
+    let stopCalls = 0;
+    const activeRun = {
+      runId: 'run-active',
+      async stop() {
+        stopCalls += 1;
+      },
+      waitForExit: async () => true,
+      events: (async function* () {})(),
+    };
+    h.activeRuns.register('oc_group', activeRun);
+    const stopToken = h.token('stop');
+    const payload = { cmd: 'stop', __bridge_cb: true, bridge_token: stopToken };
+
+    const [first, second] = await Promise.all([h.dispatch(payload), h.dispatch(payload)]);
+    expect(stopCalls).toBe(1);
+    const responses = [first, second];
+    expect(responses).toContainEqual({ toast: { type: 'info', content: '已请求终止当前任务' } });
+    expect(responses).toContainEqual({ toast: { type: 'info', content: '正在终止当前任务，请稍候' } });
+
+    // activeRuns 已清空，5 秒冷却期内同一操作者连点同一张卡返回等待提示，不触发鉴权失败噪音
+    expect(await h.dispatch(payload)).toEqual({
+      toast: { type: 'info', content: '已发起终止，请稍候' },
+    });
+    expect(stopCalls).toBe(1);
+
+    // 新任务启动后，即使在冷却期内也必须重新鉴权，无权操作者仍被拒绝
+    const nextRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
+    h.activeRuns.register('oc_group', nextRun);
+    await h.dispatch({
+      cmd: 'stop',
+      __bridge_cb: true,
+      bridge_token: h.token('stop', { operatorOpenId: 'ou_other' }),
+    });
+    expect(nextRun.stopped).toBe(false);
+  });
 });
 
 type Harness = {

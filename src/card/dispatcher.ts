@@ -5,7 +5,9 @@ import type { ChatModeCache } from '../bot/chat-mode-cache';
 import type { PendingQueue } from '../bot/pending-queue';
 import type { ProcessPool } from '../bot/process-pool';
 import type { CallbackAuth } from './callback-auth';
+import { buildCallbackReceiptCard } from './callback-receipt';
 import type { CallbackExpected, CallbackRegistryStore } from './callback-registry';
+import { isFeishuCardExpiredError } from './managed';
 import type { TerminalActionAuth } from './terminal-action-auth';
 import type { AccessDecision } from '../policy/access';
 import { resetCurrentSession, runCommandHandler, type CommandContext, type Controls } from '../commands';
@@ -26,6 +28,15 @@ import { lookupMessageThreadId, lookupMessageThreadIdOrThrow } from '../bot/thre
  */
 const BRIDGE_CALLBACK_MARKER = '__bridge_cb';
 const LEGACY_CLAUDE_CALLBACK_MARKER = '__claude_cb';
+const STOP_COOLDOWN_MS = 5_000;
+const stopInFlight = new Set<string>();
+const recentStops = new Map<string, number>();
+
+function pruneExpiredStops(nowMs: number): void {
+  for (const [key, expiresAt] of recentStops) {
+    if (expiresAt <= nowMs) recentStops.delete(key);
+  }
+}
 
 export interface CardDispatchDeps {
   channel: LarkChannel;
@@ -134,7 +145,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       if (!current || Object.entries(expected).some(([key, value]) => current[key as keyof CallbackExpected] !== value)) {
         return { status: 'context-changed' as const };
       }
-      return { status: 'ok' as const, data: result.data };
+      return { status: 'ok' as const, data: result.data, receipt: result.receipt };
     };
     try {
       let targetScope = scope;
@@ -172,6 +183,27 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
         return callbackToast('会话状态已变化，请重新发起');
       }
       forwardToAgent(deps, outcome.data, undefined, targetScope, targetThreadId, mode);
+      if (outcome.receipt) {
+        try {
+          await deps.channel.updateCard(
+            deps.evt.messageId,
+            buildCallbackReceiptCard(outcome.receipt, outcome.data),
+          );
+        } catch (err) {
+          if (isFeishuCardExpiredError(err)) {
+            log.info('callback', 'receipt-card-expired', {
+              scope: targetScope,
+              messageId: deps.evt.messageId,
+            });
+          } else {
+            log.warn('callback', 'receipt-card-update-failed', {
+              scope: targetScope,
+              messageId: deps.evt.messageId,
+              err: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
       return callbackToast('已提交，正在处理', 'success');
     } catch (err) {
       log.fail('callback-registry', err, { step: 'consume' });
@@ -224,6 +256,20 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
 
   if (cmd) {
     let matchedScope = scope;
+    const stopCandidates = [...new Set([scope, ...(bridgeTokenFallbackScopes ?? [])])];
+    if (cmd === 'stop') {
+      const nowMs = Date.now();
+      pruneExpiredStops(nowMs);
+      if (stopCandidates.some((c) => stopInFlight.has(`${c}:${deps.evt.messageId}:${operatorId}`))) {
+        return callbackToast('正在终止当前任务，请稍候', 'info');
+      }
+      if (
+        stopCandidates.every((c) => !deps.activeRuns.get(c)) &&
+        stopCandidates.some((c) => (recentStops.get(`${c}:${deps.evt.messageId}:${operatorId}`) ?? 0) > nowMs)
+      ) {
+        return callbackToast('已发起终止，请稍候', 'info');
+      }
+    }
     if (isSignedBridgeCallback(payload)) {
       const verified = verifyBridgeToken(
         deps,
@@ -236,76 +282,91 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       matchedScope = verified;
     }
     const effectiveScope = cmd === 'stop' ? matchedScope : scope;
-    log.info('cardAction', 'cmd', { cmd, scope: effectiveScope });
-    const msg = makeFakeMsg(deps.evt, threadId, mode);
-    if (cmd === 'session.new') deps.pending.cancel(scope);
-
-    let sessionCatalogIdentity: CommandContext['sessionCatalogIdentity'];
+    const stopKey = `${effectiveScope}:${deps.evt.messageId}:${operatorId}`;
+    if (cmd === 'stop') {
+      if (stopInFlight.has(stopKey)) {
+        return callbackToast('正在终止当前任务，请稍候', 'info');
+      }
+      stopInFlight.add(stopKey);
+    }
     try {
-      sessionCatalogIdentity = await commandSessionCatalogIdentity({
+      log.info('cardAction', 'cmd', { cmd, scope: effectiveScope });
+      const msg = makeFakeMsg(deps.evt, threadId, mode);
+      if (cmd === 'session.new') deps.pending.cancel(scope);
+
+      let sessionCatalogIdentity: CommandContext['sessionCatalogIdentity'];
+      try {
+        sessionCatalogIdentity = await commandSessionCatalogIdentity({
+          msg,
+          scope: effectiveScope,
+          mode,
+          workspaces: deps.workspaces,
+          controls: deps.controls,
+          access: accessDecision,
+        });
+      } catch (err) {
+        log.fail('cardAction', err, { cmd, scope: effectiveScope, step: 'session-context' });
+        if (cmd === 'session.new') return callbackToast('新会话失败，请稍后重试');
+        return callbackToast('此卡片操作暂时失败，请稍后重试');
+      }
+
+      const ctx: CommandContext = {
+        channel: deps.channel,
         msg,
         scope: effectiveScope,
-        mode,
+        chatMode: mode,
+        ...(canFallbackToGroupScope ? { fallbackGroupScope: chatId } : {}),
+        ...(canFallbackToGroupScope && matchedScope !== scope && deps.activeRuns.get(matchedScope)
+          ? { fallbackActiveGroupScope: matchedScope }
+          : {}),
+        sessions: deps.sessions,
+        sessionCatalog: deps.sessionCatalog,
+        sessionCatalogIdentity,
         workspaces: deps.workspaces,
+        activeRuns: deps.activeRuns,
+        agent: deps.agent,
+        processPool: deps.processPool,
+        runExecutor: deps.runExecutor,
         controls: deps.controls,
-        access: accessDecision,
-      });
-    } catch (err) {
-      log.fail('cardAction', err, { cmd, scope: effectiveScope, step: 'session-context' });
-      if (cmd === 'session.new') return callbackToast('新会话失败，请稍后重试');
-      return callbackToast('此卡片操作暂时失败，请稍后重试');
-    }
+        formValue,
+        fromCardAction: true,
+      };
 
-    const ctx: CommandContext = {
-      channel: deps.channel,
-      msg,
-      scope: effectiveScope,
-      chatMode: mode,
-      ...(canFallbackToGroupScope ? { fallbackGroupScope: chatId } : {}),
-      ...(canFallbackToGroupScope && matchedScope !== scope && deps.activeRuns.get(matchedScope)
-        ? { fallbackActiveGroupScope: matchedScope }
-        : {}),
-      sessions: deps.sessions,
-      sessionCatalog: deps.sessionCatalog,
-      sessionCatalogIdentity,
-      workspaces: deps.workspaces,
-      activeRuns: deps.activeRuns,
-      agent: deps.agent,
-      processPool: deps.processPool,
-      runExecutor: deps.runExecutor,
-      controls: deps.controls,
-      formValue,
-      fromCardAction: true,
-    };
+      if (cmd === 'session.new') {
+        try {
+          const wasRunning = resetCurrentSession(ctx);
+          return callbackToast(
+            wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。',
+            'success',
+          );
+        } catch (err) {
+          log.fail('cardAction', err, { cmd, scope, step: 'reset-session' });
+          return callbackToast('新会话失败，请稍后重试');
+        }
+      }
 
-    if (cmd === 'session.new') {
+      const [name, ...rest] = cmd.split('.');
+      const sub = rest.join(' ');
+      const args = composeArgs(sub, payload);
+
       try {
-        const wasRunning = resetCurrentSession(ctx);
-        return callbackToast(
-          wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。',
-          'success',
-        );
+        const ok = await runCommandHandler(name ?? '', args, ctx);
+        if (!ok) {
+          log.warn('cardAction', 'unknown', { cmd });
+          return callbackToast('未知快捷操作，请重新打开结果卡片');
+        }
+        if (cmd === 'stop') {
+          recentStops.set(stopKey, Date.now() + STOP_COOLDOWN_MS);
+          return callbackToast('已请求终止当前任务', 'info');
+        }
       } catch (err) {
-        log.fail('cardAction', err, { cmd, scope, step: 'reset-session' });
-        return callbackToast('新会话失败，请稍后重试');
+        log.fail('cardAction', err, { cmd });
+        return callbackToast('此卡片操作失败，请稍后重试');
       }
+      return;
+    } finally {
+      if (cmd === 'stop') stopInFlight.delete(stopKey);
     }
-
-    const [name, ...rest] = cmd.split('.');
-    const sub = rest.join(' ');
-    const args = composeArgs(sub, payload);
-
-    try {
-      const ok = await runCommandHandler(name ?? '', args, ctx);
-      if (!ok) {
-        log.warn('cardAction', 'unknown', { cmd });
-        return callbackToast('未知快捷操作，请重新打开结果卡片');
-      }
-    } catch (err) {
-      log.fail('cardAction', err, { cmd });
-      return callbackToast('此卡片操作失败，请稍后重试');
-    }
-    return;
   }
 
   // Agent-driven callback: the button was rendered by an agent via lark-cli,

@@ -1,9 +1,22 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CallbackRegistryStore } from '../../card/callback-registry';
+import { CallbackRegistryStore, validateCallbackReceipt } from '../../card/callback-registry';
 import { resolveAppPaths } from '../../config/app-paths';
 
-export async function runCallbackCreate(opts: { schema: string; action?: string; ttlSeconds?: string }): Promise<void> {
+export async function runCallbackCreate(opts: {
+  schema: string;
+  action?: string;
+  ttlSeconds?: string;
+  receiptTitle?: string;
+  receiptBody?: string;
+}): Promise<void> {
+  const receipt =
+    opts.receiptTitle !== undefined || opts.receiptBody !== undefined
+      ? validateCallbackReceipt({
+          ...(opts.receiptTitle !== undefined ? { title: opts.receiptTitle } : {}),
+          ...(opts.receiptBody !== undefined ? { body: opts.receiptBody } : {}),
+        })
+      : undefined;
   const { store, token } = activeRunContext();
   const text = await readFile(opts.schema, 'utf8');
   if (Buffer.byteLength(text) > 16384) throw new Error('callback schema 不得超过 16 KiB');
@@ -11,6 +24,7 @@ export async function runCallbackCreate(opts: { schema: string; action?: string;
     schema: JSON.parse(text) as unknown,
     action: opts.action,
     ...(opts.ttlSeconds !== undefined ? { ttlSeconds: Number(opts.ttlSeconds) } : {}),
+    ...(receipt ? { receipt } : {}),
   });
   process.stdout.write(`${JSON.stringify({
     callback_id: registration.id,

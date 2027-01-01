@@ -19,6 +19,7 @@ export interface FakeRawClientRequest {
 
 export interface FakeChannel {
   readonly sent: FakeChannelMessage[];
+  readonly cardUpdates: Array<{ messageId: string; card: unknown }>;
   readonly streams: FakeChannelStream[];
   /**
    * Maps a messageId to the `thread_id` that `fetchRawMessage` should report
@@ -49,6 +50,7 @@ export interface FakeChannel {
     };
   };
   createCard(cardJson: unknown): Promise<{ cardId: string }>;
+  updateCard(messageId: string, cardJson: unknown): Promise<void>;
   updateCardById(cardId: string, cardJson: unknown, sequence: number): Promise<void>;
   send(chatId: string, content: unknown, options?: unknown): Promise<{ messageId: string }>;
   stream(chatId: string, input: unknown, options?: unknown): Promise<void>;
@@ -56,6 +58,7 @@ export interface FakeChannel {
 
 export function createFakeChannel(): FakeChannel {
   const sent: FakeChannelMessage[] = [];
+  const cardUpdates: Array<{ messageId: string; card: unknown }> = [];
   const streams: FakeChannelStream[] = [];
   const requests: FakeRawClientRequest[] = [];
   const rawThreadIds = new Map<string, string>();
@@ -76,6 +79,7 @@ export function createFakeChannel(): FakeChannel {
 
   return {
     sent,
+    cardUpdates,
     streams,
     rawThreadIds,
     async fetchRawMessage(messageId: string): Promise<Array<{ message_id?: unknown; thread_id?: unknown }>> {
@@ -125,6 +129,9 @@ export function createFakeChannel(): FakeChannel {
       const cardId = `card_fake_${nextCard++}`;
       cardById.set(cardId, cardJson);
       return { cardId };
+    },
+    async updateCard(messageId: string, cardJson: unknown): Promise<void> {
+      cardUpdates.push({ messageId, card: cardJson });
     },
     async updateCardById(cardId: string, cardJson: unknown, sequence: number): Promise<void> {
       requests.push({ method: 'cardkit.v1.card.update', params: { cardId, cardJson, sequence } });

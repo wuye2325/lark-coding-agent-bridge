@@ -17,6 +17,11 @@ export interface CallbackRunContext {
   agentSessionId?: string;
 }
 
+export interface CallbackReceiptSpec {
+  title?: string;
+  body?: string;
+}
+
 interface Registration extends CallbackRunContext {
   id: string;
   action: 'agent_callback';
@@ -24,6 +29,7 @@ interface Registration extends CallbackRunContext {
   expiresAt: number;
   messageId?: string;
   used?: boolean;
+  receipt?: CallbackReceiptSpec;
 }
 
 interface RegistryData {
@@ -41,7 +47,7 @@ export interface CallbackExpected extends Omit<CallbackRunContext, 'runId' | 'ag
 }
 
 export type CallbackConsumeResult =
-  | { ok: true; data: Record<string, unknown> }
+  | { ok: true; data: Record<string, unknown>; receipt?: CallbackReceiptSpec }
   | { ok: false; reason: string };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -177,7 +183,10 @@ export class CallbackRegistryStore {
     });
   }
 
-  async register(token: string, input: { schema: unknown; action?: string; ttlSeconds?: number }): Promise<Registration> {
+  async register(
+    token: string,
+    input: { schema: unknown; action?: string; ttlSeconds?: number; receipt?: unknown },
+  ): Promise<Registration> {
     const action = input.action ?? 'agent_callback';
     if (action !== 'agent_callback') throw new Error('只支持 agent_callback action');
     const ttlSeconds = input.ttlSeconds ?? 3600;
@@ -186,6 +195,7 @@ export class CallbackRegistryStore {
     }
     const schema = parseCallbackSchema(input.schema);
     if (schema.type !== 'object') throw new Error('回调 schema 的根节点必须为 object');
+    const receipt = input.receipt !== undefined ? validateCallbackReceipt(input.receipt) : undefined;
     return this.transaction((state) => {
       const context = this.activeRun(state, token);
       const registration: Registration = {
@@ -193,6 +203,7 @@ export class CallbackRegistryStore {
         operatorOpenId: context.operatorOpenId, policyFingerprint: context.policyFingerprint,
         agentId: context.agentId, agentSessionId: context.agentSessionId,
         id: randomUUID(), action, schema, expiresAt: this.now() + ttlSeconds * 1000,
+        ...(receipt ? { receipt } : {}),
       };
       state.registrations[registration.id] = registration;
       return registration;
@@ -230,7 +241,11 @@ export class CallbackRegistryStore {
       if (eventKey && state.events[eventKey]) return { ok: false, reason: 'event-replay' };
       registration.used = true;
       if (eventKey) state.events[eventKey] = this.now() + DAY_MS;
-      return { ok: true, data };
+      return {
+        ok: true,
+        data,
+        ...(registration.receipt ? { receipt: { ...registration.receipt } } : {}),
+      };
     });
   }
 
@@ -294,6 +309,9 @@ function parseRegistryData(value: unknown): RegistryData {
     const schema = parseCallbackSchema(registration.schema);
     if (schema.type !== 'object') throw new Error('callback 登记 schema 损坏');
     registration.schema = schema;
+    if (registration.receipt !== undefined) {
+      registration.receipt = validateCallbackReceipt(registration.receipt);
+    }
   }
   if (Object.values(value.events).some((time) => typeof time !== 'number' || !Number.isFinite(time))) {
     throw new Error('callback 事件登记损坏');
@@ -330,6 +348,27 @@ function parseRegistryData(value: unknown): RegistryData {
 
 function cloneTerminalActionDeclaration(declaration: TerminalActionDeclaration): TerminalActionDeclaration {
   return { actions: declaration.actions.map(({ label, prompt }) => ({ label, prompt })) };
+}
+
+export function validateCallbackReceipt(input: unknown): CallbackReceiptSpec {
+  if (!isRecord(input)) throw new Error('receipt 必须为对象');
+  const out: CallbackReceiptSpec = {};
+  if (input.title !== undefined) {
+    if (typeof input.title !== 'string') throw new Error('receipt title 必须为字符串');
+    const title = input.title.trim();
+    if (/[\x00-\x1f\x7f]/.test(title)) throw new Error('receipt title 不能包含控制字符');
+    if (Array.from(title).length > 60) throw new Error('receipt title 不得超过 60 个字符');
+    if (title) out.title = title;
+  }
+  if (input.body !== undefined) {
+    if (typeof input.body !== 'string') throw new Error('receipt body 必须为字符串');
+    const body = input.body.trim();
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) throw new Error('receipt body 不能包含控制字符');
+    if (Array.from(body).length > 1000) throw new Error('receipt body 不得超过 1000 个字符');
+    if (body) out.body = body;
+  }
+  if (!out.title && !out.body) throw new Error('receipt title 与 body 至少填写一项');
+  return out;
 }
 
 function validContext(value: unknown): value is Record<string, unknown> {

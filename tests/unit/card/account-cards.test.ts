@@ -45,6 +45,18 @@ describe('CardKit 2.0 account cards', () => {
     expect(errJson).toContain('invalid secret');
   });
 
+  it('masks app_secret with password input_type and never prefills it while keeping app_id plain', () => {
+    const card = accountFormCard({ prefillAppId: 'cli_123' }) as {
+      body?: { elements?: Array<{ tag?: string; elements?: Array<Record<string, unknown>> }> };
+    };
+    const form = card.body?.elements?.find((el) => el.tag === 'form');
+    const appIdInput = form?.elements?.find((el) => el.name === 'app_id');
+    const secretInput = form?.elements?.find((el) => el.name === 'app_secret');
+    expect(appIdInput?.input_type).toBeUndefined();
+    expect(secretInput?.input_type).toBe('password');
+    expect(secretInput?.default_value).toBeUndefined();
+  });
+
   it('renders validating, success, failure, and cancelled cards with semantic 2.0 headers', () => {
     expect((accountValidatingCard() as { header?: unknown }).header).toMatchObject({
       template: 'wathet',

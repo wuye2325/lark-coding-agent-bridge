@@ -99,4 +99,25 @@ describe('callback CLI', () => {
     await writeFile(invalidFile, JSON.stringify(schema));
     await expect(command(['create', '--schema', invalidFile], 'unneeded-token')).rejects.toMatchObject({ stderr: expect.stringContaining('schema') });
   });
+
+  it('支持可选 --receipt-title 与 --receipt-body，并拒绝超长或含控制字符的回执参数', async () => {
+    const store = new CallbackRegistryStore(join(resolveAppPaths({ rootDir: fixture, profile: 'test' }).profileDir, 'callback-registry.json'));
+    const token = await store.beginRun({ runId: 'run-receipt-cli', scope: 'oc_chat', chatId: 'oc_chat', operatorOpenId: 'ou_user', policyFingerprint: 'fp-cli', agentId: 'claude' });
+    const { stdout } = await command(
+      ['create', '--schema', schemaFile, '--receipt-title', '确认', '--receipt-body', '是否执行？'],
+      token,
+    );
+    const result = JSON.parse(stdout);
+    expect(Object.keys(result).sort()).toEqual(['action', 'callback_id', 'expires_at']);
+    await expect(
+      command(['create', '--schema', schemaFile, '--receipt-title', 'bad\ntitle'], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('receipt') });
+    await expect(
+      command(['create', '--schema', schemaFile, '--receipt-title', '标'.repeat(61)], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('60') });
+    await expect(
+      command(['create', '--schema', schemaFile, '--receipt-body', '正'.repeat(1001)], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('1000') });
+    await store.endRun(token);
+  });
 });

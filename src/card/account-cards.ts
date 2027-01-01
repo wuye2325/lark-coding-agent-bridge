@@ -79,6 +79,7 @@ export function accountFormCard(opts: FormCardOpts = {}): object {
       {
         tag: 'input',
         name: 'app_secret',
+        input_type: 'password',
         label: { tag: 'plain_text', content: 'App Secret' },
         placeholder: { tag: 'plain_text', content: '32 位字符串' },
         // Never prefill secret — even on validation retry. Pre-filled secrets
