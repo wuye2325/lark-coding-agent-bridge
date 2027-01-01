@@ -98,6 +98,8 @@ export class CotClient {
       body: JSON.stringify({
         receive_id: chatId,
         ...(originMessageId ? { origin_message_id: originMessageId } : {}),
+        enable_badge: false,
+        update_feed_rank: false,
       }),
     });
   }
@@ -157,6 +159,7 @@ export class CotPublisher {
   private buffer: CotEvent[] = [];
   private flushing: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private lastTimestamp = 0;
 
   constructor(opts: {
     client: Pick<CotClient, 'create' | 'update' | 'complete'>;
@@ -215,10 +218,12 @@ export class CotPublisher {
 
   enqueue(eventType: string, content: unknown): void {
     if (this.disabled || !this.ref) return;
+    const timestamp = Math.max(Date.now(), this.lastTimestamp + 1);
+    this.lastTimestamp = timestamp;
     this.buffer.push({
       event_type: eventType,
       content: serializeCotContent(content, COT_EVENT_CONTENT_MAX_BYTES),
-      timestamp: Date.now(),
+      timestamp,
     });
     this.scheduleFlush();
   }
@@ -415,7 +420,7 @@ export async function consumeCotEvents(
           toolCallId: evt.id,
           role: 'tool',
           content: detailed
-            ? truncateUtf8Bytes(evt.output ?? '', COT_TOOL_OUTPUT_MAX_BYTES)
+            ? { type: 'code', code: truncateUtf8Bytes(evt.output ?? '', COT_TOOL_OUTPUT_MAX_BYTES) }
             : '',
         });
         toolBrief.delete(evt.id);
@@ -633,9 +638,24 @@ function trimCotPayloadToBytes(content: unknown, maxBytes: number): unknown {
   if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
     copy.input = { ...(nestedInput as Record<string, unknown>) };
   }
+  const nestedContent = copy.content;
+  if (nestedContent && typeof nestedContent === 'object' && !Array.isArray(nestedContent)) {
+    copy.content = { ...(nestedContent as Record<string, unknown>) };
+  }
   const fields: Array<{ get(): unknown; set(v: string): void }> = [
     { get: () => copy.delta, set: (v) => { copy.delta = v; } },
     { get: () => copy.content, set: (v) => { copy.content = v; } },
+    {
+      get: () =>
+        copy.content && typeof copy.content === 'object' && !Array.isArray(copy.content)
+          ? (copy.content as Record<string, unknown>).code
+          : undefined,
+      set: (v) => {
+        if (copy.content && typeof copy.content === 'object' && !Array.isArray(copy.content)) {
+          (copy.content as Record<string, unknown>).code = v;
+        }
+      },
+    },
     { get: () => copy.message, set: (v) => { copy.message = v; } },
     { get: () => copy.title, set: (v) => { copy.title = v; } },
     {

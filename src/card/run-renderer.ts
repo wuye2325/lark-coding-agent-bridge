@@ -12,6 +12,8 @@ import {
   CARD_MAX_TABLES,
   capMarkdownTables,
   countMarkdownTables,
+  openFenceAtEnd,
+  splitMarkdownForCardChunks,
   stripLocalImageMarkdown,
 } from './sanitize-markdown';
 import { terminalActionElements } from './terminal-actions';
@@ -21,7 +23,10 @@ import { toolBodyMd, toolHeaderText } from './tool-render';
 
 const REASONING_MAX = 1500;
 const COLLAPSE_TOOL_THRESHOLD = 3;
-const CARD_BUDGET_BYTES = 14_000;
+export const CARD_BUDGET_BYTES = 22_000;
+const PROCESS_DETAIL_MAX_BYTES = 6_000;
+const PROCESS_TEXT_ITEM_MAX_CHARS = 1_500;
+const CARD_OVERFLOW_CHUNK_MAX_CHARS = 12_000;
 const WRITTEN_FILES_BUDGET_BYTES = 2_500;
 const WRITTEN_FILE_PATH_MAX = 80;
 
@@ -58,10 +63,21 @@ interface MarkdownElement {
   text_size?: string;
 }
 
+export interface RenderedRunCardResult {
+  card: object;
+  overflowChunks: string[];
+}
+
+type ProcessDetailItem =
+  | { kind: 'tool'; tool: ToolEntry }
+  | { kind: 'text'; content: string };
+
 interface CardBudgetRefs {
   elements: object[];
   toolElements: object[];
   toolCount: number;
+  processDetailsElement?: object;
+  processSummary?: string;
   textElements: Array<{ element: MarkdownElement; content: string }>;
   answerElement?: MarkdownElement;
   reasoningElement?: object;
@@ -71,10 +87,28 @@ interface CardBudgetRefs {
 }
 
 export function renderCard(state: RunState, options: RunCardRenderOptions = {}): object {
+  return renderCardInternal(state, options, false).card;
+}
+
+/** 渲染卡片并保留超出 22KB 预算的正文续发分片（按代码围栏与表格边界切分并脱敏邮箱）。 */
+export function renderCardWithOverflow(
+  state: RunState,
+  options: RunCardRenderOptions = {},
+): RenderedRunCardResult {
+  return renderCardInternal(state, options, true);
+}
+
+function renderCardInternal(
+  state: RunState,
+  options: RunCardRenderOptions,
+  collectOverflow: boolean,
+): RenderedRunCardResult {
   const elements: object[] = [];
   const toolElements: object[] = [];
   const textElements: Array<{ element: MarkdownElement; content: string }> = [];
   let reasoningElement: object | undefined;
+  let processDetailsElement: object | undefined;
+  let processSummary: string | undefined;
   let writtenFilesElement: object | undefined;
   let agentError: { element: MarkdownElement; prefix: string; body: string } | undefined;
   let toolCount = 0;
@@ -86,23 +120,56 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
 
   const resultContentStart = elements.length;
 
-  if (state.terminal === 'running' && state.reasoning.content) {
-    reasoningElement = reasoningPanel(state.reasoning.content, state.reasoning.active);
-    elements.push(reasoningElement);
-  }
+  if (state.terminal === 'running') {
+    if (state.reasoning.content) {
+      reasoningElement = reasoningPanel(state.reasoning.content, state.reasoning.active);
+      elements.push(reasoningElement);
+    }
 
-  for (const group of groupBlocks(state.blocks)) {
-    if (group.kind === 'text') {
-      if (group.content.trim()) {
-        const element = markdown(group.content);
-        textElements.push({ element, content: group.content });
-        elements.push(element);
+    for (const group of groupBlocks(state.blocks)) {
+      if (group.kind === 'text') {
+        if (group.content.trim()) {
+          const element = markdown(group.content);
+          textElements.push({ element, content: group.content });
+          elements.push(element);
+        }
+      } else {
+        const rendered = renderToolGroup(group.tools, false);
+        toolElements.push(...rendered);
+        elements.push(...rendered);
+        toolCount += group.tools.length;
       }
-    } else {
-      const rendered = renderToolGroup(group.tools, state.terminal !== 'running');
-      toolElements.push(...rendered);
-      elements.push(...rendered);
-      toolCount += group.tools.length;
+    }
+  } else {
+    const answerBlockIndex = findAnswerBlockIndex(state.blocks, state.finalText);
+    const processItems: ProcessDetailItem[] = [];
+    let processTextCount = 0;
+    let answerBlockContent: string | undefined;
+
+    for (let i = 0; i < state.blocks.length; i += 1) {
+      const block = state.blocks[i]!;
+      if (i === answerBlockIndex && block.kind === 'text') {
+        answerBlockContent = block.content;
+      } else if (block.kind === 'tool') {
+        processItems.push({ kind: 'tool', tool: block.tool });
+        toolCount += 1;
+      } else if (block.kind === 'text' && block.content.trim()) {
+        processItems.push({ kind: 'text', content: block.content.trim() });
+        processTextCount += 1;
+      }
+    }
+
+    if (processItems.length > 0) {
+      const built = buildProcessDetailsPanel(processItems, toolCount, processTextCount);
+      processDetailsElement = built.panel;
+      processSummary = built.summary;
+      elements.push(processDetailsElement);
+    }
+
+    if (answerBlockContent !== undefined) {
+      const element = markdown(answerBlockContent);
+      textElements.push({ element, content: answerBlockContent });
+      elements.push(element);
     }
   }
 
@@ -186,6 +253,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
     elements,
     toolElements,
     toolCount,
+    ...(processDetailsElement ? { processDetailsElement, processSummary } : {}),
     textElements,
     answerElement,
     ...(reasoningElement ? { reasoningElement } : {}),
@@ -194,7 +262,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   };
   sanitizeCardMarkdown(card, refs);
   enforceCardTableBudget(card, refs);
-  return fitCardPayload(card, refs);
+  return fitCardPayload(card, refs, collectOverflow);
 }
 
 export function writtenFilesFromState(state: RunState): string[] {
@@ -246,6 +314,21 @@ function toolErrorsFromState(state: RunState): ToolEntry[] {
   return state.blocks.flatMap((block) =>
     block.kind === 'tool' && block.tool.status === 'error' ? [block.tool] : [],
   );
+}
+
+function findAnswerBlockIndex(blocks: readonly Block[], finalText?: string): number {
+  const finalAnswer = finalText?.trim();
+  let lastNonEmptyTextIndex = -1;
+  let lastMatchingIndex = -1;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    if (block.kind !== 'text' || !block.content.trim()) continue;
+    lastNonEmptyTextIndex = i;
+    if (finalAnswer && block.content.includes(finalAnswer)) {
+      lastMatchingIndex = i;
+    }
+  }
+  return lastMatchingIndex >= 0 ? lastMatchingIndex : lastNonEmptyTextIndex;
 }
 
 function findAnswerElement(
@@ -314,6 +397,11 @@ function enforceCardTableBudget(
     );
   if (countAll() <= CARD_MAX_TABLES) return;
 
+  if (refs.processDetailsElement) {
+    capElementsTables([refs.processDetailsElement]);
+    if (countAll() <= CARD_MAX_TABLES) return;
+  }
+
   if (refs.toolElements.length > 0) {
     capElementsTables(refs.toolElements);
     if (countAll() <= CARD_MAX_TABLES) return;
@@ -366,19 +454,30 @@ function enforceCardTableBudget(
 function fitCardPayload<T extends { body: { elements: object[] }; header?: unknown }>(
   card: T,
   refs: CardBudgetRefs,
-): T {
+  collectOverflow: boolean,
+): { card: T; overflowChunks: string[] } {
   const measure = (): { masked: T; bytes: number } => {
     const masked = deepMaskEmails(card);
     return { masked, bytes: cardByteLength(masked) };
   };
+  let overflowChunks: string[] = [];
   let current = measure();
-  if (current.bytes < CARD_BUDGET_BYTES) return current.masked;
+  if (current.bytes < CARD_BUDGET_BYTES) return { card: current.masked, overflowChunks };
 
   if (refs.reasoningElement) {
     replaceElements(
       refs.elements,
       [refs.reasoningElement],
       noteMd("<font color='grey'>载荷预算有限，已省略 1 段思考内容。</font>"),
+    );
+    current = measure();
+  }
+
+  if (current.bytes >= CARD_BUDGET_BYTES && refs.processDetailsElement) {
+    replaceElements(
+      refs.elements,
+      [refs.processDetailsElement],
+      noteMd(`<font color='grey'>过程详情超出载荷预算，已省略 ${refs.processSummary ?? '过程记录'}。</font>`),
     );
     current = measure();
   }
@@ -425,7 +524,11 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
   }
 
   if (current.bytes >= CARD_BUDGET_BYTES && refs.answerElement) {
-    fitMarkdownContent(card, refs.answerElement, refs.answerElement.content, '正文');
+    if (collectOverflow) {
+      overflowChunks = splitAnswerForOverflow(card, refs.answerElement);
+    } else {
+      fitMarkdownContent(card, refs.answerElement, refs.answerElement.content, '正文');
+    }
     current = measure();
   }
 
@@ -434,7 +537,7 @@ function fitCardPayload<T extends { body: { elements: object[] }; header?: unkno
     current = measure();
   }
 
-  return current.masked;
+  return { card: current.masked, overflowChunks };
 }
 
 function cardByteLength(value: unknown): number {
@@ -498,6 +601,73 @@ function truncatedText(characters: string[], visibleCount: number, label: string
   const prefix = characters.slice(0, visibleCount).join('');
   const omissionNotice = `<font color='grey'>${label}因载荷预算截断，另有 ${omitted} 个字符未显示。</font>`;
   return `${prefix}${prefix ? '\n\n' : ''}${omissionNotice}`;
+}
+
+/** 将超预算正文按代码围栏与换行边界切分，主卡保留续发提示，尾部脱敏后拆片续发。 */
+function splitAnswerForOverflow<T extends { body: { elements: object[] }; header?: unknown }>(
+  card: T,
+  element: MarkdownElement,
+): string[] {
+  const original = element.content;
+  const characters = Array.from(original);
+  const buildPrefix = (count: number) => {
+    const rawPrefix = characters.slice(0, count).join('');
+    const fence = openFenceAtEnd(rawPrefix);
+    const closedPrefix = fence ? `${rawPrefix}\n${fence.marker}` : rawPrefix;
+    const omitted = characters.length - count;
+    const notice = `<font color='grey'>正文较长，其余 ${omitted} 个字符见下方续发消息。</font>`;
+    const content = omitted > 0 ? `${closedPrefix}${closedPrefix ? '\n\n' : ''}${notice}` : closedPrefix;
+    return { content, fence, omitted };
+  };
+
+  let low = 0;
+  let high = characters.length;
+  let best = -1;
+  while (low <= high) {
+    const candidate = Math.floor((low + high) / 2);
+    element.content = buildPrefix(candidate).content;
+    if (cardByteLength(deepMaskEmails(card)) < CARD_BUDGET_BYTES) {
+      best = candidate;
+      low = candidate + 1;
+    } else {
+      high = candidate - 1;
+    }
+  }
+
+  let splitIndex = Math.max(0, best);
+  if (splitIndex > 0 && splitIndex < characters.length) {
+    const lookback = Math.min(200, Math.floor(splitIndex * 0.15));
+    const windowStart = Math.max(1, splitIndex - lookback);
+    let preferred = -1;
+    for (let i = splitIndex; i >= windowStart; i -= 1) {
+      if (characters[i - 1] === '\n' && characters[i - 2] === '\n') {
+        preferred = i;
+        break;
+      }
+      if (preferred < 0 && characters[i - 1] === '\n') {
+        preferred = i;
+      }
+    }
+    if (preferred > 0) {
+      element.content = buildPrefix(preferred).content;
+      if (cardByteLength(deepMaskEmails(card)) < CARD_BUDGET_BYTES) {
+        splitIndex = preferred;
+      }
+    }
+  }
+
+  const chosen = buildPrefix(splitIndex);
+  element.content = chosen.content;
+  if (chosen.omitted <= 0) return [];
+
+  let rawTail = characters.slice(splitIndex).join('');
+  if (rawTail.startsWith('\n')) rawTail = rawTail.slice(1);
+  if (!rawTail) return [];
+  const tailWithFence = chosen.fence
+    ? `${chosen.fence.marker}${chosen.fence.info}\n${rawTail}`
+    : rawTail;
+  const maskedTail = maskEmails(tailWithFence);
+  return splitMarkdownForCardChunks(maskedTail, { maxChars: CARD_OVERFLOW_CHUNK_MAX_CHARS });
 }
 
 function compactHeader<T extends { header?: unknown }>(card: T): void {
@@ -743,6 +913,98 @@ function toolPanel(tool: ToolEntry, expanded: boolean, finalized: boolean): obje
  * The latest-running tool, when applicable, is rendered separately via
  * `toolPanel(latest, true)` so live observation isn't sacrificed.
  */
+function buildProcessDetailsPanel(
+  items: readonly ProcessDetailItem[],
+  toolCount: number,
+  processTextCount: number,
+): { panel: object; summary: string } {
+  const titleParts: string[] = [];
+  if (toolCount > 0) titleParts.push(`${toolCount} 项工具调用`);
+  if (processTextCount > 0) titleParts.push(`${processTextCount} 段过程说明`);
+  const summary = titleParts.join('、');
+  const title = `<font color='grey'>过程详情 · ${titleParts.join(' · ')}</font>`;
+
+  let body: string;
+  if (toolCount === 1 && processTextCount === 0 && items[0]?.kind === 'tool') {
+    const tool = items[0].tool;
+    const detail =
+      tool.status === 'error'
+        ? '错误详情已收拢，首个工具错误见下方诊断记录。'
+        : toolBodyMd(tool);
+    const raw = detail ? `- ${toolHeaderText(tool)}\n\n${detail}` : `- ${toolHeaderText(tool)}`;
+    body = truncateUtf8Bytes(raw, PROCESS_DETAIL_MAX_BYTES);
+  } else {
+    const formatted = items.map((item) => ({
+      kind: item.kind,
+      text:
+        item.kind === 'tool'
+          ? `- ${toolHeaderText(item.tool)}`
+          : truncate(item.content, PROCESS_TEXT_ITEM_MAX_CHARS),
+    }));
+    body = joinProcessDetailEntries(formatted, PROCESS_DETAIL_MAX_BYTES);
+  }
+
+  return {
+    panel: collapsiblePanel({
+      title,
+      expanded: false,
+      tone: 'quiet',
+      body,
+    }),
+    summary,
+  };
+}
+
+function joinProcessDetailEntries(
+  entries: ReadonlyArray<{ kind: 'tool' | 'text'; text: string }>,
+  maxBytes: number,
+): string {
+  const joinEntries = (slice: ReadonlyArray<{ kind: 'tool' | 'text'; text: string }>): string => {
+    let out = '';
+    for (let i = 0; i < slice.length; i += 1) {
+      if (i > 0) {
+        const sep = slice[i - 1]!.kind === 'tool' && slice[i]!.kind === 'tool' ? '\n' : '\n\n';
+        out += sep;
+      }
+      out += slice[i]!.text;
+    }
+    return out;
+  };
+  const noticeFor = (omitted: number): string =>
+    `<font color='grey'>已省略较早的 ${omitted} 条过程记录</font>`;
+
+  for (let omitted = 0; omitted < entries.length; omitted += 1) {
+    const joined = joinEntries(entries.slice(omitted));
+    const candidate = omitted > 0 ? `${noticeFor(omitted)}\n\n${joined}` : joined;
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) return candidate;
+  }
+
+  const latest = entries[entries.length - 1];
+  if (!latest) return '';
+  const omitted = entries.length - 1;
+  const prefix = omitted > 0 ? `${noticeFor(omitted)}\n\n` : '';
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(prefix, 'utf8'));
+  return `${prefix}${truncateUtf8Bytes(latest.text, budget)}`;
+}
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const suffix = '…';
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (maxBytes <= suffixBytes) return '';
+  const budget = maxBytes - suffixBytes;
+  let used = 0;
+  let out = '';
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  return `${out}${suffix}`;
+}
+
 function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
   const suffix = finalized ? '（已结束）' : '';
   const title = `<font color='grey'>过程记录 · ${tools.length} 项工具调用${suffix}</font>`;

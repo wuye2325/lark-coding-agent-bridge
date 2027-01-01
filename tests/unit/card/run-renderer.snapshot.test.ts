@@ -320,7 +320,7 @@ describe('run card renderer snapshots', () => {
         reasoning: { content: '', active: false },
         footer: null,
         terminal: 'error',
-        errorMsg: '异常诊断内容'.repeat(650),
+        errorMsg: '异常诊断内容'.repeat(1_300),
       };
       const card = renderCard(state, {
         agentName: '🤖 Claude Code',
@@ -348,7 +348,7 @@ describe('run card renderer snapshots', () => {
       const cardJson = JSON.stringify(card);
       const actionCommands = terminalActionButtonValues(card).map((value) => value.cmd);
 
-      expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(15_000);
+      expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(22_000);
       expect(cardJson).toContain(answer.truncated ? answer.content.slice(0, 80) : answer.content);
       expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('运行失败');
       expect(cardJson).toContain('工具错误');
@@ -358,7 +358,7 @@ describe('run card renderer snapshots', () => {
     }
   });
 
-  it('keeps the complete result card below 15 KB while retaining the answer, status, and key error', () => {
+  it('keeps the complete result card below 22 KB while retaining the answer, status, and key error', () => {
     const finalAnswer = `PRIMARY_ANSWER ${'结果'.repeat(7_000)} user@example.com`;
     const events: AgentEvent[] = [
       { type: 'tool_use', id: 'critical-error', name: 'Bash', input: { command: 'verify' } },
@@ -414,7 +414,7 @@ describe('run card renderer snapshots', () => {
       column.elements?.flatMap((element) => element.behaviors?.map((behavior) => behavior.value?.cmd) ?? []) ?? [],
     );
 
-    expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(14_000);
+    expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(22_000);
     expect(card.header?.template).toBe('green');
     expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('已完成');
     expect(cardJson).toContain('PRIMARY_ANSWER');
@@ -460,7 +460,7 @@ describe('run card renderer snapshots', () => {
     const cardJson = JSON.stringify(card);
     const stopButton = card.body?.elements?.find((element) => element.tag === 'button');
 
-    expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(15_000);
+    expect(Buffer.byteLength(cardJson, 'utf8')).toBeLessThan(22_000);
     expect(card.header?.template).toBe('wathet');
     expect(card.header?.text_tag_list?.[0]?.text?.content).toBe('运行中');
     expect(stopButton?.text?.content).toBe('终止');
@@ -773,7 +773,7 @@ describe('run card renderer snapshots', () => {
     };
     const card = renderCard(state, { agentName: '🤖 Codex', workspaceName: 'demo' });
     const json = JSON.stringify(card);
-    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(14_000);
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(22_000);
     expect(json).not.toContain('leak@example.com');
     expect(json).toContain("<font color='grey'>**Agent 运行失败**</font>：");
     expect(json).toContain('Agent 错误因载荷预算截断');
@@ -911,7 +911,7 @@ describe('run card renderer snapshots', () => {
     ]);
 
     const card = JSON.stringify(renderCard(state));
-    expect(card).toContain('file_change — src/late.ts');
+    expect(card).toContain('**file_change** — src/late.ts');
     expect(card).toContain('写入文件清单');
     expect(card).toContain('（1 个文件）');
   });

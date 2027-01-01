@@ -74,7 +74,6 @@ describe('renderCard platform safety guards', () => {
         input: { command: 'echo ![头图](/tmp/hdr.png)' },
       },
       { type: 'tool_result', id: 't1', output: 'ok', isError: false },
-      { type: 'done', terminationReason: 'normal' },
     ]);
     const card = renderCard(state) as {
       body?: { elements?: Array<{ header?: { title?: { content?: string } } }> };
@@ -82,6 +81,23 @@ describe('renderCard platform safety guards', () => {
     const headerTitle = card.body?.elements?.[0]?.header?.title?.content ?? '';
     expect(headerTitle).not.toContain('![头图](/tmp/hdr.png)');
     expect(headerTitle).toContain('头图');
+  });
+
+  it('降级终态「过程详情」面板中的本地图片 Markdown', () => {
+    const state = stateFrom([
+      { type: 'text', delta: '过程 ![本地](/tmp/proc.png)' },
+      { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'echo ![产物](out/a.png)' } },
+      { type: 'tool_result', id: 't1', output: 'ok', isError: false },
+      { type: 'text', delta: '结论' },
+      { type: 'final_text', content: '结论' },
+      { type: 'done', terminationReason: 'normal' },
+    ]);
+    const json = JSON.stringify(renderCard(state));
+    expect(json).toContain('过程详情');
+    expect(json).not.toContain('![本地](/tmp/proc.png)');
+    expect(json).not.toContain('![产物](out/a.png)');
+    expect(json).toContain('本地');
+    expect(json).toContain('产物');
   });
 
   it('诊断记录面板等未追踪元素含表格时先降级它们，保住正文表格配额', () => {

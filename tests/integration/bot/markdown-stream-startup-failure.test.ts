@@ -18,7 +18,7 @@ import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js'
 
 const sdkMock = vi.hoisted(() => ({
   channel: undefined as FakeLarkChannel | undefined,
-  createLarkChannel: vi.fn(() => {
+  createLarkChannel: vi.fn((_opts?: unknown) => {
     if (!sdkMock.channel) throw new Error('fake channel not configured');
     return sdkMock.channel;
   }),
@@ -1182,31 +1182,39 @@ describe('CoT 与最终结果卡片联动', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_card_budget', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.length >= 2);
 
-    const resultJson = lastCard(h.channel);
-    const resultCard = JSON.parse(resultJson) as {
-      body?: {
-        elements?: Array<{
-          tag?: string;
-          columns?: Array<{
-            elements?: Array<{ behaviors?: Array<{ value?: Record<string, unknown> }> }>;
+    const resultJson = JSON.stringify(h.channel.sent[0]?.content);
+    const resultCard = (h.channel.sent[0]?.content as {
+      card?: {
+        body?: {
+          elements?: Array<{
+            tag?: string;
+            columns?: Array<{
+              elements?: Array<{ behaviors?: Array<{ value?: Record<string, unknown> }> }>;
+            }>;
           }>;
-        }>;
+        };
       };
-    };
+    }).card!;
     const actionColumnSet = resultCard.body?.elements?.find((element) => element.tag === 'column_set');
     const actionCommands = actionColumnSet?.columns?.flatMap((column) =>
       column.elements?.flatMap((element) => element.behaviors?.map((behavior) => behavior.value?.cmd) ?? []) ?? [],
     );
+    const overflowJoined = h.channel.sent
+      .slice(1)
+      .map((entry) => (entry.content as { markdown?: string }).markdown ?? '')
+      .join('\n');
 
-    expect(Buffer.byteLength(resultJson, 'utf8')).toBeLessThan(15_000);
+    expect(Buffer.byteLength(JSON.stringify(resultCard), 'utf8')).toBeLessThan(22_000);
     expect(resultJson).toContain('FINAL_ANSWER_START');
+    expect(resultJson).toContain('见下方续发消息');
     expect(resultJson).not.toContain('次工具错误');
     expect(resultJson).toContain('**写入文件清单**（20 个文件）');
     expect(resultJson).toContain('另有');
     expect(resultJson).not.toMatch(/HIDDEN_BUDGET_ERROR|@example\.com/);
-    expect(resultJson).toContain('[at]example.com');
+    expect(overflowJoined).toContain('[at]example.com');
+    expect(overflowJoined).not.toContain('@example.com');
     expect(actionCommands).toBeUndefined();
     expect(cotBodies.join('\n')).not.toMatch(/HIDDEN_BUDGET_ERROR|TOOL_CALL_ARGS/);
   });
@@ -1954,6 +1962,257 @@ describe('CoT 与最终结果卡片联动', () => {
     expect(lastCard).not.toContain('cell_6_a');
     expect(overflowMd).toContain('| 表6A | 表6B |\n| --- | --- |\n| cell_6_a | cell_6_b |');
     expect(overflowMd).toContain('| 表7A | 表7B |\n| --- | --- |\n| cell_7_a | cell_7_b |');
+  });
+
+  it('startChannel 配置中文 streamInitialText 且真实 SDK 首卡使用中文占位与摘要', async () => {
+    const h = await createHarness({ agentKind: 'claude', messageReply: 'markdown' });
+    await startTestBridge(h);
+    const passedOpts = sdkMock.createLarkChannel.mock.calls.at(-1)?.[0] as {
+      outbound?: { streamInitialText?: string };
+    } | undefined;
+    expect(passedOpts?.outbound?.streamInitialText).toBe('正在思考…');
+
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    const createdCards: Array<Record<string, unknown>> = [];
+    const fakeSdkClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async (req: { data?: { data?: string } }) => {
+              createdCards.push(JSON.parse(String(req.data?.data ?? '{}')));
+              return { code: 0, data: { card_id: 'card_zh_1' } };
+            },
+            settings: async () => ({ code: 0, data: {} }),
+          },
+          cardElement: {
+            content: async () => ({ code: 0, data: {} }),
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_zh_1' } }),
+            reply: async () => ({ code: 0, data: { message_id: 'om_zh_1' } }),
+          },
+        },
+      },
+    };
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamInitialText: '正在思考…', streamThrottleMs: 1, streamThrottleChars: 1 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+    await sdkChannel.stream('oc_test', {
+      markdown: async (ctrl) => { await ctrl.setContent('你好'); },
+    });
+
+    const initial = createdCards[0] as {
+      config?: { summary?: { content?: string } };
+      body?: { elements?: Array<{ content?: string }> };
+    };
+    expect(initial?.body?.elements?.[0]?.content).toBe('正在思考…');
+    expect(initial?.config?.summary?.content).toBe('[生成中…]');
+  });
+
+  it('SDK CardStreamController 对 schema 2.0 卡片异常收尾时写入 body.elements 而非 v1 elements', async () => {
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    const patchedCards: Array<Record<string, unknown>> = [];
+    const fakeSdkClient = {
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_card_v2_err' } }),
+            reply: async () => ({ code: 0, data: { message_id: 'om_card_v2_err' } }),
+            patch: async (req: { data?: { content?: string } }) => {
+              patchedCards.push(JSON.parse(String(req.data?.content ?? '{}')));
+              return { code: 0, data: {} };
+            },
+          },
+        },
+      },
+    };
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamThrottleMs: 1, streamThrottleChars: 1 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+
+    await expect(
+      sdkChannel.stream('oc_test', {
+        card: {
+          initial: {
+            schema: '2.0',
+            config: { streaming_mode: true, summary: { content: '运行中' } },
+            body: { elements: [{ tag: 'markdown', content: '进行中' }] },
+          },
+          producer: async () => {
+            throw new Error('producer boom');
+          },
+        },
+      }),
+    ).rejects.toThrow('producer boom');
+
+    const failedPatch = patchedCards.at(-1) as {
+      schema?: string;
+      elements?: unknown;
+      config?: { streaming_mode?: boolean };
+      body?: { elements?: Array<{ tag?: string; content?: string; text_size?: string }> };
+    };
+    expect(failedPatch?.schema).toBe('2.0');
+    expect(failedPatch?.elements).toBeUndefined();
+    expect(failedPatch?.config?.streaming_mode).toBe(false);
+    expect(failedPatch?.body?.elements?.at(-1)).toEqual({
+      tag: 'markdown',
+      content: "<font color='grey'>⚠️ 生成中断</font>",
+      text_size: 'notation',
+    });
+  });
+
+  it('SDK card 流 PATCH 失败时返回 failed=true，card 模式自动补发完整终态卡片', async () => {
+    const { createLarkChannel } = await vi.importActual<typeof import('@larksuite/channel')>('@larksuite/channel');
+    const fakeSdkClient = {
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_card_patch_fail' } }),
+            reply: async () => ({ code: 0, data: { message_id: 'om_card_patch_fail' } }),
+            patch: async () => {
+              throw new Error('500 patch failed');
+            },
+          },
+        },
+      },
+    };
+    const sdkChannel = createLarkChannel({
+      appId: 'cli_test',
+      appSecret: 'sec_test',
+      outbound: { streamThrottleMs: 1, streamThrottleChars: 1 },
+      logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} },
+    });
+    (sdkChannel as unknown as { sender: { client: unknown } }).sender.client = fakeSdkClient;
+
+    let streamReceipt: unknown;
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events: [
+        { type: 'text', delta: 'CARD_PATCH_RECOVER_BODY' },
+        { type: 'final_text', content: 'CARD_PATCH_RECOVER_BODY' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (chatId, input, opts) => {
+        streamReceipt = await sdkChannel.stream(
+          chatId,
+          input as Parameters<typeof sdkChannel.stream>[1],
+          opts as Parameters<typeof sdkChannel.stream>[2],
+        );
+        return streamReceipt;
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_card_patch_fail_req', 'run'));
+    await waitFor(() =>
+      h.channel.sent.some((entry) => JSON.stringify(entry.content).includes('CARD_PATCH_RECOVER_BODY')),
+    );
+    expect(streamReceipt).toEqual({ messageId: 'om_card_patch_fail', failed: true });
+    expect(h.channel.sent).toHaveLength(1);
+    expect(JSON.stringify(h.channel.sent[0]?.content)).toContain('CARD_PATCH_RECOVER_BODY');
+  });
+
+  it('card 模式跳过与上一帧 JSON 完全等价的重复 update', async () => {
+    const updates: object[] = [];
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      showToolCalls: false,
+      cotMessages: 'off',
+      events: [
+        { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'hidden1' } },
+        { type: 'tool_result', id: 't1', output: 'ok', isError: false },
+        { type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'hidden2' } },
+        { type: 'tool_result', id: 't2', output: 'ok', isError: false },
+        { type: 'text', delta: '最终结果' },
+        { type: 'final_text', content: '最终结果' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const cardInput = input as {
+          card?: {
+            initial: object;
+            producer: (ctrl: { messageId: string; current: object; update: (next: object) => Promise<void> }) => Promise<void>;
+          };
+        };
+        await cardInput.card?.producer({
+          messageId: 'om_dedup_card',
+          current: cardInput.card.initial,
+          update: async (next) => { updates.push(next); },
+        });
+        return { messageId: 'om_dedup_card' };
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_dedup_req', 'run'));
+    await waitFor(() => updates.some((card) => JSON.stringify(card).includes('最终结果')));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const serialized = updates.map((card) => JSON.stringify(card));
+    for (let i = 1; i < serialized.length; i += 1) {
+      expect(serialized[i]).not.toBe(serialized[i - 1]);
+    }
+  });
+
+  it('card 模式超 22KB 终稿主卡控量并经 channel.send 自动续发脱敏尾段', async () => {
+    const updates: object[] = [];
+    const longAnswer = `START_CARD_22K\n\n${'长正文'.repeat(9_000)}\n\n联系 tail@example.com END_CARD_22K`;
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      showToolCalls: true,
+      cotMessages: 'off',
+      events: [
+        { type: 'text', delta: longAnswer },
+        { type: 'final_text', content: longAnswer },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const cardInput = input as {
+          card?: {
+            initial: object;
+            producer: (ctrl: { messageId: string; current: object; update: (next: object) => Promise<void> }) => Promise<void>;
+          };
+        };
+        await cardInput.card?.producer({
+          messageId: 'om_card_22k',
+          current: cardInput.card.initial,
+          update: async (next) => { updates.push(next); },
+        });
+        return { messageId: 'om_card_22k' };
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_card_22k_req', 'run'));
+    await waitFor(() => h.channel.sent.length >= 1);
+
+    const finalCardJson = JSON.stringify(updates.at(-1));
+    const overflowJoined = h.channel.sent
+      .map((entry) => (entry.content as { markdown?: string }).markdown ?? '')
+      .join('\n');
+    expect(Buffer.byteLength(finalCardJson, 'utf8')).toBeLessThan(22_000);
+    expect(finalCardJson).toContain('START_CARD_22K');
+    expect(finalCardJson).toMatch(/正文较长，其余 \d+ 个字符见下方续发消息。/);
+    expect(overflowJoined).toContain('END_CARD_22K');
+    expect(overflowJoined).toContain('tail[at]example.com');
+    expect(overflowJoined).not.toContain('tail@example.com');
   });
 });
 

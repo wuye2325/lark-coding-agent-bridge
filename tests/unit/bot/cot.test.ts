@@ -108,7 +108,42 @@ describe('COT event mapping', () => {
 
     expect(client.events.map((event) => event.event_type)).toContain('TOOL_CALL_ARGS');
     const result = client.events.find((event) => event.event_type === 'TOOL_CALL_RESULT');
-    expect(JSON.parse(result?.content ?? '{}').content).toBe('workspace');
+    expect(JSON.parse(result?.content ?? '{}').content).toEqual({
+      type: 'code',
+      code: 'workspace',
+    });
+  });
+
+  it('keeps event timestamps strictly monotonic numbers even when Date.now() does not advance', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const client = new FakeCotClient();
+      const publisher = new CotPublisher({
+        client,
+        chatId: 'oc_chat',
+        originMessageId: 'om_origin',
+        runId: 'run-monotonic',
+        scope: 'oc_chat',
+        inputPreview: 'monotonic',
+      });
+      await publisher.start();
+      await consumeCotEvents(iterate([
+        { type: 'text', delta: 'a' },
+        { type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'ls' } },
+        { type: 'tool_result', id: 'tool-1', output: 'ok', isError: false },
+        { type: 'done', terminationReason: 'normal' },
+      ]), publisher, { detail: 'brief' });
+
+      expect(client.events.length).toBeGreaterThanOrEqual(5);
+      for (let i = 0; i < client.events.length; i += 1) {
+        expect(typeof client.events[i]!.timestamp).toBe('number');
+        if (i > 0) {
+          expect(client.events[i]!.timestamp).toBeGreaterThan(client.events[i - 1]!.timestamp);
+        }
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('suppresses all tool details from native CoT while tool display is hidden', async () => {
@@ -598,7 +633,12 @@ describe('COT event mapping', () => {
     expect(calls[0]?.path).toContain('receive_id_type=chat_id');
     // thread_id is never a valid receive type for message_cot.
     expect(calls[0]?.path).not.toContain('thread_id');
-    expect(calls[0]?.body).toMatchObject({ receive_id: 'oc_chat', origin_message_id: 'om_origin' });
+    expect(calls[0]?.body).toMatchObject({
+      receive_id: 'oc_chat',
+      origin_message_id: 'om_origin',
+      enable_badge: false,
+      update_feed_rank: false,
+    });
   });
 
   it('closes the degraded COT bubble with the run outcome when the final update fails', async () => {
@@ -779,6 +819,11 @@ describe('COT event mapping', () => {
     for (const evt of seenBatches[1] ?? []) {
       expect(Buffer.byteLength(evt.content, 'utf8')).toBeLessThanOrEqual(1024);
     }
+    const retriedResult = seenBatches[1]?.find((evt) => evt.event_type === 'TOOL_CALL_RESULT');
+    expect(retriedResult).toBeDefined();
+    const parsedResult = JSON.parse(retriedResult!.content) as { content?: { type?: string; code?: string } };
+    expect(parsedResult.content?.type).toBe('code');
+    expect(typeof parsedResult.content?.code).toBe('string');
   });
 
   it('renders file_change with write icon, path summary, and omits oversized diffs under UTF-8 budget', async () => {

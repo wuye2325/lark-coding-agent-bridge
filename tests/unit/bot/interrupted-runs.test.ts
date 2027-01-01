@@ -10,6 +10,7 @@ import {
   type ActiveRunArtifact,
 } from '../../../src/bot/interrupted-runs.js';
 import { renderCard } from '../../../src/card/run-renderer.js';
+import { log } from '../../../src/core/logger.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -325,5 +326,49 @@ describe('recoverInterruptedRuns', () => {
     expect(
       JSON.stringify(renderCard(baseState, { interruptedNotice: RESTART_INTERRUPTED_NOTICE })),
     ).toContain(RESTART_INTERRUPTED_NOTICE);
+  });
+
+  it('将 14 天过期卡片（230031）分类记录为 card-expired 且不阻断其余条目恢复', async () => {
+    const file = await makeTempFile();
+    const store = new InterruptedRunStore(file);
+    await store.load();
+    store.beginRun(makeArtifact({ runId: 'expired-run', cardMessageId: 'om_card_expired', updatedAt: 5_000 }));
+    store.beginRun(makeArtifact({ runId: 'healthy-run', cardMessageId: 'om_card_healthy', updatedAt: 5_000 }));
+    await store.flush();
+
+    const infoSpy = vi.spyOn(log, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const channel = {
+      send: vi.fn(async () => ({ messageId: 'om_fallback' })),
+      updateCard: vi.fn(async (id: string) => {
+        if (id === 'om_card_expired') {
+          throw Object.assign(new Error('Message can only be updated within fourteen days'), { code: 230031 });
+        }
+      }),
+      removeReaction: vi.fn(async () => {}),
+    };
+
+    const count = await recoverInterruptedRuns({
+      store,
+      currentBootId: 'boot-b',
+      channel,
+      now: () => 6_000,
+    });
+
+    expect(count).toBe(2);
+    expect(channel.updateCard).toHaveBeenCalledWith('om_card_healthy', expect.any(Object));
+    expect(infoSpy).toHaveBeenCalledWith(
+      'interrupted-runs',
+      'card-expired',
+      expect.objectContaining({ runId: 'expired-run', cardMessageId: 'om_card_expired' }),
+    );
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      'interrupted-runs',
+      'card-update-failed',
+      expect.objectContaining({ runId: 'expired-run' }),
+    );
+    const reloaded = new InterruptedRunStore(file);
+    await reloaded.load();
+    expect(reloaded.pendingForRecovery('boot-c')).toEqual([]);
   });
 });

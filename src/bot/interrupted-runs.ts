@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import type { LarkChannel } from '@larksuite/channel';
+import { isFeishuCardExpiredError } from '../card/managed';
 import { renderCard } from '../card/run-renderer';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
@@ -226,11 +227,19 @@ export async function recoverInterruptedRuns(deps: RecoverInterruptedRunsDeps): 
         await channel.updateCard(artifact.cardMessageId, card);
         updatedInPlace = true;
       } catch (err) {
-        log.warn('interrupted-runs', 'card-update-failed', {
-          runId: artifact.runId,
-          cardMessageId: artifact.cardMessageId,
-          err: err instanceof Error ? err.message : String(err),
-        });
+        if (isFeishuCardExpiredError(err)) {
+          log.info('interrupted-runs', 'card-expired', {
+            runId: artifact.runId,
+            cardMessageId: artifact.cardMessageId,
+            err: err instanceof Error ? err.message : String(err),
+          });
+        } else {
+          log.warn('interrupted-runs', 'card-update-failed', {
+            runId: artifact.runId,
+            cardMessageId: artifact.cardMessageId,
+            err: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 

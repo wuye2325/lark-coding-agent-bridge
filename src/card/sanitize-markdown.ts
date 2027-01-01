@@ -19,6 +19,22 @@ function nextFenceState(current: string | null, rawLine: string): string | null 
   return null;
 }
 
+/** 返回文本末尾尚未闭合的代码围栏信息；无未闭合围栏时返回 null。 */
+export function openFenceAtEnd(text: string): { marker: string; info: string } | null {
+  if (!text) return null;
+  let fence: { marker: string; info: string } | null = null;
+  for (const rawLine of text.split('\n')) {
+    const updated = nextFenceState(fence?.marker ?? null, rawLine);
+    if (!fence && updated !== null) {
+      const info = rawLine.replace(/\r$/, '').trimStart().slice(updated.length);
+      fence = { marker: updated, info };
+    } else if (fence && updated === null) {
+      fence = null;
+    }
+  }
+  return fence;
+}
+
 function isLocalImageTarget(target: string): boolean {
   const trimmed = target.trim();
   if (!trimmed) return false;

@@ -53,6 +53,19 @@ export async function sendManagedCard(
   return { messageId, cardId };
 }
 
+/** 识别飞书 14 天卡片更新过期错误（code 230031 或官方过期文案）。 */
+export function isFeishuCardExpiredError(err: unknown): boolean {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; response?: { data?: { code?: unknown } } };
+    const codes = [rec.code, rec.response?.data?.code];
+    if (codes.some((code) => code === 230031 || code === '230031')) return true;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return /\b230031\b|Message has expired when updating message|Message can only be updated within fourteen days/i.test(
+    message,
+  );
+}
+
 /**
  * Update a managed card identified by the messageId of the message that
  * carries it. CardKit card-id sends use the per-card sequence required by the
@@ -76,12 +89,23 @@ export async function updateManagedCard(
       await channel.updateCard(messageId, card);
     }
   } catch (err) {
-    log.fail('card', err, {
-      step: 'managed-update',
-      kind: entry.kind,
-      cardId: entry.cardId,
-      seq: entry.sequence,
-    });
+    if (isFeishuCardExpiredError(err)) {
+      byMessageId.delete(messageId);
+      log.warn('card', 'managed-update-expired', {
+        kind: entry.kind,
+        cardId: entry.cardId,
+        messageId,
+        seq: entry.sequence,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    } else {
+      log.fail('card', err, {
+        step: 'managed-update',
+        kind: entry.kind,
+        cardId: entry.cardId,
+        seq: entry.sequence,
+      });
+    }
     throw err;
   }
 }

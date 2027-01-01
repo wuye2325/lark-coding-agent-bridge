@@ -137,7 +137,7 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
           "icon_position": "right",
           "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "<font color='grey'>过程记录 · 3 项工具调用（已结束）</font>",
+            "content": "<font color='grey'>过程详情 · 3 项工具调用</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
@@ -616,7 +616,9 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
       {
         "elements": [
           {
-            "content": "**Command**
+            "content": "- ✅ **Bash** — pwd
+
+**Command**
 \`\`\`bash
 pwd
 \`\`\`
@@ -641,7 +643,7 @@ pwd
           "icon_position": "right",
           "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "<font color='grey'>Bash — pwd</font>",
+            "content": "<font color='grey'>过程详情 · 1 项工具调用</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",
@@ -672,7 +674,9 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
       {
         "elements": [
           {
-            "content": "错误详情已收拢，首个工具错误见下方诊断记录。",
+            "content": "- ❌ **Read** — /missing.ts
+
+错误详情已收拢，首个工具错误见下方诊断记录。",
             "tag": "markdown",
             "text_size": "notation",
           },
@@ -689,7 +693,7 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
           "icon_position": "right",
           "padding": "2px 4px 2px 4px",
           "title": {
-            "content": "<font color='grey'>异常 · Read — /missing.ts</font>",
+            "content": "<font color='grey'>过程详情 · 1 项工具调用</font>",
             "tag": "markdown",
           },
           "vertical_align": "center",

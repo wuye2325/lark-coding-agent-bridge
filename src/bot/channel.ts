@@ -29,6 +29,7 @@ import type { TerminalActionDeclaration } from '../card/terminal-actions';
 import {
   firstToolErrorFromState,
   renderCard,
+  renderCardWithOverflow,
   writtenFilesFromState,
   type RunCardRenderOptions,
 } from '../card/run-renderer';
@@ -351,6 +352,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     outbound: {
       streamThrottleMs: 400,
       streamMaxElementChars: STREAM_MAX_ELEMENT_CHARS,
+      streamInitialText: '正在思考…',
     },
     // SDK 1.65.0-alpha.3+ knobs.
     wsConfig: {
@@ -1923,16 +1925,40 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let latestState: RunState = initialState;
       let producerStarted = false;
       let progressStreamFailed = false;
+      let cardStreamPatchFailed = false;
       let retriedEmptyResume = false;
+      const initialCard = renderCard(initialState, renderOptionsForState(initialState));
+      let lastCardJson: string | undefined = JSON.stringify(initialCard);
+      let terminalCardOverflowChunks: string[] = [];
       let cardCtrl:
         | { update(next: object | ((current: object) => object)): Promise<void> }
         | undefined;
+      const pushProgressCard = async (
+        ctrl: { update(next: object | ((current: object) => object)): Promise<void> },
+        state: RunState,
+      ): Promise<void> => {
+        const projected = filterForPrefs(state);
+        const options = renderOptionsForState(state);
+        let card: object;
+        if (controls.profileConfig.agentKind !== 'codex' && state.terminal !== 'running') {
+          const rendered = renderCardWithOverflow(projected, options);
+          card = rendered.card;
+          terminalCardOverflowChunks = rendered.overflowChunks;
+        } else {
+          card = renderCard(projected, options);
+          terminalCardOverflowChunks = [];
+        }
+        const serialized = JSON.stringify(card);
+        if (serialized === lastCardJson) return;
+        lastCardJson = serialized;
+        await ctrl.update(card);
+      };
       const progress = createLazyProgressStream(scope, replyMode, () =>
         channel.stream(
           chatId,
           {
             card: {
-              initial: renderCard(initialState, renderOptionsForState(initialState)),
+              initial: initialCard,
               producer: async (ctrl) => {
                 producerStarted = true;
                 if (progress.abandoned()) return;
@@ -1940,7 +1966,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
                 if (ctrl.messageId) {
                   interruptedRuns?.updateRun(execution.runId, { cardMessageId: ctrl.messageId });
                 }
-                await ctrl.update(renderCard(filterForPrefs(latestState), renderOptionsForState(latestState)));
+                await pushProgressCard(ctrl, latestState);
                 await renderDone;
               },
             },
@@ -1972,9 +1998,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = { ...latestState, silentWaitSeconds: elapsedSec };
           progress.ensureOpen();
           if (cardCtrl) {
-            void cardCtrl
-              .update(renderCard(filterForPrefs(latestState), renderOptionsForState(latestState)))
-              .catch(() => {});
+            void pushProgressCard(cardCtrl, latestState).catch(() => {});
           }
           scheduleSilentWait(silentIntervalMs);
         }, delayMs);
@@ -1999,7 +2023,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state), 'card')) progress.ensureOpen();
           if (cardCtrl) {
-            await cardCtrl.update(renderCard(filterForPrefs(state), renderOptionsForState(state)));
+            await pushProgressCard(cardCtrl, state);
           }
         },
         runTiming,
@@ -2037,8 +2061,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         stopSilentWait();
       }
       if (retriedEmptyResume) return;
+      const streamResult =
+        progress.opened() && !progress.abandoned() && !progressStreamFailed
+          ? await progress.settled.catch(() => undefined)
+          : undefined;
+      if (isStreamResultFailed(streamResult)) {
+        progressStreamFailed = true;
+        cardStreamPatchFailed = true;
+        log.warn('stream', 'card-stream-failed', { scope });
+      }
       if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
-        const streamResult = await progress.settled.catch(() => undefined);
         await tryBindOpenedTopic(extractStreamMessageId(streamResult));
       }
       await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
@@ -2056,6 +2088,28 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           cardRenderOptions: renderOptionsForState(latestState),
         });
         await tryBindOpenedTopic(sentMsgId);
+      } else if (controls.profileConfig.agentKind !== 'codex' && cardStreamPatchFailed) {
+        const sentMsgId = await sendFinalReply({
+          channel,
+          chatId,
+          scope,
+          state: filterForPrefs(latestState),
+          replyMode,
+          sendOpts,
+          cardRenderOptions: renderOptionsForState(latestState),
+        });
+        await tryBindOpenedTopic(sentMsgId);
+      } else if (
+        controls.profileConfig.agentKind !== 'codex' &&
+        progress.opened() &&
+        !progress.abandoned() &&
+        !progressStreamFailed
+      ) {
+        for (const chunk of terminalCardOverflowChunks) {
+          const result = await channel.send(chatId, { markdown: chunk }, sendOpts);
+          requireMessageReceipt(result, 'markdown');
+          log.info('outbound', 'sent', outboundLogFields({ scope, replyMode, sendOpts }, 'markdown', chunk, result));
+        }
       }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
@@ -2419,13 +2473,19 @@ async function sendFinalReply(input: {
   }
 
   if (input.replyMode === 'card' || input.forceCard) {
+    const { card, overflowChunks } = renderCardWithOverflow(input.state, input.cardRenderOptions);
     const result = await input.channel.send(
       input.chatId,
-      { card: renderCard(input.state, input.cardRenderOptions) },
+      { card },
       input.sendOpts,
     );
     requireMessageReceipt(result, 'card');
     log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
+    for (const chunk of overflowChunks) {
+      const chunkResult = await input.channel.send(input.chatId, { markdown: chunk }, input.sendOpts);
+      requireMessageReceipt(chunkResult, 'markdown');
+      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', chunk, chunkResult));
+    }
     return result.messageId;
   } else if (input.replyMode === 'markdown') {
     if (body.trim()) {
