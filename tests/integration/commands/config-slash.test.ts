@@ -55,10 +55,20 @@ describe('/config slash command', () => {
     const replyText = JSON.stringify(h.channel.sent.at(-1)?.content);
     expect(replyText).toContain('指令面板已同步');
     expect(replyText).toContain('新增');
+    expect(replyText).toContain('重排/更新 1 条');
     expect(replyText).toContain('已有 2 条');
     expect(h.remote.has('external_keep')).toBe(true);
     expect(h.remote.has('help')).toBe(true);
     expect(h.remote.has('config')).toBe(true);
+    expect(h.items.map((item) => item.command).slice(0, 6)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'config',
+      'status',
+      'help',
+    ]);
+    expect(h.items.at(-1)?.command).toBe('external_keep');
   });
 
   it('sends an incremental auth link card when scopes are missing and auto-syncs after completion', async () => {
@@ -217,9 +227,15 @@ async function createHarness(opts: {
     },
     'claude',
   );
+  const items: Array<Record<string, unknown>> = (opts.existingCommands ?? []).map((command, idx) => ({
+    command,
+    command_id: `id_${command}`,
+    create_time: String(1_700_000_000 - idx),
+  }));
   const remote = new Map<string, Record<string, unknown>>(
-    (opts.existingCommands ?? []).map((command) => [command, { command, command_id: `id_${command}` }]),
+    items.map((item) => [item.command as string, item]),
   );
+  let clock = 1_700_000_010;
 
   const channel = createFakeChannel();
   const raw = channel.rawClient as unknown as {
@@ -235,13 +251,33 @@ async function createHarness(opts: {
   };
   raw.request = async (payload) => {
     if (payload.method === 'GET' && payload.url === '/open-apis/application/v7/app_slash_commands') {
-      return { code: 0, data: { items: [...remote.values()] } };
+      return { code: 0, data: { items: items.map((item) => ({ ...item })) } };
     }
     if (payload.method === 'POST' && payload.url === '/open-apis/application/v7/app_slash_commands') {
-      const data = payload.data as { command: string; description: Record<string, unknown> };
+      const data = payload.data as { command: string; description: Record<string, unknown>; icon?: unknown };
       const id = `created_${data.command}`;
-      remote.set(data.command, { ...data, command_id: id });
+      clock += 1;
+      const entry = { ...data, command_id: id, create_time: String(clock) };
+      items.unshift(entry);
+      remote.set(data.command, entry);
       return { code: 0, data: { command_id: id } };
+    }
+    if (payload.method === 'PATCH' && payload.url.startsWith('/open-apis/application/v7/app_slash_commands/')) {
+      const id = decodeURIComponent(payload.url.split('/').pop() ?? '');
+      const target = items.find((item) => item.command_id === id);
+      if (!target) return { code: 404, msg: 'command not found' };
+      const data = payload.data as { description?: Record<string, unknown>; icon?: unknown };
+      if (data.description) target.description = data.description;
+      if (data.icon) target.icon = data.icon;
+      return { code: 0, data: { command_id: id } };
+    }
+    if (payload.method === 'DELETE' && payload.url.startsWith('/open-apis/application/v7/app_slash_commands/')) {
+      const id = decodeURIComponent(payload.url.split('/').pop() ?? '');
+      const idx = items.findIndex((item) => item.command_id === id);
+      if (idx === -1) return { code: 404, msg: 'command not found' };
+      const [removed] = items.splice(idx, 1);
+      if (typeof removed?.command === 'string') remote.delete(removed.command);
+      return { code: 0, data: {} };
     }
     throw new Error(`Unexpected request: ${payload.method} ${payload.url}`);
   };
@@ -266,6 +302,7 @@ async function createHarness(opts: {
   return {
     channel,
     remote,
+    items,
     async command(content: string, senderId: string): Promise<boolean> {
       const msg: NormalizedMessage = {
         messageId: 'om_cmd',

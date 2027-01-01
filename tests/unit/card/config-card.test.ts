@@ -318,6 +318,14 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     expect(JSON.stringify(slashGrantedOk)).toContain('新增 5 条');
     expect(JSON.stringify(slashGrantedOk)).toContain('已有 2 条');
 
+    const slashGrantedUpdated = slashCommandScopeGrantedCard({
+      created: 1,
+      updated: 3,
+      existing: 2,
+      failed: 0,
+    });
+    expect(JSON.stringify(slashGrantedUpdated)).toContain('重排/更新 3 条');
+
     const slashGrantedPartial = slashCommandScopeGrantedCard({
       created: 2,
       existing: 1,

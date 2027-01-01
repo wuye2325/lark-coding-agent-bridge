@@ -2086,24 +2086,26 @@ async function handleConfigSlash(ctx: CommandContext): Promise<void> {
     await promptSlashCommandScopeGrant(ctx, appId, manifest);
     return;
   }
+  const updatedPart = res.updated.length > 0 ? `，重排/更新 ${res.updated.length} 条` : '';
   if (res.failed.length > 0) {
     await reply(
       ctx,
-      `⚠️ 飞书 \`/\` 指令面板同步部分失败（新增 ${res.created.length} 条，已有 ${res.existing.length} 条，失败 ${res.failed.length} 条）：${res.failed[0]?.error ?? '未知错误'}`,
+      `⚠️ 飞书 \`/\` 指令面板同步部分失败（新增 ${res.created.length} 条${updatedPart}，已有 ${res.existing.length} 条，失败 ${res.failed.length} 条）：${res.failed[0]?.error ?? '未知错误'}`,
     );
     return;
   }
   await reply(
     ctx,
-    `✅ 飞书 \`/\` 指令面板已同步（新增 ${res.created.length} 条，已有 ${res.existing.length} 条）。\n飞书客户端缓存刷新后，在输入框打 \`/\` 即可看到指令列表。`,
+    `✅ 飞书 \`/\` 指令面板已同步（新增 ${res.created.length} 条${updatedPart}，已有 ${res.existing.length} 条）。\n飞书客户端缓存刷新后，在输入框打 \`/\` 即可看到指令列表。`,
   );
 }
 
 function formatSlashGrantResultText(summary: SlashCommandSyncSummary): string {
+  const updatedPart = (summary.updated ?? 0) > 0 ? `，重排/更新 ${summary.updated} 条` : '';
   if (summary.failed > 0) {
-    return `⚠️ 斜杠指令权限已生效，但同步存在失败（新增 ${summary.created} 条，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。请稍后重试 \`/config slash\`。`;
+    return `⚠️ 斜杠指令权限已生效，但同步存在失败（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。请稍后重试 \`/config slash\`。`;
   }
-  return `✅ 斜杠指令权限已生效，并已自动同步（新增 ${summary.created} 条，已有 ${summary.existing} 条）。飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。`;
+  return `✅ 斜杠指令权限已生效，并已自动同步（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条）。飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。`;
 }
 
 async function promptSlashCommandScopeGrant(
@@ -2184,6 +2186,7 @@ async function promptSlashCommandScopeGrant(
           }
           summary = {
             created: res.created.length,
+            updated: res.updated.length,
             existing: res.existing.length,
             failed: res.failed.length,
             ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),

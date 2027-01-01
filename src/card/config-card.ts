@@ -542,6 +542,7 @@ export function slashCommandScopeGrantCard(url: string, expireMins: number): obj
 
 export interface SlashCommandSyncSummary {
   created: number;
+  updated?: number;
   existing: number;
   failed: number;
   error?: string;
@@ -549,9 +550,10 @@ export interface SlashCommandSyncSummary {
 
 /** Replaces {@link slashCommandScopeGrantCard} in place once authorization completes. */
 export function slashCommandScopeGrantedCard(summary: SlashCommandSyncSummary): object {
+  const updatedPart = (summary.updated ?? 0) > 0 ? `，重排/更新 ${summary.updated} 条` : '';
   const detail = summary.failed > 0
-    ? `权限已生效，但同步存在失败（新增 ${summary.created} 条，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。\n\n_请稍后再执行 \`/config slash\` 重试。_`
-    : `权限已生效，并已自动同步（新增 ${summary.created} 条，已有 ${summary.existing} 条）。\n\n_飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。_`;
+    ? `权限已生效，但同步存在失败（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。\n\n_请稍后再执行 \`/config slash\` 重试。_`
+    : `权限已生效，并已自动同步（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条）。\n\n_飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。_`;
   return {
     schema: '2.0',
     config: { summary: { content: '授权成功' } },
