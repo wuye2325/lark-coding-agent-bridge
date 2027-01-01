@@ -30,13 +30,14 @@ import {
   groupMsgScopeGrantedCard,
   slashCommandScopeGrantCard,
   slashCommandScopeGrantedCard,
+  type SlashCommandSyncSummary,
 } from '../card/config-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope, hasSlashCommandScopes } from '../bot/app-scope';
 import {
+  asSlashCommandClient,
   buildSlashCommandManifest,
   SLASH_COMMAND_TENANT_SCOPES,
   syncSlashCommands,
-  type SlashCommandRequestClient,
   type SlashCommandSpec,
 } from '../bot/slash-commands';
 import { requestScopeGrantLink } from '../bot/wizard';
@@ -2038,6 +2039,19 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
   }
 }
 
+const activeSlashScopeGrants = new Map<string, AbortController>();
+
+/** Cancel any in-flight `/config slash` scope-grant polling on disconnect or reconnect. */
+export function cancelPendingSlashScopeGrants(profile?: string): void {
+  const prefix = profile ? `${profile}:` : '';
+  for (const [key, controller] of activeSlashScopeGrants) {
+    if (!prefix || key.startsWith(prefix)) {
+      controller.abort();
+      activeSlashScopeGrants.delete(key);
+    }
+  }
+}
+
 async function handleConfigSlash(ctx: CommandContext): Promise<void> {
   const appId = ctx.controls.cfg.accounts.app.id;
   const manifest = buildSlashCommandManifest({
@@ -2050,16 +2064,13 @@ async function handleConfigSlash(ctx: CommandContext): Promise<void> {
     return;
   }
 
-  const rawClient = (ctx.channel as { rawClient?: Partial<SlashCommandRequestClient> }).rawClient;
-  if (typeof rawClient?.request !== 'function') {
+  const client = asSlashCommandClient(ctx.channel);
+  if (!client) {
     await reply(ctx, '⚠️ 当前通道不支持直接调用斜杠指令接口，请检查运行环境。');
     return;
   }
 
-  const res = await syncSlashCommands({
-    client: rawClient as SlashCommandRequestClient,
-    manifest,
-  });
+  const res = await syncSlashCommands({ client, manifest });
   if (res.missingPermission) {
     await promptSlashCommandScopeGrant(ctx, appId, manifest);
     return;
@@ -2077,18 +2088,35 @@ async function handleConfigSlash(ctx: CommandContext): Promise<void> {
   );
 }
 
+function formatSlashGrantResultText(summary: SlashCommandSyncSummary): string {
+  if (summary.failed > 0) {
+    return `⚠️ 斜杠指令权限已生效，但同步存在失败（新增 ${summary.created} 条，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。请稍后重试 \`/config slash\`。`;
+  }
+  return `✅ 斜杠指令权限已生效，并已自动同步（新增 ${summary.created} 条，已有 ${summary.existing} 条）。飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。`;
+}
+
 async function promptSlashCommandScopeGrant(
   ctx: CommandContext,
   appId: string,
   manifest: readonly SlashCommandSpec[],
 ): Promise<void> {
+  const grantKey = `${ctx.controls.profile}:${appId}`;
+  activeSlashScopeGrants.get(grantKey)?.abort();
+  const controller = new AbortController();
+  activeSlashScopeGrants.set(grantKey, controller);
+
   let link;
   try {
     link = await requestScopeGrantLink({
       appId,
       tenantScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+      signal: controller.signal,
     });
   } catch (err) {
+    if (activeSlashScopeGrants.get(grantKey) === controller) {
+      activeSlashScopeGrants.delete(grantKey);
+    }
+    if (controller.signal.aborted) return;
     log.warn('command', 'slash-scope-grant-link-failed', { err: String(err) });
     await reply(
       ctx,
@@ -2099,7 +2127,7 @@ async function promptSlashCommandScopeGrant(
   }
 
   const expireMins = Math.max(1, Math.round(link.expireIn / 60));
-  let sent;
+  let sent: { messageId: string } | undefined;
   try {
     sent = await sendManagedCard(
       ctx.channel,
@@ -2111,47 +2139,71 @@ async function promptSlashCommandScopeGrant(
     log.warn('command', 'slash-scope-grant-card-send-failed', { err: String(err) });
     await reply(
       ctx,
-      `缺少斜杠指令权限，请点此一键补授权（约 ${expireMins} 分钟内有效）：\n${link.url}`,
+      `缺少斜杠指令权限，请点此一键补授权（约 ${expireMins} 分钟内有效）：\n${link.url}\n\n_确认授权后会自动同步内建指令面板，无需重启 bot。_`,
     );
-    return;
   }
 
-  void link.completion.then(
-    async () => {
-      log.info('command', 'slash-scope-granted', { appId });
-      const rawClient = (ctx.channel as { rawClient?: Partial<SlashCommandRequestClient> }).rawClient;
-      let summary: { created: number; existing: number; failed: number; error?: string };
-      if (typeof rawClient?.request === 'function') {
-        const res = await syncSlashCommands({
-          client: rawClient as SlashCommandRequestClient,
-          manifest,
-        });
-        summary = {
-          created: res.created.length,
-          existing: res.existing.length,
-          failed: res.failed.length,
-          ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
-        };
-      } else {
-        summary = {
-          created: 0,
-          existing: 0,
-          failed: manifest.length,
-          error: '当前通道不支持直接调用斜杠指令接口',
-        };
+  void link.completion
+    .then(
+      async () => {
+        if (controller.signal.aborted) {
+          if (sent) forgetManagedCard(sent.messageId);
+          return;
+        }
+        log.info('command', 'slash-scope-granted', { appId });
+        const client = asSlashCommandClient(ctx.channel);
+        let summary: SlashCommandSyncSummary;
+        if (client) {
+          const res = await syncSlashCommands({
+            client,
+            manifest,
+            signal: controller.signal,
+          });
+          if (res.aborted || controller.signal.aborted) {
+            if (sent) forgetManagedCard(sent.messageId);
+            return;
+          }
+          summary = {
+            created: res.created.length,
+            existing: res.existing.length,
+            failed: res.failed.length,
+            ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
+          };
+        } else {
+          summary = {
+            created: 0,
+            existing: 0,
+            failed: manifest.length,
+            error: '当前通道不支持直接调用斜杠指令接口',
+          };
+        }
+        if (sent) {
+          await updateManagedCard(
+            ctx.channel,
+            sent.messageId,
+            slashCommandScopeGrantedCard(summary),
+          ).catch(() => {});
+          forgetManagedCard(sent.messageId);
+        } else {
+          await reply(ctx, formatSlashGrantResultText(summary));
+        }
+      },
+      (err) => {
+        if (!controller.signal.aborted) {
+          log.info('command', 'slash-scope-grant-not-completed', { err: String(err) });
+        }
+        if (sent) forgetManagedCard(sent.messageId);
+      },
+    )
+    .catch((err) => {
+      log.warn('command', 'slash-scope-grant-finalize-failed', { err: String(err) });
+      if (sent) forgetManagedCard(sent.messageId);
+    })
+    .finally(() => {
+      if (activeSlashScopeGrants.get(grantKey) === controller) {
+        activeSlashScopeGrants.delete(grantKey);
       }
-      await updateManagedCard(
-        ctx.channel,
-        sent.messageId,
-        slashCommandScopeGrantedCard(summary),
-      ).catch(() => {});
-      forgetManagedCard(sent.messageId);
-    },
-    (err) => {
-      log.info('command', 'slash-scope-grant-not-completed', { err: String(err) });
-      forgetManagedCard(sent.messageId);
-    },
-  );
+    });
 }
 
 function warmAntigravityCatalogBounded(

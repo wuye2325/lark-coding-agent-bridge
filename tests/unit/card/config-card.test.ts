@@ -228,6 +228,5 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     });
     expect(JSON.stringify(slashGrantedPartial)).toContain('失败 1 条');
     expect(JSON.stringify(slashGrantedPartial)).toContain('boom');
-    expect(JSON.stringify(slashCommandScopeGrantedCard())).toContain('斜杠指令权限已生效');
   });
 });

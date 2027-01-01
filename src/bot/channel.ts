@@ -47,6 +47,7 @@ import {
   STREAM_MAX_ELEMENT_CHARS,
 } from '../card/text-renderer';
 import {
+  cancelPendingSlashScopeGrants,
   tryHandleCommand,
   tryHandleUnsupportedCodexSlashCommand,
   type Controls,
@@ -96,7 +97,6 @@ import {
   mergeWrittenFiles,
 } from '../workspace/git-change-tracker';
 import { ActiveRuns, type RunHandle } from './active-runs';
-import { hasSlashCommandScopes } from './app-scope';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
 import { InterruptedRunStore, recoverInterruptedRuns } from './interrupted-runs';
@@ -111,11 +111,7 @@ import { replySendOpts } from './reply-send-opts';
 import { lookupMessageThreadId } from './thread-id';
 import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
-import {
-  buildSlashCommandManifest,
-  syncSlashCommands,
-  type SlashCommandRequestClient,
-} from './slash-commands';
+import { startSlashCommandSync } from './slash-commands';
 import type { AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
@@ -766,6 +762,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ownerRefresh.stop();
       knownChatsRefresh.stop();
       slashSyncAbort.abort();
+      cancelPendingSlashScopeGrants(controls.profile);
       keepalive.stop();
       // Stop meeting timers but stay in the meetings: /reconnect tears the
       // channel down and rebuilds it, and auto-leaving every meeting on a
@@ -818,68 +815,6 @@ function startKnownChatsRefreshTimer(
       clearInterval(timer);
     },
   };
-}
-
-async function startSlashCommandSync(opts: {
-  channel: LarkChannel;
-  appId: string;
-  agentKind: AgentKind;
-  meetingEnabled: boolean;
-  signal: AbortSignal;
-}): Promise<void> {
-  const { channel, appId, agentKind, meetingEnabled, signal } = opts;
-  try {
-    const raw = (channel as {
-      rawClient?: {
-        request?: unknown;
-        application?: { application?: { get?: unknown } };
-      };
-    }).rawClient;
-    // Skip channels that do not expose the full OpenAPI surface (e.g. minimal test mocks).
-    if (typeof raw?.application?.application?.get !== 'function' || typeof raw?.request !== 'function') {
-      return;
-    }
-    const hasScopes = await hasSlashCommandScopes(channel, appId);
-    if (signal.aborted) return;
-    if (hasScopes === false) {
-      log.info('slash-commands', 'skip-missing-scope', { appId });
-      return;
-    }
-    const manifest = buildSlashCommandManifest({ agentKind, meetingEnabled });
-    const result = await syncSlashCommands({
-      client: raw as SlashCommandRequestClient,
-      manifest,
-      signal,
-    });
-    if (result.aborted) return;
-    if (result.missingPermission) {
-      log.info('slash-commands', 'skip-missing-scope', { appId });
-      return;
-    }
-    if (result.failed.length > 0) {
-      log.warn('slash-commands', 'sync-partial', {
-        appId,
-        created: result.created.length,
-        existing: result.existing.length,
-        failed: result.failed.length,
-        error: result.failed[0]?.error,
-      });
-      return;
-    }
-    if (result.created.length > 0) {
-      log.info('slash-commands', 'synced', {
-        appId,
-        created: result.created.length,
-        existing: result.existing.length,
-      });
-    }
-  } catch (err) {
-    if (signal.aborted) return;
-    log.warn('slash-commands', 'sync-failed', {
-      appId,
-      err: err instanceof Error ? err.message : String(err),
-    });
-  }
 }
 
 async function sendNonAllowedGroupHint(

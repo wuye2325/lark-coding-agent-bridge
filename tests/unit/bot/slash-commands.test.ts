@@ -95,6 +95,7 @@ describe('syncSlashCommands', () => {
     expect(postCall).toEqual({
       method: 'POST',
       url: '/open-apis/application/v7/app_slash_commands',
+      signal: expect.any(AbortSignal),
       data: {
         command: 'status',
         description: {
@@ -191,26 +192,67 @@ describe('syncSlashCommands', () => {
     expect(res2.aborted).toBe(true);
     expect(res2.created).toEqual([{ command: 'new', commandId: 'id_1' }]);
   });
+
+  it('reports per-request timeout as failed instead of aborted', async () => {
+    const client: SlashCommandRequestClient = {
+      request<T>(payload: { signal?: AbortSignal }): Promise<T> {
+        return new Promise<T>((_resolve, reject) => {
+          payload.signal?.addEventListener('abort', () => {
+            const err = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+            reject(err);
+          });
+        });
+      },
+    };
+    const res = await syncSlashCommands({
+      client,
+      manifest: [{ command: 'new', icon: 'ai-deepthink_outlined', zhCn: '新会话', enUs: 'New' }],
+      timeoutMs: 20,
+    });
+    expect(res.aborted).toBe(false);
+    expect(res.missingPermission).toBe(false);
+    expect(res.failed).toHaveLength(1);
+    expect(res.failed[0]?.error).toContain('timed out');
+  });
 });
 
 describe('hasSlashCommandScopes', () => {
-  it('requires both slash command scopes and returns null on lookup error', async () => {
-    const makeChannel = (scopes: string[] | 'fail') =>
+  it('requires both slash command scopes and returns null on failure, non-zero code, or missing scopes', async () => {
+    const makeChannel = (resp: unknown | 'fail') =>
       ({
         rawClient: {
           application: {
             application: {
               get: async () => {
-                if (scopes === 'fail') throw new Error('network error');
-                return { data: { app: { scopes: scopes.map((scope) => ({ scope })) } } };
+                if (resp === 'fail') throw new Error('network error');
+                return resp;
               },
             },
           },
         },
       }) as unknown as LarkChannel;
 
-    expect(await hasSlashCommandScopes(makeChannel([...SLASH_COMMAND_TENANT_SCOPES]), 'cli_test')).toBe(true);
-    expect(await hasSlashCommandScopes(makeChannel(['application:app_slash_command:read']), 'cli_test')).toBe(false);
+    expect(
+      await hasSlashCommandScopes(
+        makeChannel({ code: 0, data: { app: { scopes: [...SLASH_COMMAND_TENANT_SCOPES].map((scope) => ({ scope })) } } }),
+        'cli_test',
+      ),
+    ).toBe(true);
+    expect(
+      await hasSlashCommandScopes(
+        makeChannel({ code: 0, data: { app: { scopes: [{ scope: 'application:app_slash_command:read' }] } } }),
+        'cli_test',
+      ),
+    ).toBe(false);
+    expect(
+      await hasSlashCommandScopes(makeChannel({ code: 0, data: { app: { scopes: [] } } }), 'cli_test'),
+    ).toBe(false);
+    expect(
+      await hasSlashCommandScopes(makeChannel({ code: 99991663, msg: 'token invalid', data: {} }), 'cli_test'),
+    ).toBeNull();
+    expect(
+      await hasSlashCommandScopes(makeChannel({ code: 0, data: { app: {} } }), 'cli_test'),
+    ).toBeNull();
     expect(await hasSlashCommandScopes(makeChannel('fail'), 'cli_test')).toBeNull();
   });
 });

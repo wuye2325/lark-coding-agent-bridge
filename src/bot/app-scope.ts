@@ -1,6 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
 import { log } from '../core/logger';
-import { SLASH_COMMAND_TENANT_SCOPES } from './slash-commands';
 
 /**
  * Scope that lets the app receive group messages that DON'T @ the bot.
@@ -11,13 +10,23 @@ import { SLASH_COMMAND_TENANT_SCOPES } from './slash-commands';
 export const GROUP_MSG_SCOPE = 'im:message.group_msg';
 
 /**
+ * Feishu tenant scopes required to read and register native "/" slash commands
+ * for an app via `/open-apis/application/v7/app_slash_commands`.
+ */
+export const SLASH_COMMAND_TENANT_SCOPES = [
+  'application:app_slash_command:read',
+  'application:app_slash_command:write',
+] as const;
+
+/**
  * Fetch the set of scopes currently granted to this app via
  * `application.v6.application.get`. The channel's `getAppInfo()` only
  * surfaces owner/name, so we read the `scopes` array off the raw node-sdk
  * client instead.
  *
- * Returns `null` on API failure — the caller treats "unknown" as "don't
- * nag the user" rather than guessing the scope is missing.
+ * Returns `null` on API failure, non-zero `code`, or missing `scopes` array —
+ * the caller treats "unknown" as "don't nag the user" rather than guessing the
+ * scope is missing.
  */
 export async function fetchGrantedScopes(
   channel: LarkChannel,
@@ -28,7 +37,19 @@ export async function fetchGrantedScopes(
       params: { lang: 'zh_cn', user_id_type: 'open_id' },
       path: { app_id: appId },
     });
-    const scopes = res.data?.app?.scopes ?? [];
+    if (res?.code !== undefined && res.code !== 0) {
+      log.warn('app-scope', 'fetch-failed', {
+        appId,
+        code: res.code,
+        msg: res.msg,
+      });
+      return null;
+    }
+    const scopes = res?.data?.app?.scopes;
+    if (!Array.isArray(scopes)) {
+      log.warn('app-scope', 'fetch-missing-scopes', { appId });
+      return null;
+    }
     return new Set(scopes.map((s) => s.scope));
   } catch (err) {
     log.warn('app-scope', 'fetch-failed', {

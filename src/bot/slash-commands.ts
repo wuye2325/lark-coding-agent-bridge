@@ -1,15 +1,12 @@
+import type { LarkChannel } from '@larksuite/channel';
 import type { AgentKind } from '../config/profile-schema';
+import { log } from '../core/logger';
+import { hasSlashCommandScopes, SLASH_COMMAND_TENANT_SCOPES } from './app-scope';
 
-/**
- * Feishu tenant scopes required to read and register native "/" slash commands
- * for an app via `/open-apis/application/v7/app_slash_commands`.
- */
-export const SLASH_COMMAND_TENANT_SCOPES = [
-  'application:app_slash_command:read',
-  'application:app_slash_command:write',
-] as const;
+export { SLASH_COMMAND_TENANT_SCOPES };
 
 export const DEFAULT_SLASH_COMMAND_ICON = 'ai-agent_outlined';
+export const DEFAULT_SLASH_COMMAND_TIMEOUT_MS = 15_000;
 
 const SLASH_ENDPOINT = '/open-apis/application/v7/app_slash_commands';
 const MISSING_PERMISSION_CODES = new Set(['99991640', '99991672']);
@@ -77,12 +74,23 @@ function normalizeCode(value: unknown): string | undefined {
   return undefined;
 }
 
-function isAbortError(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
+function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
   const code = (err as { code?: unknown }).code;
   return name === 'AbortError' || name === 'CanceledError' || code === 'ERR_CANCELED';
+}
+
+function buildRequestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal | undefined {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return signal;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+/** Extract the generic OpenAPI request client from a channel when supported. */
+export function asSlashCommandClient(channel: LarkChannel): SlashCommandRequestClient | null {
+  const raw = (channel as { rawClient?: { request?: unknown } }).rawClient;
+  return typeof raw?.request === 'function' ? (raw as SlashCommandRequestClient) : null;
 }
 
 function extractApiError(err: unknown): { message: string; code?: string; msg?: string } {
@@ -252,11 +260,13 @@ export function buildSlashCommandManifest(opts?: {
 export async function listSlashCommands(
   client: SlashCommandRequestClient,
   signal?: AbortSignal,
+  timeoutMs = DEFAULT_SLASH_COMMAND_TIMEOUT_MS,
 ): Promise<SlashCommandItem[]> {
+  const requestSignal = buildRequestSignal(signal, timeoutMs);
   const body = await client.request<unknown>({
     method: 'GET',
     url: SLASH_ENDPOINT,
-    ...(signal ? { signal } : {}),
+    ...(requestSignal ? { signal: requestSignal } : {}),
   });
   const data = unwrapEnvelope<{ items?: unknown }>(body, 'Feishu slash command list');
   return Array.isArray(data.items) ? (data.items as SlashCommandItem[]) : [];
@@ -270,8 +280,9 @@ export async function syncSlashCommands(opts: {
   client: SlashCommandRequestClient;
   manifest: readonly SlashCommandSpec[];
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<SlashCommandSyncResult> {
-  const { client, manifest, signal } = opts;
+  const { client, manifest, signal, timeoutMs = DEFAULT_SLASH_COMMAND_TIMEOUT_MS } = opts;
   const created: Array<{ command: string; commandId: string | null }> = [];
   const existingSet = new Set<string>();
   const knownSet = new Set<string>();
@@ -281,8 +292,9 @@ export async function syncSlashCommands(opts: {
     return { created, existing: [], failed, missingPermission: false, aborted: true };
   }
 
+  const listSignal = buildRequestSignal(signal, timeoutMs);
   try {
-    const items = await listSlashCommands(client, signal);
+    const items = await listSlashCommands(client, listSignal, 0);
     for (const item of items) {
       if (typeof item?.command === 'string' && item.command) {
         const name = item.command.replace(/^\//, '');
@@ -291,8 +303,15 @@ export async function syncSlashCommands(opts: {
       }
     }
   } catch (err) {
-    if (isAbortError(err, signal)) {
+    if (signal?.aborted) {
       return { created, existing: [], failed, missingPermission: false, aborted: true };
+    }
+    if (listSignal?.aborted || isAbortError(err)) {
+      failed.push({
+        command: '*',
+        error: `Feishu slash command request timed out (${timeoutMs}ms)`,
+      });
+      return { created, existing: [], failed, missingPermission: false, aborted: false };
     }
     const info = extractApiError(err);
     const missingPermission = isMissingPermissionError(info);
@@ -317,6 +336,7 @@ export async function syncSlashCommands(opts: {
     }
     const command = entry.command.trim().replace(/^\//, '');
     if (!command || knownSet.has(command)) continue;
+    const postSignal = buildRequestSignal(signal, timeoutMs);
     try {
       const body = await client.request<unknown>({
         method: 'POST',
@@ -329,7 +349,7 @@ export async function syncSlashCommands(opts: {
             icon: { icon_key: entry.icon || DEFAULT_SLASH_COMMAND_ICON },
           },
         },
-        ...(signal ? { signal } : {}),
+        ...(postSignal ? { signal: postSignal } : {}),
       });
       const data = unwrapEnvelope<{ command_id?: string }>(
         body,
@@ -341,7 +361,7 @@ export async function syncSlashCommands(opts: {
       });
       knownSet.add(command);
     } catch (err) {
-      if (isAbortError(err, signal)) {
+      if (signal?.aborted) {
         return {
           created,
           existing: [...existingSet],
@@ -349,6 +369,13 @@ export async function syncSlashCommands(opts: {
           missingPermission,
           aborted: true,
         };
+      }
+      if (postSignal?.aborted || isAbortError(err)) {
+        failed.push({
+          command,
+          error: `Feishu slash command request timed out (${timeoutMs}ms)`,
+        });
+        continue;
       }
       const info = extractApiError(err);
       if (info.code === '40000000' && info.msg && ALREADY_EXISTS_RE.test(info.msg)) {
@@ -375,4 +402,69 @@ export async function syncSlashCommands(opts: {
     missingPermission,
     aborted: false,
   };
+}
+
+/** Best-effort startup sync for native slash commands; never throws or blocks channel connect. */
+export async function startSlashCommandSync(opts: {
+  channel: LarkChannel;
+  appId: string;
+  agentKind: AgentKind;
+  meetingEnabled: boolean;
+  signal: AbortSignal;
+  timeoutMs?: number;
+}): Promise<void> {
+  const { channel, appId, agentKind, meetingEnabled, signal, timeoutMs } = opts;
+  try {
+    const raw = (channel as {
+      rawClient?: {
+        application?: { application?: { get?: unknown } };
+      };
+    }).rawClient;
+    const client = asSlashCommandClient(channel);
+    // Skip channels that do not expose the full OpenAPI surface (e.g. minimal test mocks).
+    if (typeof raw?.application?.application?.get !== 'function' || !client) {
+      return;
+    }
+    const hasScopes = await hasSlashCommandScopes(channel, appId);
+    if (signal.aborted) return;
+    if (hasScopes === false) {
+      log.info('slash-commands', 'skip-missing-scope', { appId });
+      return;
+    }
+    const manifest = buildSlashCommandManifest({ agentKind, meetingEnabled });
+    const result = await syncSlashCommands({
+      client,
+      manifest,
+      signal,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+    if (result.aborted) return;
+    if (result.missingPermission) {
+      log.info('slash-commands', 'skip-missing-scope', { appId });
+      return;
+    }
+    if (result.failed.length > 0) {
+      log.warn('slash-commands', 'sync-partial', {
+        appId,
+        created: result.created.length,
+        existing: result.existing.length,
+        failed: result.failed.length,
+        error: result.failed[0]?.error,
+      });
+      return;
+    }
+    if (result.created.length > 0) {
+      log.info('slash-commands', 'synced', {
+        appId,
+        created: result.created.length,
+        existing: result.existing.length,
+      });
+    }
+  } catch (err) {
+    if (signal.aborted) return;
+    log.warn('slash-commands', 'sync-failed', {
+      appId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
