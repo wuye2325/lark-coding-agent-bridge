@@ -7,45 +7,51 @@ const INTERNAL_KEYS = new Set(['__bridge_cb', 'callback_id', 'bridge_token', 'cm
 const SENSITIVE_KEY_RE = /secret|token|password|key/i;
 const SUMMARY_MAX_CODE_POINTS = 300;
 
-function truncateCodePoints(text: string, max: number): string {
+function truncateTailCodePoints(text: string, max: number): string {
   const chars = Array.from(text);
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join('')}…`;
 }
 
+function redactSensitiveValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSensitiveValue);
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = SENSITIVE_KEY_RE.test(k) ? '***' : redactSensitiveValue(v);
+  }
+  return out;
+}
+
 function formatReceiptSummary(data: Record<string, unknown>): string {
   const entries: Array<{ key: string; value: string; scalar: boolean }> = [];
+  const pushEntry = (key: string, raw: unknown, allowScalarShorthand: boolean): void => {
+    const scalar = allowScalarShorthand && (raw === null || ['string', 'number', 'boolean'].includes(typeof raw));
+    const value = SENSITIVE_KEY_RE.test(key) ? '***' : formatValue(raw);
+    entries.push({ key, value, scalar });
+  };
   for (const [key, raw] of Object.entries(data)) {
     if (INTERNAL_KEYS.has(key)) continue;
     if (key === 'form_value' && raw && typeof raw === 'object' && !Array.isArray(raw)) {
       for (const [formKey, formVal] of Object.entries(raw as Record<string, unknown>)) {
-        entries.push({
-          key: formKey,
-          value: SENSITIVE_KEY_RE.test(formKey) ? '***' : formatValue(formVal),
-          scalar: false,
-        });
+        pushEntry(formKey, formVal, false);
       }
       continue;
     }
-    const isScalar = raw === null || ['string', 'number', 'boolean'].includes(typeof raw);
-    entries.push({
-      key,
-      value: SENSITIVE_KEY_RE.test(key) ? '***' : formatValue(raw),
-      scalar: isScalar,
-    });
+    pushEntry(key, raw, true);
   }
   if (entries.length === 0) return '已确认';
   const rawSummary =
     entries.length === 1 && entries[0]!.scalar
       ? entries[0]!.value
       : entries.map(({ key, value }) => `${key}: ${value}`).join(' · ');
-  return truncateCodePoints(maskEmails(rawSummary), SUMMARY_MAX_CODE_POINTS);
+  return truncateTailCodePoints(maskEmails(rawSummary), SUMMARY_MAX_CODE_POINTS);
 }
 
 function formatValue(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value.trim();
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  return JSON.stringify(value);
+  return JSON.stringify(redactSensitiveValue(value));
 }
 
 /** 构造回调消费后的无按钮「已处理」原地回执卡片（保留原题正文并脱敏敏感字段与邮箱）。 */

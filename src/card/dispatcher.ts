@@ -29,8 +29,12 @@ import { lookupMessageThreadId, lookupMessageThreadIdOrThrow } from '../bot/thre
 const BRIDGE_CALLBACK_MARKER = '__bridge_cb';
 const LEGACY_CLAUDE_CALLBACK_MARKER = '__claude_cb';
 const STOP_COOLDOWN_MS = 5_000;
-const stopInFlight = new Set<string>();
+const stopInFlight = new Map<string, string>();
 const recentStops = new Map<string, number>();
+
+function stopDebounceKey(scope: string, messageId: string, operatorId: string): string {
+  return `${scope}:${messageId}:${operatorId}`;
+}
 
 function pruneExpiredStops(nowMs: number): void {
   for (const [key, expiresAt] of recentStops) {
@@ -256,16 +260,22 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
 
   if (cmd) {
     let matchedScope = scope;
+    const stopToken = typeof payload.bridge_token === 'string' ? payload.bridge_token : '';
     const stopCandidates = [...new Set([scope, ...(bridgeTokenFallbackScopes ?? [])])];
     if (cmd === 'stop') {
       const nowMs = Date.now();
       pruneExpiredStops(nowMs);
-      if (stopCandidates.some((c) => stopInFlight.has(`${c}:${deps.evt.messageId}:${operatorId}`))) {
+      if (
+        stopCandidates.some((c) => {
+          const activeToken = stopInFlight.get(stopDebounceKey(c, deps.evt.messageId, operatorId));
+          return activeToken !== undefined && activeToken === stopToken;
+        })
+      ) {
         return callbackToast('正在终止当前任务，请稍候', 'info');
       }
       if (
         stopCandidates.every((c) => !deps.activeRuns.get(c)) &&
-        stopCandidates.some((c) => (recentStops.get(`${c}:${deps.evt.messageId}:${operatorId}`) ?? 0) > nowMs)
+        stopCandidates.some((c) => (recentStops.get(stopDebounceKey(c, deps.evt.messageId, operatorId)) ?? 0) > nowMs)
       ) {
         return callbackToast('已发起终止，请稍候', 'info');
       }
@@ -282,12 +292,17 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
       matchedScope = verified;
     }
     const effectiveScope = cmd === 'stop' ? matchedScope : scope;
-    const stopKey = `${effectiveScope}:${deps.evt.messageId}:${operatorId}`;
+    const stopKey = stopDebounceKey(effectiveScope, deps.evt.messageId, operatorId);
+    let hadActiveRun = false;
     if (cmd === 'stop') {
       if (stopInFlight.has(stopKey)) {
         return callbackToast('正在终止当前任务，请稍候', 'info');
       }
-      stopInFlight.add(stopKey);
+      hadActiveRun = Boolean(
+        deps.activeRuns.get(effectiveScope) ||
+          (canFallbackToGroupScope && matchedScope !== scope && deps.activeRuns.get(matchedScope)),
+      );
+      stopInFlight.set(stopKey, stopToken);
     }
     try {
       log.info('cardAction', 'cmd', { cmd, scope: effectiveScope });
@@ -355,7 +370,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void | C
           log.warn('cardAction', 'unknown', { cmd });
           return callbackToast('未知快捷操作，请重新打开结果卡片');
         }
-        if (cmd === 'stop') {
+        if (cmd === 'stop' && hadActiveRun) {
           recentStops.set(stopKey, Date.now() + STOP_COOLDOWN_MS);
           return callbackToast('已请求终止当前任务', 'info');
         }

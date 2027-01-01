@@ -113,6 +113,15 @@ describe('callback CLI', () => {
       command(['create', '--schema', schemaFile, '--receipt-title', 'bad\ntitle'], token),
     ).rejects.toMatchObject({ stderr: expect.stringContaining('receipt') });
     await expect(
+      command(['create', '--schema', schemaFile, '--receipt-title', '\ntrimmed'], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('receipt') });
+    await expect(
+      command(['create', '--schema', schemaFile, '--receipt-body', 'line1\r\nline2'], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('receipt') });
+    await expect(
+      command(['create', '--schema', schemaFile, '--receipt-title', 'bad\u0085title'], token),
+    ).rejects.toMatchObject({ stderr: expect.stringContaining('receipt') });
+    await expect(
       command(['create', '--schema', schemaFile, '--receipt-title', '标'.repeat(61)], token),
     ).rejects.toMatchObject({ stderr: expect.stringContaining('60') });
     await expect(

@@ -350,25 +350,25 @@ function cloneTerminalActionDeclaration(declaration: TerminalActionDeclaration):
   return { actions: declaration.actions.map(({ label, prompt }) => ({ label, prompt })) };
 }
 
+const RECEIPT_TITLE_CONTROL_RE = /[\x00-\x1f\x7f-\u009f]/;
+const RECEIPT_BODY_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\u009f]/;
+
+function validateReceiptText(value: unknown, field: 'title' | 'body', max: number, allowNewline: boolean): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') throw new Error(`receipt ${field} 必须为字符串`);
+  const pattern = allowNewline ? RECEIPT_BODY_CONTROL_RE : RECEIPT_TITLE_CONTROL_RE;
+  if (pattern.test(value)) throw new Error(`receipt ${field} 不能包含控制字符`);
+  const trimmed = value.trim();
+  if (Array.from(trimmed).length > max) throw new Error(`receipt ${field} 不得超过 ${max} 个字符`);
+  return trimmed || undefined;
+}
+
 export function validateCallbackReceipt(input: unknown): CallbackReceiptSpec {
   if (!isRecord(input)) throw new Error('receipt 必须为对象');
-  const out: CallbackReceiptSpec = {};
-  if (input.title !== undefined) {
-    if (typeof input.title !== 'string') throw new Error('receipt title 必须为字符串');
-    const title = input.title.trim();
-    if (/[\x00-\x1f\x7f]/.test(title)) throw new Error('receipt title 不能包含控制字符');
-    if (Array.from(title).length > 60) throw new Error('receipt title 不得超过 60 个字符');
-    if (title) out.title = title;
-  }
-  if (input.body !== undefined) {
-    if (typeof input.body !== 'string') throw new Error('receipt body 必须为字符串');
-    const body = input.body.trim();
-    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(body)) throw new Error('receipt body 不能包含控制字符');
-    if (Array.from(body).length > 1000) throw new Error('receipt body 不得超过 1000 个字符');
-    if (body) out.body = body;
-  }
-  if (!out.title && !out.body) throw new Error('receipt title 与 body 至少填写一项');
-  return out;
+  const title = validateReceiptText(input.title, 'title', 60, false);
+  const body = validateReceiptText(input.body, 'body', 1000, true);
+  if (!title && !body) throw new Error('receipt title 与 body 至少填写一项');
+  return { ...(title ? { title } : {}), ...(body ? { body } : {}) };
 }
 
 function validContext(value: unknown): value is Record<string, unknown> {

@@ -1239,11 +1239,16 @@ describe('signed card callback dispatch', () => {
     const stopToken = h.token('stop');
     const payload = { cmd: 'stop', __bridge_cb: true, bridge_token: stopToken };
 
-    const [first, second] = await Promise.all([h.dispatch(payload), h.dispatch(payload)]);
+    const [first, second, forged] = await Promise.all([
+      h.dispatch(payload),
+      h.dispatch(payload),
+      h.dispatch({ cmd: 'stop', __bridge_cb: true, bridge_token: 'forged-same-operator' }),
+    ]);
     expect(stopCalls).toBe(1);
     const responses = [first, second];
     expect(responses).toContainEqual({ toast: { type: 'info', content: '已请求终止当前任务' } });
     expect(responses).toContainEqual({ toast: { type: 'info', content: '正在终止当前任务，请稍候' } });
+    expect(forged).toBeUndefined();
 
     // activeRuns 已清空，5 秒冷却期内同一操作者连点同一张卡返回等待提示，不触发鉴权失败噪音
     expect(await h.dispatch(payload)).toEqual({
@@ -1260,6 +1265,22 @@ describe('signed card callback dispatch', () => {
       bridge_token: h.token('stop', { operatorOpenId: 'ou_other' }),
     });
     expect(nextRun.stopped).toBe(false);
+    // 无运行任务时点击 stop 不应提示「已请求终止当前任务」或写入冷却期
+    h.activeRuns.unregister('oc_group', nextRun);
+    expect(
+      await h.dispatch(
+        { cmd: 'stop' },
+        undefined,
+        { messageId: 'om_idle_card' },
+      ),
+    ).toBeUndefined();
+    expect(
+      await h.dispatch(
+        { cmd: 'stop', __bridge_cb: true, bridge_token: 'forged' },
+        undefined,
+        { messageId: 'om_idle_card' },
+      ),
+    ).toBeUndefined();
   });
 });
 

@@ -68,4 +68,22 @@ describe('buildCallbackReceiptCard', () => {
     expect(summaryMatch).not.toBeNull();
     expect(Array.from(summaryMatch![1]!).length).toBeLessThanOrEqual(301);
   });
+
+  it('递归脱敏嵌套对象与数组中的敏感键', () => {
+    const card = buildCallbackReceiptCard(
+      { title: '凭据确认' },
+      {
+        form_value: {
+          config: { nestedToken: 'secret-nested-val', label: 'prod' },
+          items: [{ apiKey: 'secret-arr-val', name: 'k1' }],
+        },
+      },
+    );
+    const json = JSON.stringify(card);
+    expect(json).not.toContain('secret-nested-val');
+    expect(json).not.toContain('secret-arr-val');
+    expect(json).toContain('***');
+    expect(json).toContain('prod');
+    expect(json).toContain('k1');
+  });
 });
