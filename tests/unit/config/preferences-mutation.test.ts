@@ -133,23 +133,25 @@ describe('preferences-mutation', () => {
       busyMessageMode: 'queue',
     });
 
-    const unknownFailClosed = parsePreferencesPatch(
-      state,
-      {
-        replyStyle: 'unknown_preset',
-        messageReply: 'text',
-        showToolCalls: false,
-        cotMessages: 'off',
-        busyMessageMode: 'steer',
-      },
-      { catalog: testCatalog },
-    );
-    expect(unknownFailClosed.nextPreferences).toMatchObject({
-      messageReply: 'markdown',
-      showToolCalls: true,
-      cotMessages: 'detailed',
-      busyMessageMode: 'queue',
-    });
+    for (const invalidReplyStyle of ['unknown_preset', 123, true, {}]) {
+      const unknownFailClosed = parsePreferencesPatch(
+        state,
+        {
+          replyStyle: invalidReplyStyle,
+          messageReply: 'text',
+          showToolCalls: false,
+          cotMessages: 'off',
+          busyMessageMode: 'steer',
+        },
+        { catalog: testCatalog },
+      );
+      expect(unknownFailClosed.nextPreferences).toMatchObject({
+        messageReply: 'markdown',
+        showToolCalls: true,
+        cotMessages: 'detailed',
+        busyMessageMode: 'queue',
+      });
+    }
   });
 
   it('无预设时支持细粒度字段及 cotMessages 旧值 on 归一化，并映射飞书表单字段', async () => {
@@ -200,6 +202,9 @@ describe('preferences-mutation', () => {
     });
     expect(parsed.slashCommandsChanged).toBe(true);
     expect(parsed.slashCommandsModeChanged).toBe(true);
+
+    const simpleCot = parsePreferencesPatch(state, { cotMessages: 'simple' }, { catalog: testCatalog });
+    expect(simpleCot.nextPreferences.cotMessages).toBe('brief');
   });
 
   it('数值边界钳制一致处理空值、0、负数、小数与超限，并清理跟随默认哨兵', async () => {
@@ -213,15 +218,15 @@ describe('preferences-mutation', () => {
       },
     });
 
-    // 空字符串、0、负数、NaN 均保留当前并发上限与超时设置；非法 terminalActions 保留当前值。
-    for (const invalid of ['', undefined, 0, -3, 'abc', 0.9]) {
+    // 空字符串、0、负数、NaN、布尔、数组均保留当前并发上限与超时设置；非法 terminalActions 保留当前值。
+    for (const invalid of ['', undefined, null, false, true, [], 0, -3, 'abc', 0.9]) {
       const p = parsePreferencesPatch(state, { maxConcurrentRuns: invalid }, { catalog: testCatalog });
       expect(p.nextPreferences.maxConcurrentRuns).toBe(9);
     }
     expect(parsePreferencesPatch(state, { maxConcurrentRuns: 99 }, { catalog: testCatalog }).nextPreferences.maxConcurrentRuns).toBe(50);
     expect(parsePreferencesPatch(state, { maxConcurrentRuns: 7.8 }, { catalog: testCatalog }).nextPreferences.maxConcurrentRuns).toBe(7);
 
-    for (const invalid of ['', '   ', undefined, -1, 'abc']) {
+    for (const invalid of ['', '   ', undefined, null, false, true, [], -1, 'abc']) {
       const p = parsePreferencesPatch(state, { runIdleTimeoutMinutes: invalid }, { catalog: testCatalog });
       expect(p.nextPreferences.runIdleTimeoutMinutes).toBe(25);
     }
@@ -282,6 +287,20 @@ describe('preferences-mutation', () => {
     expect(fullSlash.slashCommandsChanged).toBe(true);
     expect(fullSlash.slashCommandsModeChanged).toBe(false);
 
+    for (const invalidSlash of [null, 'bad', []]) {
+      const keptSlash = parsePreferencesPatch(
+        state,
+        { slashCommands: invalidSlash },
+        { catalog: testCatalog },
+      );
+      expect(keptSlash.slashCommands).toEqual({
+        mode: 'repo',
+        include: ['keep-a'],
+        exclude: ['drop-b'],
+      });
+      expect(keptSlash.slashCommandsChanged).toBe(false);
+    }
+
     const withMeeting = parsePreferencesPatch(
       state,
       {
@@ -308,81 +327,119 @@ describe('preferences-mutation', () => {
       summaryOnEnd: true,
       summaryTarget: 'owner',
     });
+
+    const keptMeetingKeep = parsePreferencesPatch(
+      state,
+      { meeting: { transcript: { keep: '' } } },
+      { catalog: testCatalog },
+    );
+    expect(keptMeetingKeep.meeting?.transcript.keep).toBe(state.profileConfig.meeting.transcript.keep);
   });
 
-  it('applyPreferencesMutation 统一执行身份策略、落盘与失败回滚', async () => {
-    // 1. 策略未生效 → 触发防御性回滚，不写入磁盘，返回明确提示。
-    const s1 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
+  it('策略未生效时触发防御性回滚并阻止写盘', async () => {
+    const s = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
     identityPolicyMocks.applyLarkCliIdentityPolicy.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    const r1 = await applyPreferencesMutation(
-      s1.state,
+    const res = await applyPreferencesMutation(
+      s.state,
       { larkCliIdentity: 'user-default', messageReply: 'text' },
       { catalog: testCatalog },
     );
-    expect(r1.ok).toBe(false);
-    if (!r1.ok) {
-      expect(r1.step).toBe('config.lark-cli-policy');
-      expect(r1.larkCliPolicyApplied).toBe(false);
-      expect(r1.rollbackFailed).toBe(false);
-      expect(r1.message).toBe('lark-cli 身份策略未生效，未做任何修改。');
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.step).toBe('config.lark-cli-policy');
+      expect(res.larkCliPolicyApplied).toBe(false);
+      expect(res.rollbackFailed).toBe(false);
+      expect(res.previousEffectiveIdentity).toBe('bot-only');
+      expect(res.message).toContain('未生效');
     }
-    const appliedCalls = identityPolicyMocks.applyLarkCliIdentityPolicy.mock.calls as unknown as Array<[unknown, unknown]>;
-    expect(appliedCalls.map((c) => c[1])).toEqual([
-      'user-default',
-      'bot-only',
-    ]);
-    const disk1 = await loadRootConfig(s1.configPath);
-    expect(disk1?.profiles.claude?.larkCli.identityPreset).toBe('bot-only');
+    const calls = identityPolicyMocks.applyLarkCliIdentityPolicy.mock.calls as unknown as Array<[unknown, unknown]>;
+    expect(calls.map((c) => c[1])).toEqual(['user-default', 'bot-only']);
+    const disk = await loadRootConfig(s.configPath);
+    expect(disk?.profiles.claude?.larkCli.identityPreset).toBe('bot-only');
+  });
 
-    // 2. 策略生效后写盘失败 → 回滚并提示已回滚。
-    const s2 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
-    identityPolicyMocks.applyLarkCliIdentityPolicy.mockReset();
-    identityPolicyMocks.applyLarkCliIdentityPolicy.mockImplementationOnce(async () => {
-      await writeFile(s2.configPath, '{broken json', 'utf8');
-      return true;
-    }).mockResolvedValueOnce(true);
-    const r2 = await applyPreferencesMutation(
-      s2.state,
-      { larkCliIdentity: 'user-default', messageReply: 'text' },
-      { catalog: testCatalog },
-    );
-    expect(r2.ok).toBe(false);
-    if (!r2.ok) {
-      expect(r2.step).toBe('config.save');
-      expect(r2.larkCliPolicyApplied).toBe(true);
-      expect(r2.rollbackFailed).toBe(false);
-      expect(r2.message).toContain('已回滚');
-    }
-    expect(await readFile(s2.configPath, 'utf8')).toBe('{broken json');
-
-    // 3. 回滚也失败 → 明确提示回滚失败。
-    const s3 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
-    identityPolicyMocks.applyLarkCliIdentityPolicy.mockReset();
-    identityPolicyMocks.applyLarkCliIdentityPolicy.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    await writeFile(s3.configPath, '{broken json', 'utf8');
-    const r3 = await applyPreferencesMutation(
-      s3.state,
+  it('策略阶段回滚也失败时明确标注未生效且回滚失败', async () => {
+    const s = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
+    identityPolicyMocks.applyLarkCliIdentityPolicy.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    const res = await applyPreferencesMutation(
+      s.state,
       { larkCliIdentity: 'user-default' },
       { catalog: testCatalog },
     );
-    expect(r3.ok).toBe(false);
-    if (!r3.ok) {
-      expect(r3.rollbackFailed).toBe(true);
-      expect(r3.message).toContain('回滚失败');
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.step).toBe('config.lark-cli-policy');
+      expect(res.rollbackFailed).toBe(true);
+      expect(res.message).toContain('未生效');
+      expect(res.message).toContain('回滚失败');
     }
+  });
 
-    // 4. 离线写盘（applyIdentityPolicy: false）不调用 lark-cli 策略，直接持久化。
-    const s4 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
-    identityPolicyMocks.applyLarkCliIdentityPolicy.mockReset();
-    const r4 = await applyPreferencesMutation(
-      s4.state,
+  it('策略生效后写盘失败会回滚至原有效身份（含 team -> personal 切换）', async () => {
+    const s = await createState({ mode: 'team', larkCliIdentity: 'user-default' });
+    identityPolicyMocks.applyLarkCliIdentityPolicy
+      .mockImplementationOnce(async () => {
+        await writeFile(s.configPath, '{broken json', 'utf8');
+        return true;
+      })
+      .mockResolvedValueOnce(true);
+    const res = await applyPreferencesMutation(
+      s.state,
+      { mode: 'personal' },
+      { catalog: testCatalog },
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.step).toBe('config.save');
+      expect(res.larkCliPolicyApplied).toBe(true);
+      expect(res.rollbackFailed).toBe(false);
+      expect(res.previousEffectiveIdentity).toBe('bot-only');
+      expect(res.message).toContain('已回滚');
+    }
+    const calls = identityPolicyMocks.applyLarkCliIdentityPolicy.mock.calls as unknown as Array<[unknown, unknown]>;
+    expect(calls.map((c) => c[1])).toEqual(['user-default', 'bot-only']);
+    expect(await readFile(s.configPath, 'utf8')).toBe('{broken json');
+  });
+
+  it('写盘失败且回滚失败时返回回滚失败提示', async () => {
+    const s = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
+    identityPolicyMocks.applyLarkCliIdentityPolicy.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await writeFile(s.configPath, '{broken json', 'utf8');
+    const res = await applyPreferencesMutation(
+      s.state,
+      { larkCliIdentity: 'user-default' },
+      { catalog: testCatalog },
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.step).toBe('config.save');
+      expect(res.rollbackFailed).toBe(true);
+      expect(res.message).toContain('回滚失败');
+    }
+    const calls = identityPolicyMocks.applyLarkCliIdentityPolicy.mock.calls as unknown as Array<[unknown, unknown]>;
+    expect(calls.map((c) => c[1])).toEqual(['user-default', 'bot-only']);
+  });
+
+  it('身份未变化或离线写盘时不触发 lark-cli 策略调用', async () => {
+    const s1 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
+    const r1 = await applyPreferencesMutation(
+      s1.state,
+      { maxConcurrentRuns: 11 },
+      { catalog: testCatalog },
+    );
+    expect(r1.ok).toBe(true);
+    expect(identityPolicyMocks.applyLarkCliIdentityPolicy).not.toHaveBeenCalled();
+
+    const s2 = await createState({ mode: 'personal', larkCliIdentity: 'bot-only' });
+    const r2 = await applyPreferencesMutation(
+      s2.state,
       { larkCliIdentity: 'user-default', maxConcurrentRuns: 12 },
       { catalog: testCatalog, applyIdentityPolicy: false },
     );
-    expect(r4.ok).toBe(true);
+    expect(r2.ok).toBe(true);
     expect(identityPolicyMocks.applyLarkCliIdentityPolicy).not.toHaveBeenCalled();
-    const disk4 = await loadRootConfig(s4.configPath);
-    expect(disk4?.profiles.claude?.larkCli.identityPreset).toBe('user-default');
-    expect(disk4?.profiles.claude?.preferences.maxConcurrentRuns).toBe(12);
+    const disk2 = await loadRootConfig(s2.configPath);
+    expect(disk2?.profiles.claude?.larkCli.identityPreset).toBe('user-default');
+    expect(disk2?.profiles.claude?.preferences.maxConcurrentRuns).toBe(12);
   });
 });

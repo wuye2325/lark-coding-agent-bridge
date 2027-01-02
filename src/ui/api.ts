@@ -208,7 +208,8 @@ export async function applyConfig(
     if (result.rollbackFailed) {
       log.warn('ui', 'identity-rollback-failed', { profile: rt.profile });
     }
-    throw new ApiError(500, result.message);
+    log.fail('ui', result.error, { profile: rt.profile, step: result.step, live: true });
+    throw new ApiError(500, `保存失败：${result.message}`);
   }
   const p = result.parsed;
   if (p.slashCommandsChanged && channel) {
@@ -273,7 +274,8 @@ export async function applyConfigToDisk(
     applyIdentityPolicy: false,
   });
   if (!result.ok) {
-    throw new ApiError(500, result.message);
+    log.fail('ui', result.error, { profile: state.profile, step: result.step, live: false });
+    throw new ApiError(500, `保存失败：${result.message}`);
   }
   log.info('ui', 'config-saved', { profile: state.profile, mode: result.parsed.mode, live: false });
   return buildConfigView(state, false);

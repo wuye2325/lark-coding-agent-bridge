@@ -150,32 +150,37 @@ export function configCardFormToPatch(fv: Record<string, unknown>): PreferencesP
   };
 }
 
+function parseFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n)) return fallback;
+  const n = parseFiniteNumber(value);
+  if (n === undefined) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
 function parseMaxConcurrentRuns(value: unknown, fallback: number): number {
-  const raw = typeof value === 'string' ? value.trim() : value;
-  if (raw === undefined || raw === null || raw === '') return fallback;
-  const n = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(n) || n < 1) return fallback;
+  const n = parseFiniteNumber(value);
+  if (n === undefined || n < 1) return fallback;
   return Math.min(50, Math.floor(n));
 }
 
 function parseRunIdleTimeoutMinutes(value: unknown, fallback: number): number {
-  const raw = typeof value === 'string' ? value.trim() : value;
-  if (raw === undefined || raw === null || raw === '') return fallback;
-  const n = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(n) || n < 0) return fallback;
+  const n = parseFiniteNumber(value);
+  if (n === undefined || n < 0) return fallback;
   if (n === 0) return 0;
   return Math.min(120, Math.max(1, Math.floor(n)));
 }
 
 function parseCotMessages(value: unknown): CotMessagesMode | undefined {
   const raw = trimString(value);
-  if (raw === 'brief') return 'brief';
+  if (raw === 'brief' || raw === 'simple') return 'brief';
   if (raw === 'detailed' || raw === 'on') return 'detailed';
   if (raw === 'off') return 'off';
   return undefined;
@@ -208,7 +213,7 @@ function parseReplyStyleGroup(
     cotMessages: getCotMessages(state.cfg),
     busyMessageMode: getBusyMessageMode(state.cfg),
   };
-  const rawStyle = typeof input.replyStyle === 'string' ? input.replyStyle.trim() : '';
+  const rawStyle = trimString(input.replyStyle);
   // 非空且既非合法预设也非 custom 时 fail-closed，忽略同批细粒度字段防止误改。
   if (rawStyle !== '' && rawStyle !== 'custom' && !isReplyStylePresetId(rawStyle)) {
     return current;
@@ -346,12 +351,15 @@ export function parsePreferencesPatch(
 
   const prevSlash = state.profileConfig.slashCommands;
   const rawSlashMode = trimString(input.slashCommandsMode);
-  const slashCommands =
-    input.slashCommands !== undefined
-      ? normalizeSlashCommands(input.slashCommands)
-      : rawSlashMode === 'off' || rawSlashMode === 'repo' || rawSlashMode === 'all'
-        ? normalizeSlashCommands({ ...prevSlash, mode: rawSlashMode })
-        : prevSlash;
+  const slashObj =
+    input.slashCommands && typeof input.slashCommands === 'object' && !Array.isArray(input.slashCommands)
+      ? input.slashCommands
+      : undefined;
+  const slashCommands = slashObj
+    ? normalizeSlashCommands(slashObj)
+    : rawSlashMode === 'off' || rawSlashMode === 'repo' || rawSlashMode === 'all'
+      ? normalizeSlashCommands({ ...prevSlash, mode: rawSlashMode })
+      : prevSlash;
   const slashCommandsChanged = !slashCommandsEqual(slashCommands, prevSlash);
   const slashCommandsModeChanged = slashCommands.mode !== prevSlash.mode;
 
@@ -399,16 +407,18 @@ export function parsePreferencesPatch(
   };
 }
 
-export function formatPreferencesFailureMessage(
+function formatPreferencesFailureMessage(
   step: PreferencesMutationFailureStep,
   rollbackFailed: boolean,
   larkCliPolicyApplied: boolean,
 ): string {
   if (rollbackFailed) {
-    return '保存失败，且 lark-cli 身份策略回滚失败。请执行 /status 检查当前状态。';
+    return step === 'config.lark-cli-policy'
+      ? 'lark-cli 身份策略未生效且回滚失败，请检查当前状态。'
+      : '配置未写入且 lark-cli 身份策略回滚失败，请检查当前状态。';
   }
   if (larkCliPolicyApplied && step === 'config.save') {
-    return '保存失败，lark-cli 身份策略已回滚。请重新打开 /config 确认当前状态。';
+    return '配置未写入，lark-cli 身份策略已回滚，请重新确认当前状态。';
   }
   if (step === 'config.lark-cli-policy') {
     return 'lark-cli 身份策略未生效，未做任何修改。';
@@ -453,10 +463,12 @@ export async function applyPreferencesMutation(
   } catch (error) {
     let rollbackFailed = false;
     if (applyIdentityPolicy && parsed.identityChanged) {
+      // lark-cli 身份策略分两步（strict-mode / default-as）非原子执行，
+      // 即使首轮返回 false 也防御性回滚至原有效身份以防半生效残留。
       const rolledBack = await applyProfileLarkCliIdentity(
         state,
         parsed.previousEffectiveIdentity,
-      ).catch(() => false);
+      );
       if (!rolledBack) {
         rollbackFailed = true;
       }
