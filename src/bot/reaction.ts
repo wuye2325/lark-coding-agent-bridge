@@ -2,10 +2,12 @@ import type { LarkChannel } from '@larksuite/channel';
 import { log } from '../core/logger';
 
 /**
- * Add a "Typing" reaction (敲键盘) to a message as an immediate ack while the
- * bridge prepares attachments, preflight checks, and the streaming card (or
- * plain reply). Cleared as soon as the progress stream opens or the run ends.
- * CoT mode skips this because the CoT bubble already signals activity.
+ * Add a "Typing" reaction (敲键盘) to a message while the bridge prepares a
+ * reply. Mounted immediately when there are attachments/quotes/topic-context
+ * fetches or for non-eager reply modes; eager card fast paths defer it by
+ * 500ms so cards that open promptly never flicker a reaction. Cleared as soon
+ * as the progress stream opens or the run ends. CoT mode skips this because
+ * the CoT bubble already signals activity.
  *
  * Returns the reaction id on success, undefined on any failure. Failures
  * are logged but never thrown — losing a decoration must not break the

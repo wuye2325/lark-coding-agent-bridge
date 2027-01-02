@@ -363,7 +363,33 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     expect(h.sent).toHaveLength(0);
   });
 
-  it('card 模式在 prepareRun 前即挂载 Typing 表情，亮卡后立即撤除且不重复清理', async () => {
+  it('非 Codex card 快路径在 500ms 内亮卡时不挂也不撤 Typing 表情', async () => {
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    const h = await createCardHarness({
+      agentKind: 'antigravity',
+      silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+      workingReactionDeferMs: 500,
+      runEvents: async function* () {
+        yield { type: 'system', sessionId: 'sess-fast-card' };
+        await turnGate;
+        yield { type: 'text', delta: '快路径回复' };
+        yield { type: 'final_text', content: '快路径回复' };
+        yield { type: 'done', terminationReason: 'normal' };
+      },
+      onCleanup: () => releaseTurn(),
+    });
+
+    await h.sendUserMessage('om_fast_no_typing', '简单问下');
+    await waitFor(() => h.channel.streamOpened === 1, 1500);
+    releaseTurn();
+    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('快路径回复')), 1500);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(h.addedReactions).toHaveLength(0);
+    expect(h.removedReactions).toHaveLength(0);
+  });
+
+  it('非 Codex card 超过延迟阈值仍未亮卡时补挂 Typing，亮卡后立即撤除且不重复清理', async () => {
     let releasePrepare!: () => void;
     const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
     let prepareEntered!: () => void;
@@ -374,6 +400,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     const h = await createCardHarness({
       agentKind: 'antigravity',
       silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+      workingReactionDeferMs: 40,
       prepareRun: async () => {
         prepareEntered();
         await prepareGate;
@@ -389,6 +416,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
 
     await h.sendUserMessage('om_typing_early', '帮我看看');
     await prepareStarted;
+    expect(h.addedReactions).toHaveLength(0);
     await waitFor(() => h.addedReactions.length === 1, 1000);
     expect(h.addedReactions).toEqual([{ messageId: 'om_typing_early', emojiType: 'Typing' }]);
     expect(h.removedReactions).toHaveLength(0);
@@ -403,21 +431,100 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     expect(h.removedReactions).toHaveLength(1);
   });
 
-  it('prepareRun 抛出异常导致运行拒绝时仍清理已挂载的 Typing 表情', async () => {
-    const h = await createCardHarness({
+  it('超过阈值补挂后 prepareRun 抛错仍清理 Typing；阈值内立即抛错不挂也不删', async () => {
+    const slowFail = await createCardHarness({
       agentKind: 'antigravity',
+      workingReactionDeferMs: 40,
       prepareRun: async () => {
-        throw new Error('preflight boom');
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        throw new Error('preflight boom slow');
       },
       runEvents: async function* () {
         yield { type: 'done', terminationReason: 'normal' };
       },
     });
 
-    await h.sendUserMessage('om_typing_fail', '会失败');
+    await slowFail.sendUserMessage('om_typing_fail_slow', '会慢失败');
+    await waitFor(() => slowFail.removedReactions.length === 1, 1500);
+    expect(slowFail.addedReactions).toEqual([{ messageId: 'om_typing_fail_slow', emojiType: 'Typing' }]);
+    expect(slowFail.removedReactions).toEqual([{ messageId: 'om_typing_fail_slow', reactionId: 'r_1' }]);
+
+    const fastFail = await createCardHarness({
+      agentKind: 'antigravity',
+      workingReactionDeferMs: 60_000,
+      prepareRun: async () => {
+        throw new Error('preflight boom fast');
+      },
+      runEvents: async function* () {
+        yield { type: 'done', terminationReason: 'normal' };
+      },
+    });
+
+    await fastFail.sendUserMessage('om_typing_fail_fast', '会快失败');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(fastFail.addedReactions).toHaveLength(0);
+    expect(fastFail.removedReactions).toHaveLength(0);
+  });
+
+  it('非 Codex card 携带引用或附件时立即挂 Typing，亮卡后撤除', async () => {
+    let releaseQuote!: () => void;
+    const quoteGate = new Promise<void>((resolve) => { releaseQuote = resolve; });
+    let quoteEntered!: () => void;
+    const quoteStarted = new Promise<void>((resolve) => { quoteEntered = resolve; });
+    const h = await createCardHarness({
+      agentKind: 'antigravity',
+      silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+      workingReactionDeferMs: 60_000,
+      onFetchRawMessage: async (messageId) => {
+        quoteEntered();
+        await quoteGate;
+        return [{ message_id: messageId }];
+      },
+      runEvents: async function* () {
+        yield { type: 'system', sessionId: 'sess-quote-typing' };
+        yield { type: 'text', delta: '引用已处理' };
+        yield { type: 'final_text', content: '引用已处理' };
+        yield { type: 'done', terminationReason: 'normal' };
+      },
+      onCleanup: () => releaseQuote(),
+    });
+
+    await h.sendUserMessage('om_quote_typing', '看这条', { replyToMessageId: 'om_quoted_target' });
+    await quoteStarted;
+    await waitFor(() => h.addedReactions.length === 1, 1000);
+    expect(h.addedReactions).toEqual([{ messageId: 'om_quote_typing', emojiType: 'Typing' }]);
+    releaseQuote();
+    await waitFor(() => h.channel.streamOpened === 1 && h.removedReactions.length === 1, 1500);
+  });
+
+  it('Codex card 懒开卡即使无附件引用仍立即挂 Typing', async () => {
+    let releasePrepare!: () => void;
+    const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+    let prepareEntered!: () => void;
+    const prepareStarted = new Promise<void>((resolve) => { prepareEntered = resolve; });
+    const h = await createCardHarness({
+      agentKind: 'codex',
+      silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+      workingReactionDeferMs: 60_000,
+      prepareRun: async () => {
+        prepareEntered();
+        await prepareGate;
+      },
+      runEvents: async function* () {
+        yield { type: 'system', threadId: 'thread-codex-typing' };
+        yield { type: 'final_text', content: 'codex 回复' };
+        yield { type: 'done', threadId: 'thread-codex-typing', terminationReason: 'normal' };
+      },
+      onCleanup: () => releasePrepare(),
+    });
+
+    await h.sendUserMessage('om_codex_typing', '帮我查');
+    await prepareStarted;
+    await waitFor(() => h.addedReactions.length === 1, 1000);
+    expect(h.addedReactions).toEqual([{ messageId: 'om_codex_typing', emojiType: 'Typing' }]);
+    releasePrepare();
+    await waitFor(() => h.sent.some((item) => JSON.stringify(item).includes('codex 回复')), 1500);
     await waitFor(() => h.removedReactions.length === 1, 1500);
-    expect(h.addedReactions).toEqual([{ messageId: 'om_typing_fail', emojiType: 'Typing' }]);
-    expect(h.removedReactions).toEqual([{ messageId: 'om_typing_fail', reactionId: 'r_1' }]);
   });
 
   it('启用 CoT 时不额外挂载 Typing 表情', async () => {
@@ -454,7 +561,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     }
   });
 
-  it('antigravity card 开启工具显示时尽早亮卡、亮卡即撤 Typing、终态折叠工具并保留正文', async () => {
+  it('antigravity card 开启工具显示时尽早亮卡、快路径不闪 Typing、终态折叠工具并保留正文', async () => {
     let releaseTurn!: () => void;
     const turnGate = new Promise<void>((resolve) => { releaseTurn = resolve; });
     const h = await createCardHarness({
@@ -477,7 +584,6 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     await waitFor(
       () =>
         h.channel.streamOpened === 1 &&
-        h.removedReactions.length === 1 &&
         h.cardUpdates.some((card) => JSON.stringify(card).includes('run_command')),
       2000,
     );
@@ -490,17 +596,56 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     const finalJson = JSON.stringify(h.cardUpdates.at(-1));
     expect(finalJson).toContain('过程详情');
     expect(finalJson).toContain('仅 final_text 也能展示');
+    expect(h.addedReactions).toHaveLength(0);
+    expect(h.removedReactions).toHaveLength(0);
     expect(h.recalled).toHaveLength(0);
     expect(h.sent).toHaveLength(0);
+  });
+
+  it('非 Codex card 流式开卡超时被 abandon 后走兜底回复，并在流结束后后台撤回迟到卡片', async () => {
+    const prevGrace = process.env.LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS;
+    process.env.LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS = '30';
+    let resolveDelayedStream!: (value: { messageId: string }) => void;
+    const delayedStream = new Promise<{ messageId: string }>((resolve) => {
+      resolveDelayedStream = resolve;
+    });
+    try {
+      const h = await createCardHarness({
+        agentKind: 'antigravity',
+        silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+        onStream: () => delayedStream,
+        runEvents: async function* () {
+          yield { type: 'system', sessionId: 'sess-abandon-card' };
+          yield { type: 'text', delta: '兜底正式答案' };
+          yield { type: 'final_text', content: '兜底正式答案' };
+          yield { type: 'done', terminationReason: 'normal' };
+        },
+      });
+
+      await h.sendUserMessage('om_abandon_eager', '流卡超时');
+      await waitFor(() => h.sent.some((item) => JSON.stringify(item).includes('兜底正式答案')), 2000);
+      expect(h.channel.streamOpened).toBe(1);
+      expect(h.recalled).toHaveLength(0);
+
+      resolveDelayedStream({ messageId: 'om_late_stream_1' });
+      await waitFor(() => h.recalled.includes('om_late_stream_1'), 1500);
+    } finally {
+      resolveDelayedStream({ messageId: 'om_late_stream_1' });
+      if (prevGrace === undefined) delete process.env.LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS;
+      else process.env.LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS = prevGrace;
+    }
   });
 });
 
 interface CardHarnessOptions {
   agentKind: 'claude' | 'codex' | 'antigravity';
   silentWaitTimings?: { initialMs: number; intervalMs: number };
+  workingReactionDeferMs?: number;
   cotMessages?: 'off' | 'brief';
   showToolCalls?: boolean;
   onStreamInitial?: (card: object) => void;
+  onStream?: () => Promise<{ messageId: string }>;
+  onFetchRawMessage?: (messageId: string) => Promise<Array<{ message_id?: unknown }>>;
   hasSession?: () => Promise<boolean>;
   seedLegacySessionId?: string;
   prepareRun?: () => Promise<void>;
@@ -561,7 +706,10 @@ async function createCardHarness(options: CardHarnessOptions) {
     async disconnect() {},
     async getChatMode() { return 'p2p'; },
     getConnectionStatus() { return { state: 'connected', reconnectAttempts: 0 }; },
-    async fetchRawMessage(messageId) { return [{ message_id: messageId }]; },
+    async fetchRawMessage(messageId) {
+      if (options.onFetchRawMessage) return options.onFetchRawMessage(messageId);
+      return [{ message_id: messageId }];
+    },
     async send(_chatId, content) {
       sent.push(content);
       return { messageId: `om_sent_${sent.length}` };
@@ -569,6 +717,7 @@ async function createCardHarness(options: CardHarnessOptions) {
     async updateCard() {},
     async stream(_chatId, input) {
       channel.streamOpened += 1;
+      if (options.onStream) return options.onStream();
       const messageId = `om_stream_${channel.streamOpened}`;
       if (input.card) {
         options.onStreamInitial?.(input.card.initial);
@@ -621,6 +770,7 @@ async function createCardHarness(options: CardHarnessOptions) {
     workspaces: new WorkspaceStore(join(tmp.profile, 'workspaces.json')),
     deferInterruptedRunRecovery: true,
     silentWaitTimings: options.silentWaitTimings,
+    workingReactionDeferMs: options.workingReactionDeferMs,
     controls: {
       profile: options.agentKind,
       profileConfig,
@@ -652,7 +802,11 @@ async function createCardHarness(options: CardHarnessOptions) {
     recalled,
     addedReactions,
     removedReactions,
-    async sendUserMessage(messageId: string, content: string) {
+    async sendUserMessage(
+      messageId: string,
+      content: string,
+      overrides: Partial<NormalizedMessage> = {},
+    ) {
       await channel.handlers.message?.({
         messageId,
         chatId: 'oc_dm',
@@ -666,6 +820,7 @@ async function createCardHarness(options: CardHarnessOptions) {
         mentionAll: false,
         mentionedBot: false,
         createTime: Date.now(),
+        ...overrides,
       });
     },
   };

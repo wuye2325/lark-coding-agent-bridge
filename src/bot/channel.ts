@@ -136,6 +136,7 @@ import {
 const DEBOUNCE_MS = 600;
 const DEFAULT_STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
+const EAGER_CARD_TYPING_DEFER_MS = 500;
 
 /**
  * How long to wait for an already-open progress stream to finish after the
@@ -270,6 +271,8 @@ export interface StartChannelDeps {
   deferInterruptedRunRecovery?: boolean;
   /** 测试注入用：覆盖流式卡片长静默报时节奏（默认首次 10s，间隔 10s）。 */
   silentWaitTimings?: { initialMs: number; intervalMs: number };
+  /** 测试注入用：覆盖非 Codex 立即亮卡快路径延迟挂「敲键盘」阈值（默认 500ms）。 */
+  workingReactionDeferMs?: number;
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
     Partial<Pick<AppPaths, 'profileDir' | 'slashCommandsStateFile'>>;
 }
@@ -463,6 +466,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           interruptedRuns,
           bootId,
           silentWaitTimings: deps.silentWaitTimings,
+          workingReactionDeferMs: deps.workingReactionDeferMs,
           callbackAuth,
           callbackRegistry,
           terminalActionAuth,
@@ -1274,6 +1278,7 @@ interface RunBatchDeps {
   interruptedRuns?: InterruptedRunStore;
   bootId?: string;
   silentWaitTimings?: { initialMs: number; intervalMs: number };
+  workingReactionDeferMs?: number;
   callbackAuth?: CallbackAuth;
   callbackRegistry?: CallbackRegistryStore;
   terminalActionAuth: TerminalActionAuth;
@@ -1368,19 +1373,46 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   if (cotMessages !== 'off' && openingNewGroupTopic) {
     log.info('cot', 'skip-opening-group-topic', { scope, messageId: lastMsg.messageId });
   }
-  // 在拉附件、查引用与预检前先挂「敲键盘」表情作为秒级确认，
-  // 流式卡亮出或本轮结束后立即撤除；CoT 开启时由 CoT 气泡承担。
+  const agentKind = controls.profileConfig.agentKind;
+  const resourceItems = batch.flatMap((m) =>
+    m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
+  );
+  const batchIds = new Set(batch.map((m) => m.messageId));
+  const quoteTargets = [
+    ...new Set(
+      batch
+        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
+    ),
+  ];
+  const hasExistingTopicSession =
+    Boolean(sessions.getRaw(scope)) ||
+    Boolean(
+      sessionCatalog?.entries().some(
+        (entry) =>
+          entry.scopeId === scope &&
+          entry.status === 'active' &&
+          entry.agentId === agentKind,
+      ),
+    );
+  const needsTopicContextFetch = mode === 'topic' && Boolean(threadId) && !hasExistingTopicSession;
+  const hasPreCardFetch =
+    resourceItems.length > 0 || quoteTargets.length > 0 || needsTopicContextFetch;
+  const initialEagerCard = getMessageReplyMode(controls.cfg) === 'card' && agentKind !== 'codex';
+  // 无附件/引用且预计立即亮卡时延迟 500ms 再挂「敲键盘」，避免快路径闪一下就撤；
+  // 有前置拉取或非立即亮卡模式仍立即挂载，CoT 开启时由 CoT 气泡承担。
   const workingReaction = createWorkingReactionTracker({
     channel,
     messageId: lastMsg.messageId,
     enabled: !(emptyResumeRetryAttempted || cotEnabled || lastMsg.rawContentType === 'reaction'),
+    deferMs:
+      initialEagerCard && !hasPreCardFetch
+        ? (deps.workingReactionDeferMs ?? EAGER_CARD_TYPING_DEFER_MS)
+        : 0,
     interruptedRuns,
   });
 
   try {
-  const resourceItems = batch.flatMap((m) =>
-    m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
-  );
   const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
@@ -1400,17 +1432,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const attachmentNotice = renderAttachmentNotice(attachments);
   if (attachmentNotice) log.info('attachment', 'notice', { text: attachmentNotice });
 
-  // Collect any reply-quote targets in the batch. Dedup so the same target
-  // quoted by multiple messages in one batch only fetches once. Filter out
-  // ids that are themselves in the batch — those are already in the prompt.
-  const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
-    ...new Set(
-      batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
-        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
-    ),
-  ];
+  // Collect any reply-quote targets in the batch (deduped above before pre-card reaction gating).
   const quotes: QuotedContext[] = [];
   for (const targetId of quoteTargets) {
     const q = await fetchQuotedContext(channel, targetId);
@@ -1431,17 +1453,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // the user is pointing at. An already-engaged topic keeps that history in its
   // resumed session, so we skip the fetch there.
   let topicContext: QuotedContext[] = [];
-  const hasExistingTopicSession =
-    Boolean(sessions.getRaw(scope)) ||
-    Boolean(
-      sessionCatalog?.entries().some(
-        (entry) =>
-          entry.scopeId === scope &&
-          entry.status === 'active' &&
-          entry.agentId === controls.profileConfig.agentKind,
-      ),
-    );
-  if (mode === 'topic' && threadId && !hasExistingTopicSession) {
+  if (needsTopicContextFetch && threadId) {
     const exclude = new Set([...batchIds, ...quoteTargets]);
     topicContext = await fetchTopicContext(channel, threadId, {
       maxMessages: 40,
@@ -1495,7 +1507,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   };
 
   try {
-  const agentKind = controls.profileConfig.agentKind;
   const availableModels = resolveAvailableModels(
     agentKind,
     modelCatalogOptions(controls.profileConfig, deps.profileDir),
@@ -2095,7 +2106,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           }
           await loadTerminalMetadata(state);
           latestState = state;
-          if (shouldOpenProgressStream(projected, 'card')) progress.ensureOpen();
+          if (!eagerCardStream && shouldOpenProgressStream(projected, 'card')) progress.ensureOpen();
           if (cardCtrl) {
             await pushProgressCard(cardCtrl, state);
           }
@@ -2158,45 +2169,45 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
         await tryBindOpenedTopic(extractStreamMessageId(streamResult));
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope, {
-        onlyIfAbandoned: eagerCardStream,
-      });
-      if (
-        !eagerCardStream &&
-        (progressStreamFailed || !progress.opened() || progress.abandoned() || latestState.finalText?.trim())
-      ) {
-        const sentMsgId = await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: finalResultCardState(progress, latestState, progressStreamFailed),
-          replyMode,
-          sendOpts,
-          cardRenderOptions: renderOptionsForState(latestState),
-        });
-        await tryBindOpenedTopic(sentMsgId);
-      } else if (eagerCardStream && cardStreamPatchFailed) {
-        const sentMsgId = await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: withMissingFinalTextBlock(filterForPrefs(latestState)),
-          replyMode,
-          sendOpts,
-          cardRenderOptions: renderOptionsForState(latestState),
-        });
-        await tryBindOpenedTopic(sentMsgId);
-      } else if (
-        eagerCardStream &&
-        progress.opened() &&
-        !progress.abandoned() &&
-        !progressStreamFailed
-      ) {
-        await sendMarkdownChunks(channel, chatId, terminalCardOverflowChunks, {
-          scope,
-          replyMode,
-          sendOpts,
-        });
+      if (eagerCardStream) {
+        recallAbandonedProgressStream(channel, progress, scope);
+        if (cardStreamPatchFailed) {
+          const sentMsgId = await sendFinalReply({
+            channel,
+            chatId,
+            scope,
+            state: withMissingFinalTextBlock(filterForPrefs(latestState)),
+            replyMode,
+            sendOpts,
+            cardRenderOptions: renderOptionsForState(latestState),
+          });
+          await tryBindOpenedTopic(sentMsgId);
+        } else if (progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+          await sendMarkdownChunks(channel, chatId, terminalCardOverflowChunks, {
+            scope,
+            replyMode,
+            sendOpts,
+          });
+        }
+      } else {
+        await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+        if (
+          progressStreamFailed ||
+          !progress.opened() ||
+          progress.abandoned() ||
+          latestState.finalText?.trim()
+        ) {
+          const sentMsgId = await sendFinalReply({
+            channel,
+            chatId,
+            scope,
+            state: finalResultCardState(progress, latestState, progressStreamFailed),
+            replyMode,
+            sendOpts,
+            cardRenderOptions: renderOptionsForState(latestState),
+          });
+          await tryBindOpenedTopic(sentMsgId);
+        }
       }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
@@ -2478,6 +2489,22 @@ function withMissingFinalTextBlock(state: RunState): RunState {
   };
 }
 
+function recallAbandonedProgressStream(
+  channel: LarkChannel,
+  progress: LazyProgressStream,
+  scope: string,
+): boolean {
+  if (!progress.opened() || !progress.abandoned()) return false;
+  // An abandoned stream renders nothing, so whatever message it eventually
+  // posts is empty by construction. It is still in flight (that is why we gave
+  // up on it), so clean up in the background instead of blocking the run on it.
+  void progress.settled.then(
+    (result) => recallStreamedMessage(channel, result, scope),
+    () => {},
+  );
+  return true;
+}
+
 /**
  * Backstop for a progress stream that was opened on real content and still
  * ended up empty — e.g. `/config` hiding tool calls mid-run, which retroactively
@@ -2491,20 +2518,9 @@ async function recallIfEmptyStreamedReply(
   progress: LazyProgressStream,
   finalState: RunState,
   scope: string,
-  options: { onlyIfAbandoned?: boolean } = {},
 ): Promise<void> {
   if (!progress.opened()) return;
-  // An abandoned stream renders nothing, so whatever message it eventually
-  // posts is empty by construction. It is still in flight (that is why we gave
-  // up on it), so clean up in the background instead of blocking the run on it.
-  if (progress.abandoned()) {
-    void progress.settled.then(
-      (result) => recallStreamedMessage(channel, result, scope),
-      () => {},
-    );
-    return;
-  }
-  if (options.onlyIfAbandoned) return;
+  if (recallAbandonedProgressStream(channel, progress, scope)) return;
   if (renderText(finalState).trim() !== '') return;
   const result = await progress.settled.catch(() => undefined);
   await recallStreamedMessage(channel, result, scope);
@@ -2932,27 +2948,53 @@ function createWorkingReactionTracker(input: {
   channel: LarkChannel;
   messageId: string;
   enabled: boolean;
+  deferMs?: number;
   interruptedRuns?: InterruptedRunStore;
 }): { attachRun(runId: string): void; clear(): void } {
-  const reactionPromise = input.enabled
-    ? addWorkingReaction(input.channel, input.messageId)
-    : undefined;
   let cleared = false;
   let activeRunId: string | undefined;
+  let reactionPromise: Promise<string | undefined> | undefined;
+  let deferTimer: ReturnType<typeof setTimeout> | undefined;
+  const persistReactionId = (runId: string, promise: Promise<string | undefined>): void => {
+    if (!input.interruptedRuns) return;
+    void promise.then((reactionId) => {
+      if (reactionId && !cleared) {
+        input.interruptedRuns?.updateRun(runId, { typingReactionId: reactionId });
+      }
+    });
+  };
+  const startReaction = (): void => {
+    if (cleared || reactionPromise) return;
+    const promise = addWorkingReaction(input.channel, input.messageId);
+    reactionPromise = promise;
+    if (activeRunId) persistReactionId(activeRunId, promise);
+  };
+  if (input.enabled) {
+    const deferMs = input.deferMs ?? 0;
+    if (deferMs > 0) {
+      deferTimer = setTimeout(() => {
+        deferTimer = undefined;
+        startReaction();
+      }, deferMs);
+      deferTimer.unref?.();
+    } else {
+      startReaction();
+    }
+  }
   return {
     attachRun(runId: string): void {
       activeRunId = runId;
-      if (!reactionPromise || !input.interruptedRuns || cleared) return;
-      void reactionPromise.then((reactionId) => {
-        if (reactionId && !cleared) {
-          input.interruptedRuns?.updateRun(runId, { typingReactionId: reactionId });
-        }
-      });
+      if (!reactionPromise || cleared) return;
+      persistReactionId(runId, reactionPromise);
     },
     clear(): void {
       if (cleared) return;
       cleared = true;
-      if (activeRunId) {
+      if (deferTimer) {
+        clearTimeout(deferTimer);
+        deferTimer = undefined;
+      }
+      if (activeRunId && reactionPromise) {
         input.interruptedRuns?.updateRun(activeRunId, { typingReactionId: undefined });
       }
       scheduleWorkingReactionCleanup(input.channel, input.messageId, reactionPromise);
