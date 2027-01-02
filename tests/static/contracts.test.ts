@@ -17,7 +17,7 @@ const LEGACY_LINE_LIMITS: Readonly<Record<string, number>> = {
   'src/bot/slash-commands.ts': 1350,
   'src/card/run-renderer.ts': 1118,
   'src/agent/antigravity/acp-run.ts': 1106,
-  'src/ui/api.ts': 820,
+  'src/ui/api.ts': 604,
   'src/bot/comments.ts': 798,
   'src/core/logger.ts': 789,
   'src/agent/codex/app-server.ts': 767,

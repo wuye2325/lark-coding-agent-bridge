@@ -24,16 +24,13 @@ import type { MeetingSessionStatus } from '../meeting/session';
 import { resolveAppPaths } from '../config/app-paths';
 import { loadRootConfig, runtimeProfileConfig } from '../config/profile-store';
 import {
-  applyProfileLarkCliIdentity,
   profileAppPaths,
   saveAccessConfig,
-  savePreferencesConfig,
   type MutableProfileState,
 } from '../config/config-ops';
+import { applyPreferencesMutation } from '../config/preferences-mutation';
 import {
   REPLY_STYLE_PRESETS,
-  isReplyStylePresetId,
-  replyStylePresetPreferences,
   resolveReplyStylePreset,
   type ReplyStylePreset,
   type ReplyStyleSelection,
@@ -47,14 +44,11 @@ import {
   getRequireMentionInGroup,
   getRunIdleTimeoutMs,
   getShowToolCalls,
-  type AppPreferences,
   type BusyMessageMode,
   type CotMessagesMode,
   type MessageReplyMode,
 } from '../config/schema';
 import {
-  effectiveLarkCliIdentity,
-  normalizeSlashCommands,
   type MeetingConfig,
   type LarkCliIdentityPreset,
   type ProfileAccess,
@@ -62,7 +56,7 @@ import {
   type SlashCommandsConfig,
   type SlashCommandsSyncMode,
 } from '../config/profile-schema';
-import { DEFAULT_MODEL, normalizeModelSelection, normalizeReasoningEffort } from '../agent/models';
+import { normalizeModelSelection, normalizeReasoningEffort } from '../agent/models';
 import {
   modelCatalogOptions,
   resolveAvailableModels,
@@ -198,227 +192,25 @@ function asRecord(body: unknown): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
-function clampInt(value: unknown, min: number, max: number, fallback: number): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(n)));
-}
-
-/**
- * Parse the in-meeting agent section. Unspecified fields keep their current
- * value; numbers are clamped to the same bounds the schema normalizer uses.
- */
-function parseMeetingBody(body: unknown, current: MeetingConfig): MeetingConfig {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return current;
-  const fv = body as Record<string, unknown>;
-  const t = (fv.transcript && typeof fv.transcript === 'object' ? fv.transcript : {}) as Record<string, unknown>;
-  const trigger = typeof fv.trigger === 'string' && fv.trigger.trim() ? fv.trigger.trim() : current.trigger;
-  return {
-    enabled: typeof fv.enabled === 'boolean' ? fv.enabled : current.enabled,
-    autoJoinOnInvite:
-      typeof fv.autoJoinOnInvite === 'boolean' ? fv.autoJoinOnInvite : current.autoJoinOnInvite,
-    transcript: {
-      keep: t.keep === undefined ? current.transcript.keep : clampInt(t.keep, 10, 2000, current.transcript.keep),
-      stabilizeMs:
-        t.stabilizeMs === undefined
-          ? current.transcript.stabilizeMs
-          : clampInt(t.stabilizeMs, 0, 30_000, current.transcript.stabilizeMs),
-    },
-    respondIn:
-      fv.respondIn === 'meeting' || fv.respondIn === 'im' || fv.respondIn === 'both'
-        ? fv.respondIn
-        : current.respondIn,
-    trigger,
-    pollIntervalMs:
-      fv.pollIntervalMs === undefined
-        ? current.pollIntervalMs
-        : clampInt(fv.pollIntervalMs, 1000, 60_000, current.pollIntervalMs),
-    summaryOnEnd: typeof fv.summaryOnEnd === 'boolean' ? fv.summaryOnEnd : current.summaryOnEnd,
-    summaryTarget:
-      fv.summaryTarget === 'origin' || fv.summaryTarget === 'owner'
-        ? fv.summaryTarget
-        : current.summaryTarget,
-  };
-}
-
-interface ParsedConfig {
-  mode: ProfileMode;
-  meeting: MeetingConfig;
-  slashCommands: SlashCommandsConfig;
-  slashCommandsChanged: boolean;
-  larkCliIdentity: LarkCliIdentityPreset;
-  requireMentionInGroup: boolean;
-  nextPreferences: AppPreferences;
-  nextEffectiveIdentity: LarkCliIdentityPreset;
-  previousEffectiveIdentity: LarkCliIdentityPreset;
-  identityChanged: boolean;
-}
-
-function slashCommandsEqual(a: SlashCommandsConfig, b: SlashCommandsConfig): boolean {
-  const ai = a.include ?? [];
-  const bi = b.include ?? [];
-  const ae = a.exclude ?? [];
-  const be = b.exclude ?? [];
-  return (
-    a.mode === b.mode &&
-    ai.length === bi.length &&
-    ai.every((v, idx) => v === bi[idx]) &&
-    ae.length === be.length &&
-    ae.every((v, idx) => v === be[idx])
-  );
-}
-
-/**
- * Parse a settings body against a profile's current state. Mirrors the chat
- * `submitConfig` validation/clamps exactly. Unspecified fields keep their
- * current value, so the SPA can PATCH just what changed.
- */
-function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfig {
-  const fv = asRecord(body);
-  const agentKind = state.profileConfig.agentKind;
-
-  const mode: ProfileMode =
-    fv.mode === 'team' || fv.mode === 'personal' ? fv.mode : state.profileConfig.mode;
-  const larkCliIdentity: LarkCliIdentityPreset =
-    fv.larkCliIdentity === 'user-default' || fv.larkCliIdentity === 'bot-only'
-      ? fv.larkCliIdentity
-      : state.profileConfig.larkCli.identityPreset;
-
-  const catalogOptions = modelCatalogOptions(state.profileConfig, profileAppPaths(state).profileDir);
-  const models = resolveAvailableModels(agentKind, catalogOptions);
-  const reasoningEfforts = resolveReasoningLevels(agentKind, catalogOptions);
-  const rawModel = typeof fv.model === 'string' ? fv.model : '';
-  const modelValid = rawModel !== '' && models.some((m) => m.value === rawModel);
-  const modelSelection = modelValid
-    ? rawModel
-    : normalizeModelSelection(agentKind, state.cfg.preferences?.model, models);
-  const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
-
-  const rawEffort = typeof fv.reasoningEffort === 'string' ? fv.reasoningEffort : '';
-  const effortValid = rawEffort !== '' && reasoningEfforts.some((l) => l.value === rawEffort);
-  const reasoningEffortSelection = effortValid
-    ? rawEffort
-    : normalizeReasoningEffort(agentKind, state.cfg.preferences?.reasoningEffort, reasoningEfforts);
-  const reasoningEffort =
-    reasoningEffortSelection === DEFAULT_MODEL ? undefined : reasoningEffortSelection;
-
-  const presetBase =
-    typeof fv.replyStyle === 'string' && isReplyStylePresetId(fv.replyStyle)
-      ? replyStylePresetPreferences(fv.replyStyle)
-      : undefined;
-  const messageReply: MessageReplyMode =
-    fv.messageReply === 'markdown' || fv.messageReply === 'text' || fv.messageReply === 'card'
-      ? fv.messageReply
-      : (presetBase?.messageReply ?? getMessageReplyMode(state.cfg));
-  const showToolCalls =
-    typeof fv.showToolCalls === 'boolean'
-      ? fv.showToolCalls
-      : (presetBase?.showToolCalls ?? getShowToolCalls(state.cfg));
-  const cotMessages: CotMessagesMode =
-    fv.cotMessages === 'brief' || fv.cotMessages === 'detailed' || fv.cotMessages === 'off'
-      ? fv.cotMessages
-      : (presetBase?.cotMessages ?? getCotMessages(state.cfg));
-  const maxConcurrentRuns =
-    fv.maxConcurrentRuns === undefined
-      ? getMaxConcurrentRuns(state.cfg)
-      : clampInt(fv.maxConcurrentRuns, 1, 50, getMaxConcurrentRuns(state.cfg));
-
-  const currentIdleMs = getRunIdleTimeoutMs(state.cfg);
-  const currentIdleMinutes = currentIdleMs ? Math.round(currentIdleMs / 60_000) : 0;
-  let runIdleTimeoutMinutes: number;
-  if (fv.runIdleTimeoutMinutes === undefined) {
-    runIdleTimeoutMinutes = currentIdleMinutes;
-  } else {
-    const n = Number(fv.runIdleTimeoutMinutes);
-    runIdleTimeoutMinutes =
-      !Number.isFinite(n) || n < 0 ? currentIdleMinutes : n === 0 ? 0 : clampInt(n, 1, 120, currentIdleMinutes);
-  }
-
-  const requireMentionInGroup =
-    typeof fv.requireMentionInGroup === 'boolean'
-      ? fv.requireMentionInGroup
-      : getRequireMentionInGroup(state.cfg);
-  const replyInThreadInGroup =
-    typeof fv.replyInThreadInGroup === 'boolean'
-      ? fv.replyInThreadInGroup
-      : getReplyInThreadInGroup(state.cfg);
-  const busyMessageMode: BusyMessageMode =
-    fv.busyMessageMode === 'steer' || fv.busyMessageMode === 'queue'
-      ? fv.busyMessageMode
-      : (presetBase?.busyMessageMode ?? getBusyMessageMode(state.cfg));
-
-  const meeting = parseMeetingBody(fv.meeting, state.profileConfig.meeting);
-  const slashCommands =
-    fv.slashCommands === undefined
-      ? state.profileConfig.slashCommands
-      : normalizeSlashCommands(fv.slashCommands);
-  const slashCommandsChanged = !slashCommandsEqual(slashCommands, state.profileConfig.slashCommands);
-
-  const nextEffectiveIdentity: LarkCliIdentityPreset = mode === 'team' ? 'bot-only' : larkCliIdentity;
-  const previousEffectiveIdentity = effectiveLarkCliIdentity(state.profileConfig);
-
-  return {
-    mode,
-    meeting,
-    slashCommands,
-    slashCommandsChanged,
-    larkCliIdentity,
-    requireMentionInGroup,
-    nextEffectiveIdentity,
-    previousEffectiveIdentity,
-    identityChanged: nextEffectiveIdentity !== previousEffectiveIdentity,
-    nextPreferences: {
-      ...(state.cfg.preferences ?? {}),
-      model,
-      reasoningEffort,
-      messageReply,
-      messageReplyMigrated: true,
-      showToolCalls,
-      cotMessages,
-      maxConcurrentRuns,
-      runIdleTimeoutMinutes,
-      replyInThreadInGroup,
-      busyMessageMode,
-    },
-  };
-}
-
 /**
  * Apply a settings change to the profile whose process hosts the UI — live,
- * in-memory, no restart. Runs the lark-cli identity policy (with rollback) like
- * the chat form. Use {@link applyConfigToDisk} for other profiles.
+ * in-memory, no restart. Runs the shared preferences mutation service (with
+ * lark-cli identity policy and rollback) like the chat `/config` form.
+ * Use {@link applyConfigToDisk} for other profiles.
  */
 export async function applyConfig(
   rt: UiRuntime,
   body: unknown,
   channel?: LarkChannel,
 ): Promise<ConfigView> {
-  const p = parseConfigBody(rt, body);
-  let identityApplied = false;
-  try {
-    if (p.identityChanged) {
-      const ok = await applyProfileLarkCliIdentity(rt, p.nextEffectiveIdentity);
-      if (!ok) throw new ApiError(500, 'lark-cli 身份策略未生效');
-      identityApplied = true;
+  const result = await applyPreferencesMutation(rt, asRecord(body));
+  if (!result.ok) {
+    if (result.rollbackFailed) {
+      log.warn('ui', 'identity-rollback-failed', { profile: rt.profile });
     }
-    await savePreferencesConfig(
-      rt,
-      p.nextPreferences,
-      p.requireMentionInGroup,
-      p.larkCliIdentity,
-      p.mode,
-      p.meeting,
-      p.slashCommands,
-    );
-  } catch (err) {
-    if (identityApplied) {
-      await applyProfileLarkCliIdentity(rt, p.previousEffectiveIdentity).catch(() =>
-        log.warn('ui', 'identity-rollback-failed', { profile: rt.profile }),
-      );
-    }
-    if (err instanceof ApiError) throw err;
-    throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
+    throw new ApiError(500, result.message);
   }
+  const p = result.parsed;
   if (p.slashCommandsChanged && channel) {
     const appPaths = profileAppPaths(rt);
     void syncProfileSlashCommands({
@@ -477,21 +269,13 @@ export async function applyConfigToDisk(
   state: MutableProfileState,
   body: unknown,
 ): Promise<ConfigView> {
-  const p = parseConfigBody(state, body);
-  try {
-    await savePreferencesConfig(
-      state,
-      p.nextPreferences,
-      p.requireMentionInGroup,
-      p.larkCliIdentity,
-      p.mode,
-      p.meeting,
-      p.slashCommands,
-    );
-  } catch (err) {
-    throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
+  const result = await applyPreferencesMutation(state, asRecord(body), {
+    applyIdentityPolicy: false,
+  });
+  if (!result.ok) {
+    throw new ApiError(500, result.message);
   }
-  log.info('ui', 'config-saved', { profile: state.profile, mode: p.mode, live: false });
+  log.info('ui', 'config-saved', { profile: state.profile, mode: result.parsed.mode, live: false });
   return buildConfigView(state, false);
 }
 
