@@ -9,16 +9,6 @@ import { basename, dirname, join } from 'node:path';
 import { capabilityForProfile } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
-import {
-  buildAgentPrompt,
-  buildAntigravitySlashDelta,
-  buildSlashCommandPrompt,
-  type AgentPromptBundle,
-  type BridgePromptInteractiveCard,
-  type BridgePromptMention,
-  type BridgePromptQuotedMessage,
-  type BridgePromptTopicMessage,
-} from '../agent/prompt';
 import { defaultCommandCatalog, type CommandCatalogProvider } from '../agent/command-catalog';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import type { AgentKind } from '../config/profile-schema';
@@ -72,11 +62,8 @@ import {
 } from '../config/schema';
 import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
-import { MediaCache, type LocalAttachment } from '../media/cache';
-import {
-  toPolicyAttachment,
-  toPromptAttachment,
-} from '../media/attachment';
+import { MediaCache } from '../media/cache';
+import { toPolicyAttachment } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import {
@@ -110,21 +97,27 @@ import { startKeepalive } from './keepalive';
 import { PendingQueue, type QueuedMessage } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
-import { extractRunTopic, stripAttachmentRefs } from './run-topic';
+import { extractRunTopic } from './run-topic';
 import { replySendOpts } from './reply-send-opts';
 import { lookupMessageThreadId } from './thread-id';
 import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import { startSlashCommandSync } from './slash-commands';
 import {
-  checkBlockedCliCommand,
+  buildPrompt,
+  CODEX_COT_PROGRESS_INSTRUCTION,
+  CODEX_REPLY_ROUTING_INSTRUCTION,
+  replyQuoteTargetForMessage,
+  STEER_INSTRUCTION,
+} from './prompt-builder';
+import { gateSlashCommand, type ResolvedSlashCommand } from './slash-gate';
+import {
   classifySlashBatch,
-  formatCodexSkillUserText,
-  formatSlashCommandText,
   isRegisteredBuiltinCommand,
   isSlashPrefixedMessage,
-  senderTypeOf,
 } from './slash-routing';
+export { buildPrompt };
+export type { ResolvedSlashCommand };
 import { resolveAppPaths, type AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
@@ -155,24 +148,6 @@ function streamTerminalGraceMs(): number {
   }
   return parsed;
 }
-
-const BRIDGE_AGENT_INSTRUCTIONS = [
-  '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
-  '不要 unset LARK_CHANNEL / LARK_CHANNEL_HOME / LARK_CHANNEL_PROFILE / LARKSUITE_CLI_CONFIG_DIR，也不要用 env -u LARK_CHANNEL 绕回本机普通配置。',
-  'Codex bridge 默认使用 danger-full-access 对齐 Claude bridge 的 bypassPermissions 行为，因此 lark-cli 应能像用户本机终端一样访问 keychain。',
-  '如果提示 lark-channel context detected but not bound，停止当前操作并请用户重启 bridge 或运行 bridge doctor/preflight；不要改用普通 profile，不要自行 bind，也不要直接读取 config.json 里的账号或密钥。',
-];
-
-const CODEX_REPLY_ROUTING_INSTRUCTION =
-  '过程说明只通过 assistant 中间输出交给 Bridge 投递到 COT；COT 关闭或不可用时由 Bridge 省略。' +
-  '不得调用 lark-cli、HTTP 或消息工具发送过程说明。需要用户回答的澄清问题、授权请求和最终结果仍正常回复。';
-
-const CODEX_COT_PROGRESS_INSTRUCTION =
-  '本轮启用了 COT。开始处理时，先通过 assistant 中间输出提供一条简短、面向用户的进度说明，由 Bridge 展示在 COT 气泡中，概括正在核对或准备采取的动作；' +
-  '不要输出内部推理，也不要复述用户问题。若任务有多步或调用工具，只在关键状态变化时再更新；最后仍需正常回答用户。';
-
-const STEER_INSTRUCTION =
-  '这是一条在任务执行过程中的实时插话（steer）。请结合当前进度调整方向，不要把它当成一个全新的独立任务重新开始。';
 
 // Lark SDK logs API errors at error level even when the caller catches them.
 // These specific codes are EXPECTED in our flow (wiki-node lookup that
@@ -3074,338 +3049,6 @@ function enqueueScopeChain<T>(
     if (chains.get(key) === tail) chains.delete(key);
   });
   return run;
-}
-
-export interface ResolvedSlashCommand {
-  canonicalName: string;
-  args: string;
-  separator: string;
-  skillPath?: string;
-  degradedFallback?: boolean;
-}
-
-/**
- * Resolve and gate Agent slash commands after debouncing so preceding
- * attachments in the same window are never orphaned and unknown commands
- * stop at 0 tokens before downloading media or fetching quotes.
- */
-async function gateSlashCommand(input: {
-  channel: LarkChannel;
-  chatId: string;
-  sendOpts: ReturnType<typeof replySendOpts>;
-  scope: string;
-  slash: { rawCommand: string; name: string; separator: string };
-  mergedArgs: string;
-  commandCatalog: CommandCatalogProvider;
-  controls: Controls;
-  workspaces: WorkspaceStore;
-  profileDir?: string;
-}): Promise<{ blocked: true } | { blocked: false; resolved?: ResolvedSlashCommand }> {
-  const { channel, chatId, sendOpts, scope, slash, mergedArgs, commandCatalog, controls, workspaces, profileDir } = input;
-  const blockedMsg = checkBlockedCliCommand(slash.name);
-  if (blockedMsg) {
-    log.info('slash', 'blocked-cli-command', { scope, command: slash.rawCommand });
-    await channel.send(chatId, { markdown: blockedMsg }, sendOpts);
-    return { blocked: true };
-  }
-  const agentKind = controls.profileConfig.agentKind;
-  const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
-  const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
-  // Do NOT fall back to degraded passthrough when workspace itself is invalid;
-  // let startRunFlow surface the workspace error at 0 tokens.
-  if (!ws?.ok) {
-    return { blocked: false };
-  }
-  const lookup = await commandCatalog.resolveCommand({
-    agentKind,
-    cwd: ws.cwdRealpath,
-    commandName: slash.name,
-    ...(agentKind === 'codex' && controls.profileConfig.codex?.binaryPath
-      ? { binaryPath: controls.profileConfig.codex.binaryPath }
-      : {}),
-    ...(agentKind === 'antigravity' && controls.profileConfig.antigravity?.binaryPath
-      ? { binaryPath: controls.profileConfig.antigravity.binaryPath }
-      : {}),
-    ...(controls.profileConfig.codex?.codexHome
-      ? { codexHome: controls.profileConfig.codex.codexHome }
-      : {}),
-    ...(controls.profileConfig.codex?.inheritCodexHome !== undefined
-      ? { inheritCodexHome: controls.profileConfig.codex.inheritCodexHome }
-      : {}),
-    ...(profileDir ? { profileStateDir: profileDir } : {}),
-  });
-  if (lookup.status === 'disabled') {
-    log.info('slash', 'disabled-skill', { scope, command: slash.rawCommand });
-    const agentLabel =
-      agentKind === 'codex' ? 'Codex' : agentKind === 'antigravity' ? 'Antigravity' : 'Claude';
-    await channel.send(
-      chatId,
-      { markdown: `技能 \`/${lookup.canonicalName}\` 当前在 ${agentLabel} 中已禁用，未执行。` },
-      sendOpts,
-    );
-    return { blocked: true };
-  }
-  if (lookup.status === 'unknown') {
-    log.info('slash', 'unknown-command', { scope, command: slash.rawCommand, agentKind });
-    await channel.send(
-      chatId,
-      { markdown: `未找到命令或技能 \`/${slash.name}\`。\n\n查看 Bridge 内建命令请发送 \`/help\`。` },
-      sendOpts,
-    );
-    return { blocked: true };
-  }
-  if (lookup.status === 'found') {
-    return {
-      blocked: false,
-      resolved: {
-        canonicalName: lookup.canonicalName,
-        args: mergedArgs,
-        separator: slash.separator,
-        ...(lookup.entry.path ? { skillPath: lookup.entry.path } : {}),
-      },
-    };
-  }
-  log.warn('command-catalog', 'probe-unavailable-fallback', {
-    scope,
-    agentKind,
-    command: slash.rawCommand,
-    error: lookup.error,
-  });
-  return {
-    blocked: false,
-    resolved: {
-      canonicalName: slash.name,
-      args: mergedArgs,
-      separator: slash.separator,
-      degradedFallback: true,
-    },
-  };
-}
-
-export function buildPrompt(
-  batch: NormalizedMessage[],
-  attachments: LocalAttachment[],
-  quotes: QuotedContext[] = [],
-  topicContext: QuotedContext[] = [],
-  botIdentity?: { openId: string; name?: string },
-  extraInstructions?: string[],
-  agentKind?: AgentKind,
-  resolvedSlash?: ResolvedSlashCommand,
-): AgentPromptBundle {
-  const first = batch[0];
-  if (!first) return { mode: 'text', prompt: '' };
-
-  const fileKeys = batch.flatMap((m) => m.resources.map((r) => r.fileKey));
-  // When the debounce window merged messages (possibly from several senders —
-  // common in bot-at-bot group chats), annotate each segment with its sender
-  // so the agent can tell who said what. Single-message batches stay verbatim.
-  const annotate = batch.length > 1;
-  const texts = batch
-    .map((m) => {
-      const text = stripAttachmentRefs(m.content, fileKeys).trim();
-      if (!text) return '';
-      return annotate ? `${senderAnnotation(m)} ${text}` : text;
-    })
-    .filter(Boolean);
-  const userPart =
-    texts.length > 0
-      ? texts.join('\n\n')
-      : attachments.length > 0
-        ? '请看下面的附件。'
-        : quotes.length > 0
-          ? '用户仅 @ 了你，请根据其引用的消息识别并处理请求；不要将此视为普通 ping。'
-          : '（对方发来一条没有正文的消息——通常是只 @ 了你的唤醒（ping）。请简短回应。）';
-
-  const senderType = senderTypeOf(first);
-  const mentions = mergeMentions(batch);
-
-  const context = {
-    chatId: first.chatId,
-    chatType: first.chatType,
-    senderId: first.senderId,
-    ...(first.senderName ? { senderName: first.senderName } : {}),
-    ...(senderType ? { senderType } : {}),
-    ...(botIdentity?.openId ? { botOpenId: botIdentity.openId } : {}),
-    ...(mentions.length > 0 ? { mentions } : {}),
-    ...(first.threadId ? { threadId: first.threadId } : {}),
-    messageIds: batch.map((m) => m.messageId),
-    source: 'im' as const,
-  };
-  const instructions =
-    extraInstructions && extraInstructions.length > 0
-      ? [...BRIDGE_AGENT_INSTRUCTIONS, ...extraInstructions]
-      : BRIDGE_AGENT_INSTRUCTIONS;
-
-  const effectiveSlash =
-    resolvedSlash ?? resolveImplicitSlash(batch, botIdentity, agentKind);
-  if (effectiveSlash) {
-    if (agentKind === 'claude') {
-      return buildSlashCommandPrompt({
-        command: formatSlashCommandText(
-          effectiveSlash.canonicalName,
-          effectiveSlash.args,
-          effectiveSlash.separator,
-        ),
-        context,
-        instructions,
-        topicContext: topicContext.map(toPromptTopicMessage),
-        quotedMessages: quotes.map(toPromptQuote),
-        attachments: attachments.map(toPromptAttachment),
-      });
-    }
-    if (agentKind === 'antigravity') {
-      return {
-        mode: 'slash-command',
-        prompt: formatSlashCommandText(
-          effectiveSlash.canonicalName,
-          effectiveSlash.args,
-          effectiveSlash.separator,
-        ),
-        appendSystemPrompt: buildAntigravitySlashDelta({
-          context,
-          extraInstructions,
-          topicContext: topicContext.map(toPromptTopicMessage),
-          quotedMessages: quotes.map(toPromptQuote),
-          attachments: attachments.map(toPromptAttachment),
-        }),
-      };
-    }
-    if (agentKind === 'codex') {
-      const codexUserInput = formatCodexSkillUserText(
-        effectiveSlash.canonicalName,
-        effectiveSlash.args,
-        effectiveSlash.separator,
-      );
-      return {
-        mode: 'slash-command',
-        prompt: buildAgentPrompt({
-          context,
-          instructions,
-          userInput: codexUserInput,
-          ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
-          quotedMessages: quotes.map(toPromptQuote),
-          interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
-          attachments: attachments.map(toPromptAttachment),
-        }),
-        ...(effectiveSlash.skillPath
-          ? { skills: [{ name: effectiveSlash.canonicalName, path: effectiveSlash.skillPath }] }
-          : {}),
-      };
-    }
-  }
-
-  return {
-    mode: 'text',
-    prompt: buildAgentPrompt({
-      context,
-      instructions,
-      userInput: userPart,
-      ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
-      quotedMessages: quotes.map(toPromptQuote),
-      interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
-      attachments: attachments.map(toPromptAttachment),
-    }),
-  };
-}
-
-function resolveImplicitSlash(
-  batch: NormalizedMessage[],
-  botIdentity: { openId?: string; name?: string } | undefined,
-  agentKind?: AgentKind,
-): ResolvedSlashCommand | undefined {
-  if (agentKind !== 'claude' && agentKind !== 'antigravity') return undefined;
-  const classified = classifySlashBatch(batch, botIdentity);
-  if (classified.kind !== 'slash') return undefined;
-  return {
-    canonicalName: classified.slash.name,
-    args: classified.mergedArgs,
-    separator: classified.slash.separator,
-  };
-}
-
-function senderAnnotation(msg: NormalizedMessage): string {
-  const name = msg.senderName ?? msg.senderId;
-  const type = senderTypeOf(msg);
-  return type ? `[${name} (${type})]:` : `[${name}]:`;
-}
-
-function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
-  const seen = new Set<string>();
-  const out: BridgePromptMention[] = [];
-  for (const msg of batch) {
-    for (const mention of msg.mentions ?? []) {
-      const dedupeKey = mention.openId ?? `${mention.name ?? ''}:${mention.key}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      out.push({
-        ...(mention.openId ? { openId: mention.openId } : {}),
-        ...(mention.name ? { name: mention.name } : {}),
-        ...(mention.isBot !== undefined ? { isBot: mention.isBot } : {}),
-      });
-    }
-  }
-  return out;
-}
-
-function replyQuoteTargetForMessage(
-  msg: NormalizedMessage,
-  mode: ChatMode,
-): string | undefined {
-  const replyTo = msg.replyToMessageId;
-  if (!replyTo) return undefined;
-
-  // Feishu topic messages use root_id/parent_id as the topic root anchor even
-  // for ordinary in-topic messages. Treat that as structure, not a quote.
-  if (mode === 'topic' && msg.threadId && msg.rootId && replyTo === msg.rootId) {
-    return undefined;
-  }
-  return replyTo;
-}
-
-function toPromptQuote(q: QuotedContext): BridgePromptQuotedMessage {
-  return {
-    messageId: q.messageId,
-    senderId: q.senderId,
-    ...(q.senderName ? { senderName: q.senderName } : {}),
-    ...(q.createdAt ? { createdAt: q.createdAt } : {}),
-    rawContentType: q.rawContentType,
-    content: q.content,
-  };
-}
-
-function toPromptTopicMessage(q: QuotedContext): BridgePromptTopicMessage {
-  return {
-    messageId: q.messageId,
-    senderId: q.senderId,
-    ...(q.senderName ? { senderName: q.senderName } : {}),
-    ...(q.senderType ? { senderType: q.senderType } : {}),
-    ...(q.createdAt ? { createdAt: q.createdAt } : {}),
-    rawContentType: q.rawContentType,
-    content: q.content,
-  };
-}
-
-function toPromptInteractiveCard(m: NormalizedMessage): BridgePromptInteractiveCard | undefined {
-  if (m.rawContentType !== 'interactive') return undefined;
-  const rawContent = (m.raw as { message?: { content?: unknown } } | undefined)
-    ?.message?.content;
-  if (typeof rawContent !== 'string' || rawContent.length === 0) return undefined;
-  return {
-    messageId: m.messageId,
-    content: parseJsonOrRaw(rawContent),
-  };
-}
-
-function parseJsonOrRaw(input: string): unknown {
-  try {
-    return JSON.parse(input) as unknown;
-  } catch {
-    return input;
-  }
-}
-
-function isDefined<T>(value: T | undefined): value is T {
-  return value !== undefined;
 }
 
 function resultCardAgentName(agentKind: AgentKind): string {

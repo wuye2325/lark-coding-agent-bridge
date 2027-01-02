@@ -13,7 +13,7 @@ const DEFAULT_MAX_LINES = 500;
  * the file drops to <= DEFAULT_MAX_LINES.
  */
 const LEGACY_LINE_LIMITS: Readonly<Record<string, number>> = {
-  'src/bot/channel.ts': 3420,
+  'src/bot/channel.ts': 3063,
   'src/bot/slash-commands.ts': 1350,
   'src/card/run-renderer.ts': 1118,
   'src/agent/antigravity/acp-run.ts': 1106,

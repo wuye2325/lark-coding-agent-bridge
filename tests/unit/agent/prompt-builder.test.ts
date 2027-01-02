@@ -243,7 +243,7 @@ describe('agent prompt builder', () => {
   });
 
   it('keeps bridge agents inside the current lark-channel profile by default', () => {
-    const source = readFileSync(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
+    const source = readFileSync(join(process.cwd(), 'src/bot/prompt-builder.ts'), 'utf8');
 
     expect(source).not.toContain('命令必须写成 env -u LARK_CHANNEL');
     expect(source).not.toContain('env -u LARK_CHANNEL lark-cli');
