@@ -14,7 +14,6 @@ const DEFAULT_MAX_LINES = 500;
  */
 const LEGACY_LINE_LIMITS: Readonly<Record<string, number>> = {
   'src/bot/channel.ts': 3420,
-  'src/commands/index.ts': 3006,
   'src/bot/slash-commands.ts': 1350,
   'src/card/run-renderer.ts': 1118,
   'src/agent/antigravity/acp-run.ts': 1106,
@@ -60,7 +59,7 @@ describe('static architecture contracts', () => {
     const sharedFiles = [
       ...collectTsFiles('src/bot'),
       ...collectTsFiles('src/card'),
-      'src/commands/index.ts',
+      ...collectTsFiles('src/commands'),
     ];
     for (const file of sharedFiles) {
       expect(read(file), file).not.toMatch(/agent\/codex/);
