@@ -183,6 +183,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
       sessionCatalog: new SessionCatalog(join(tmp.profile, 'session-catalog.json')),
       workspaces: new WorkspaceStore(join(tmp.profile, 'workspaces.json')),
       deferInterruptedRunRecovery: true,
+      debounceMs: 20,
       silentWaitTimings: { initialMs: 30, intervalMs: 30 },
       controls: {
         profile: 'claude',
@@ -635,6 +636,24 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
       else process.env.LARK_CHANNEL_STREAM_TERMINAL_GRACE_MS = prevGrace;
     }
   });
+
+  it('debounceMs 可按测试注入生效，无需等待默认 600ms 防抖窗口', async () => {
+    const startedAt = Date.now();
+    const h = await createCardHarness({
+      agentKind: 'antigravity',
+      silentWaitTimings: { initialMs: 60_000, intervalMs: 60_000 },
+      runEvents: async function* () {
+        yield { type: 'system', sessionId: 'sess-fast-debounce' };
+        yield { type: 'text', delta: '快速合并响应' };
+        yield { type: 'final_text', content: '快速合并响应' };
+        yield { type: 'done', terminationReason: 'normal' };
+      },
+    });
+
+    await h.sendUserMessage('om_fast_debounce', '立即响应');
+    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('快速合并响应')), 400);
+    expect(Date.now() - startedAt).toBeLessThan(400);
+  });
 });
 
 interface CardHarnessOptions {
@@ -769,6 +788,7 @@ async function createCardHarness(options: CardHarnessOptions) {
     sessionCatalog,
     workspaces: new WorkspaceStore(join(tmp.profile, 'workspaces.json')),
     deferInterruptedRunRecovery: true,
+    debounceMs: 20,
     silentWaitTimings: options.silentWaitTimings,
     workingReactionDeferMs: options.workingReactionDeferMs,
     controls: {

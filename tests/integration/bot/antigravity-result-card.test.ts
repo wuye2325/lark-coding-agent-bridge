@@ -198,6 +198,7 @@ async function setupBridge(agentKind: AgentKind) {
     sessionCatalog,
     workspaces,
     controls,
+    debounceMs: 20,
     appPaths: {
       mediaDir: join(tmp.profile, 'media'),
       secretsFile: join(tmp.profile, 'secrets.enc'),

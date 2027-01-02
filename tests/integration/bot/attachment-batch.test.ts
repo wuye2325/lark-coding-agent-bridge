@@ -131,6 +131,7 @@ async function createHarness() {
     agent,
     sessions,
     workspaces,
+    debounceMs: 20,
     appPaths: {
       mediaDir,
       secretsFile: join(tmp.profile, 'secrets.json'),

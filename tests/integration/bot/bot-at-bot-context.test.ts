@@ -402,7 +402,16 @@ describe('Codex COT progress guidance', () => {
       content: JSON.parse(event.content) as Record<string, unknown>,
     }));
     expect(cotPayloads.some((event) => event.type === 'TOOL_CALL_ARGS' && String(event.content.delta).includes('command'))).toBe(true);
-    expect(cotPayloads.some((event) => event.type === 'TOOL_CALL_RESULT' && String(event.content.content).includes('TOOL_RESULT_ONLY_IN_COT'))).toBe(true);
+    expect(
+      cotPayloads.some(
+        (event) =>
+          event.type === 'TOOL_CALL_RESULT' &&
+          typeof event.content.content === 'object' &&
+          event.content.content !== null &&
+          (event.content.content as { type?: unknown }).type === 'code' &&
+          String((event.content.content as { code?: unknown }).code).includes('TOOL_RESULT_ONLY_IN_COT'),
+      ),
+    ).toBe(true);
     expect(cotPayloads.some((event) => event.type === 'TEXT_MESSAGE_CONTENT' && event.content.delta === progress)).toBe(true);
 
     const regularReply = JSON.stringify(h.channel.sent) + JSON.stringify(h.channel.cardStreams);

@@ -273,6 +273,8 @@ export interface StartChannelDeps {
   silentWaitTimings?: { initialMs: number; intervalMs: number };
   /** 测试注入用：覆盖非 Codex 立即亮卡快路径延迟挂「敲键盘」阈值（默认 500ms）。 */
   workingReactionDeferMs?: number;
+  /** 测试注入用：覆盖入站消息防抖合并窗口（默认 DEBOUNCE_MS = 600ms）。 */
+  debounceMs?: number;
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
     Partial<Pick<AppPaths, 'profileDir' | 'slashCommandsStateFile'>>;
 }
@@ -395,7 +397,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // unblock arms a fresh quiet-window timer. Net effect: at most one run per
   // chat in flight, and everything sent during a run merges into the next
   // batch (only flushed once 600ms of silence has passed *after* the run).
-  const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
+  const debounceMs = deps.debounceMs ?? DEBOUNCE_MS;
+  const pending = new PendingQueue(debounceMs, (scope, batch) => {
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
@@ -515,6 +518,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             pool,
             media,
             steerWrites,
+            debounceMs,
           }),
         ).catch((err) => log.fail('intake', err));
 
@@ -963,6 +967,7 @@ interface IntakeDeps {
   pool: ProcessPool;
   media: MediaCache;
   steerWrites: Map<string, Promise<void>>;
+  debounceMs: number;
 }
 
 type LogThreadModeOverride = (input: {
@@ -989,6 +994,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     pool,
     media,
     steerWrites,
+    debounceMs,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
@@ -1253,13 +1259,13 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         }
       }
       const size = pending.push(scope, emsg);
-      log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+      log.info('intake', 'queued', { scope, queueSize: size, debounceMs });
     });
     return;
   }
 
   const size = pending.push(scope, emsg);
-  log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+  log.info('intake', 'queued', { scope, queueSize: size, debounceMs });
 }
 
 interface RunBatchDeps {

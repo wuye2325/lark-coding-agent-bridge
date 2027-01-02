@@ -30,6 +30,7 @@ async function makeRoot(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   clearKeystoreDerivedKeyCache();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -37,6 +38,7 @@ afterEach(async () => {
 
 describe('profile-aware secrets commands', () => {
   it('resolves secrets active-first, then by profile name, and warns on duplicates', async () => {
+    vi.stubEnv('LARK_CHANNEL_PROFILE', '');
     const root = await makeRoot();
     await writeProfiles(root, 'codex-dev', ['alpha', 'codex-dev', 'zeta']);
     const duplicate = secretKeyForApp('cli_duplicate');

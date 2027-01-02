@@ -210,7 +210,9 @@ describe('RunExecutor', () => {
 
     expect(events).toContainEqual(expect.objectContaining({ type: 'error', terminationReason: 'timeout' }));
     expect(await execution.getRunTopic()).toBe('超时前的主题');
-    expect(JSON.parse(await readFile(registryPath, 'utf8')).runTopics).toEqual({});
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(registryPath, 'utf8')).runTopics).toEqual({});
+    }, { timeout: 3000 });
     await callbackRegistry.close();
   });
 

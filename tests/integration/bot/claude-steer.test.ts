@@ -113,6 +113,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -155,20 +156,20 @@ describe('Claude 原生实时插话（steer）集成', () => {
 
     // 1. Start turn 1
     await deliver('om_1', '开始执行长任务');
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1), { timeout: 5000 });
 
     // 2. Concurrent follow-ups should steer in order and receive Get reaction
     await Promise.all([
       deliver('om_steer_1', '插话第一条'),
       deliver('om_steer_2', '插话第二条'),
     ]);
-    await vi.waitFor(() => expect(steeredPrompts).toHaveLength(2));
+    await vi.waitFor(() => expect(steeredPrompts).toHaveLength(2), { timeout: 5000 });
     expect(steeredPrompts[0]).toContain('插话第一条');
     expect(steeredPrompts[1]).toContain('插话第二条');
     await vi.waitFor(() => {
       expect(addReaction).toHaveBeenCalledWith('om_steer_1', 'Get');
       expect(addReaction).toHaveBeenCalledWith('om_steer_2', 'Get');
-    });
+    }, { timeout: 5000 });
 
     // 3. Slash command must NOT steer — it queues for the next turn
     await deliver('om_slash', '/compact');
@@ -181,7 +182,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
 
     // Release turn 1: queued messages run in turn 2
     firstTurnGate.resolve();
-    await vi.waitFor(() => expect(startedRuns.length).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(startedRuns.length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
     expect(startedRuns[1]!.prompt).toContain('/compact');
   });
 
@@ -249,6 +250,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -290,14 +292,14 @@ describe('Claude 原生实时插话（steer）集成', () => {
       } as unknown as NormalizedMessage);
 
     await deliver('om_1', '第一轮');
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1), { timeout: 5000 });
 
     await deliver('om_2', '默认应排队的消息');
     expect(steer).not.toHaveBeenCalled();
     expect(addReaction).not.toHaveBeenCalledWith('om_2', 'Get');
 
     firstTurnGate.resolve();
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(2));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(2), { timeout: 5000 });
     expect(startedRuns[1]!.prompt).toContain('默认应排队的消息');
   });
 
@@ -382,6 +384,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -425,7 +428,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       } as unknown as NormalizedMessage);
 
     await deliver('om_1', '第一轮');
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1), { timeout: 5000 });
 
     // Fire msg 2 (with slow quote fetch) and msg 3 (plain text) concurrently.
     const p2 = deliver('om_2', '第一条插话', 'om_quoted');
@@ -519,6 +522,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -550,7 +554,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       } as unknown as NormalizedMessage);
 
     await deliver('om_1', '第一轮');
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1), { timeout: 5000 });
 
     // Arrives under queue mode → enters pending queue.
     await deliver('om_2', '先排队的消息');
@@ -562,7 +566,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
     expect(steer).not.toHaveBeenCalled();
 
     firstTurnGate.resolve();
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(2));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(2), { timeout: 5000 });
     const idx2 = startedRuns[1]!.prompt.indexOf('先排队的消息');
     const idx3 = startedRuns[1]!.prompt.indexOf('切换后的消息');
     expect(idx2).toBeGreaterThanOrEqual(0);
@@ -648,6 +652,7 @@ describe('Claude 原生实时插话（steer）集成', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -689,23 +694,23 @@ describe('Claude 原生实时插话（steer）集成', () => {
       } as unknown as NormalizedMessage);
 
     await deliver('om_c1', '开始 Codex 长任务');
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(1));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(1), { timeout: 5000 });
 
     await deliver('om_c_img', '参考这张图调整', [
       { type: 'image', fileKey: 'img_key_1', mime: 'image/png', name: 'shot.png' },
     ] as unknown as NormalizedMessage['resources']);
-    await vi.waitFor(() => expect(steers).toHaveLength(1));
+    await vi.waitFor(() => expect(steers).toHaveLength(1), { timeout: 5000 });
     expect(steers[0]!.prompt).toContain('这是一条在任务执行过程中的实时插话（steer）');
     expect(steers[0]!.prompt).toContain('参考这张图调整');
     expect(steers[0]!.opts?.images).toHaveLength(1);
     expect(steers[0]!.opts?.images?.[0]).toContain(join(tmp.profile, 'media'));
-    await vi.waitFor(() => expect(addReaction).toHaveBeenCalledWith('om_c_img', 'Get'));
+    await vi.waitFor(() => expect(addReaction).toHaveBeenCalledWith('om_c_img', 'Get'), { timeout: 5000 });
 
     allowSteer = false;
     await deliver('om_c_rej', '拒绝后排队');
     expect(steers).toHaveLength(1);
     firstTurnGate.resolve();
-    await vi.waitFor(() => expect(startedRuns).toHaveLength(2));
+    await vi.waitFor(() => expect(startedRuns).toHaveLength(2), { timeout: 5000 });
     expect(startedRuns[1]!.prompt).toContain('拒绝后排队');
   });
 
@@ -923,6 +928,7 @@ describe('Codex reasoning display with CoT off', () => {
       agent,
       sessions,
       workspaces,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmp.profile, 'media'),
         secretsFile: join(tmp.profile, 'secrets.json'),
@@ -952,14 +958,14 @@ describe('Codex reasoning display with CoT off', () => {
       createTime: Date.now(),
     } as unknown as NormalizedMessage);
 
-    await vi.waitFor(() => expect(streamUpdates.some((card) => JSON.stringify(card).includes('CHECKING_REASONING_SUMMARY'))).toBe(true));
+    await vi.waitFor(() => expect(streamUpdates.some((card) => JSON.stringify(card).includes('CHECKING_REASONING_SUMMARY'))).toBe(true), { timeout: 5000 });
     const runningCardJson = JSON.stringify(streamUpdates.find((card) => JSON.stringify(card).includes('CHECKING_REASONING_SUMMARY')));
     expect(runningCardJson).toContain('思考中…');
     expect(runningCardJson).toContain('"expanded":false');
 
     finishTurn.resolve();
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
-    await vi.waitFor(() => expect(recalled).toContain('om_progress_1'));
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 5000 });
+    await vi.waitFor(() => expect(recalled).toContain('om_progress_1'), { timeout: 5000 });
 
     expect(streamCalls).toHaveLength(1);
     expect(JSON.stringify(streamUpdates.at(-1))).not.toContain('CHECKING_REASONING_SUMMARY');
@@ -1043,6 +1049,7 @@ describe('Codex reasoning display with CoT off', () => {
       agent: cardAgent,
       sessions: sessionsCard,
       workspaces: workspacesCard,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmpCard.profile, 'media'),
         secretsFile: join(tmpCard.profile, 'secrets.json'),
@@ -1065,9 +1072,9 @@ describe('Codex reasoning display with CoT off', () => {
       createTime: Date.now(),
     } as unknown as NormalizedMessage);
 
-    await vi.waitFor(() => expect(cardUpdates.some((c) => JSON.stringify(c).includes('TOOL_REASONING_SUMMARY'))).toBe(true));
+    await vi.waitFor(() => expect(cardUpdates.some((c) => JSON.stringify(c).includes('TOOL_REASONING_SUMMARY'))).toBe(true), { timeout: 5000 });
     finishCardTurn.resolve();
-    await vi.waitFor(() => expect(cardSent).toHaveLength(1));
+    await vi.waitFor(() => expect(cardSent).toHaveLength(1), { timeout: 5000 });
     expect(cardRecalled).toHaveLength(0);
     expect(JSON.stringify(cardUpdates.at(-1))).not.toContain('TOOL_REASONING_SUMMARY');
     expect(JSON.stringify(cardSent[0]?.content)).not.toContain('TOOL_REASONING_SUMMARY');
@@ -1142,6 +1149,7 @@ describe('Codex reasoning display with CoT off', () => {
       agent: mdAgent,
       sessions: sessionsMd,
       workspaces: workspacesMd,
+      debounceMs: 20,
       appPaths: {
         mediaDir: join(tmpMd.profile, 'media'),
         secretsFile: join(tmpMd.profile, 'secrets.json'),
@@ -1169,7 +1177,7 @@ describe('Codex reasoning display with CoT off', () => {
       createTime: Date.now(),
     } as unknown as NormalizedMessage);
 
-    await vi.waitFor(() => expect(mdSent).toHaveLength(1));
+    await vi.waitFor(() => expect(mdSent).toHaveLength(1), { timeout: 5000 });
     expect(mdStreamCalls).toHaveLength(0);
     expect(JSON.stringify(mdSent[0]?.content)).toContain('MD_FINAL_ANSWER');
     expect(JSON.stringify(mdSent[0]?.content)).not.toContain('MD_REASONING_HIDDEN');

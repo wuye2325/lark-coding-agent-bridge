@@ -99,7 +99,7 @@ async function createHarness(kind: 'claude' | 'codex', options: { failSticker?: 
     },
   };
   const bridge = await startChannel({
-    cfg, agent, sessions, workspaces,
+    cfg, agent, sessions, workspaces, debounceMs: 20,
     appPaths: {
       mediaDir: join(tmp.profile, 'media'),
       secretsFile: join(tmp.profile, 'secrets.json'),
