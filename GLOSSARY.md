@@ -75,3 +75,15 @@ _Avoid_：Token 用量、usage
 **子代理（subagent）**：
 主 Agent 在单轮运行内派发、拥有独立上下文与执行记录的并行执行单元。
 _Avoid_：后台任务、线程
+
+**Bridge 内建命令**：
+由 Bridge 在消息进入 Agent 前直接执行的 `/` 控制命令（如 `/new`、`/stop`、`/config`）。
+_Avoid_：本地命令、系统命令
+
+**Agent 斜杠指令**：
+由底层 Agent 识别并展开的 `/` 调用，包含技能（含仅限用户显式触发的技能）与 Agent 自带指令。
+_Avoid_：透传命令、自定义命令
+
+**指令目录（command catalog）**：
+当前 Agent 与工作区下可用的 Agent 斜杠指令集合，供运行时路由识别与飞书 `/` 面板共用。
+_Avoid_：技能列表、命令清单
