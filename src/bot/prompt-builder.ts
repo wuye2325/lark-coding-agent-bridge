@@ -21,6 +21,7 @@ import {
   formatCodexSkillUserText,
   formatSlashCommandText,
   senderTypeOf,
+  type SlashBotIdentity,
 } from './slash-routing';
 
 export const BRIDGE_AGENT_INSTRUCTIONS = [
@@ -180,9 +181,10 @@ export function replyQuoteTargetForMessage(
   return replyTo;
 }
 
+// 仅兼容未预解析的直接调用路径；生产入站运行须先经 gateSlashCommand 完成指令目录与权限门禁。
 function resolveImplicitSlash(
   batch: NormalizedMessage[],
-  botIdentity: { openId?: string; name?: string } | undefined,
+  botIdentity: SlashBotIdentity | undefined,
   agentKind?: AgentKind,
 ): ResolvedSlashCommand | undefined {
   if (agentKind !== 'claude' && agentKind !== 'antigravity') return undefined;

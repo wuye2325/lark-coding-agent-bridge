@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CommandCatalogProvider } from '../../../src/agent/command-catalog';
 import type { AgentKind, ProfileConfig } from '../../../src/config/profile-schema';
 import { gateSlashCommand, type ResolvedSlashCommand } from '../../../src/bot/slash-gate';
+import { checkBlockedCliCommand } from '../../../src/bot/slash-routing';
 
 const tempDirs: string[] = [];
 
@@ -59,7 +60,7 @@ function makeInput(overrides: {
       mergedArgs: overrides.mergedArgs ?? '总结本周',
       commandCatalog: { resolveCommand } as unknown as CommandCatalogProvider,
       controls: { profileConfig },
-      workspaces: { cwdFor: () => undefined },
+      workspaces: { cwdFor: ((_scope: string) => undefined) as (scope: string) => string | undefined },
       ...(overrides.profileDir ? { profileDir: overrides.profileDir } : {}),
     },
   };
@@ -76,8 +77,11 @@ describe('gateSlashCommand', () => {
 
     expect(result).toEqual({ blocked: true });
     expect(resolveCommand).not.toHaveBeenCalled();
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0]?.[1]).toHaveProperty('markdown');
+    expect(send).toHaveBeenCalledWith(
+      'oc_chat',
+      { markdown: checkBlockedCliCommand('clear') },
+      { replyTo: 'om_1' },
+    );
   });
 
   it('returns unblocked without degraded fallback when the workspace directory is invalid', async () => {
@@ -187,6 +191,30 @@ describe('gateSlashCommand', () => {
         degradedFallback: true,
       },
     });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('prefers scope cwd override, forwards antigravity binaryPath, and skips catalog when workspace is empty', async () => {
+    const scopeWorkspace = makeTempWorkspace();
+    const { input, resolveCommand, send } = makeInput({
+      agentKind: 'antigravity',
+      antigravity: { binaryPath: '/usr/local/bin/agy' } as ProfileConfig['antigravity'],
+    });
+    input.workspaces = { cwdFor: (scope) => (scope === 'oc_chat' ? scopeWorkspace : undefined) };
+
+    const found = await gateSlashCommand(input);
+    expect(found.blocked).toBe(false);
+    expect(resolveCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentKind: 'antigravity',
+        binaryPath: '/usr/local/bin/agy',
+      }),
+    );
+
+    const noWs = makeInput({ workspace: '' });
+    const emptyResult = await gateSlashCommand(noWs.input);
+    expect(emptyResult).toEqual({ blocked: false });
+    expect(noWs.resolveCommand).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
 });

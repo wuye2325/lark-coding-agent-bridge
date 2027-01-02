@@ -1,11 +1,18 @@
 import type { LarkChannel } from '@larksuite/channel';
 import type { CommandCatalogProvider } from '../agent/command-catalog';
+import type { AgentKind } from '../config/profile-schema';
 import type { Controls } from '../commands';
 import { log } from '../core/logger';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import type { WorkspaceStore } from '../workspace/store';
 import type { replySendOpts } from './reply-send-opts';
-import { checkBlockedCliCommand } from './slash-routing';
+import { checkBlockedCliCommand, type ParsedLeadingSlash } from './slash-routing';
+
+const AGENT_LABELS: Record<AgentKind, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+};
 
 export interface ResolvedSlashCommand {
   canonicalName: string;
@@ -20,7 +27,7 @@ export interface GateSlashCommandInput {
   chatId: string;
   sendOpts: ReturnType<typeof replySendOpts>;
   scope: string;
-  slash: { rawCommand: string; name: string; separator: string };
+  slash: Pick<ParsedLeadingSlash, 'rawCommand' | 'name' | 'separator'>;
   mergedArgs: string;
   commandCatalog: CommandCatalogProvider;
   controls: Pick<Controls, 'profileConfig'>;
@@ -70,21 +77,19 @@ export async function gateSlashCommand(
     ...(agentKind === 'antigravity' && controls.profileConfig.antigravity?.binaryPath
       ? { binaryPath: controls.profileConfig.antigravity.binaryPath }
       : {}),
-    ...(controls.profileConfig.codex?.codexHome
+    ...(agentKind === 'codex' && controls.profileConfig.codex?.codexHome
       ? { codexHome: controls.profileConfig.codex.codexHome }
       : {}),
-    ...(controls.profileConfig.codex?.inheritCodexHome !== undefined
+    ...(agentKind === 'codex' && controls.profileConfig.codex?.inheritCodexHome !== undefined
       ? { inheritCodexHome: controls.profileConfig.codex.inheritCodexHome }
       : {}),
     ...(profileDir ? { profileStateDir: profileDir } : {}),
   });
   if (lookup.status === 'disabled') {
     log.info('slash', 'disabled-skill', { scope, command: slash.rawCommand });
-    const agentLabel =
-      agentKind === 'codex' ? 'Codex' : agentKind === 'antigravity' ? 'Antigravity' : 'Claude';
     await channel.send(
       chatId,
-      { markdown: `技能 \`/${lookup.canonicalName}\` 当前在 ${agentLabel} 中已禁用，未执行。` },
+      { markdown: `技能 \`/${lookup.canonicalName}\` 当前在 ${AGENT_LABELS[agentKind]} 中已禁用，未执行。` },
       sendOpts,
     );
     return { blocked: true };

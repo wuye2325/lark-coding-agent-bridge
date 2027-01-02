@@ -174,8 +174,54 @@ describe('prompt-builder', () => {
 
       expect(bundle.prompt).toContain('附加指令A');
       expect(bundle.prompt).toContain('不要 unset LARK_CHANNEL');
-      expect(bundle.prompt).toContain('话题前文');
-      expect(bundle.prompt).toContain('引用内容');
+      const topicMatch = bundle.prompt.match(/<topic_context>\n([^\n]+)\n<\/topic_context>/);
+      const topic = JSON.parse(topicMatch?.[1] ?? '[]') as Array<Record<string, unknown>>;
+      expect(topic).toEqual([
+        expect.objectContaining({
+          messageId: 'om_topic',
+          senderName: '张三',
+          senderType: 'bot',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          content: '话题前文',
+        }),
+      ]);
+      const quoteMatch = bundle.prompt.match(/<quoted_messages>\n([^\n]+)\n<\/quoted_messages>/);
+      const quoted = JSON.parse(quoteMatch?.[1] ?? '[]') as Array<Record<string, unknown>>;
+      expect(quoted[0]).toMatchObject({ messageId: 'om_quote', content: '引用内容' });
+      expect(quoted[0]).not.toHaveProperty('senderType');
+    });
+
+    it('handles empty batch and dispatches explicit/implicit Agent slash commands per agentKind', () => {
+      expect(buildPrompt([], [])).toEqual({ mode: 'text', prompt: '' });
+
+      const slash = {
+        canonicalName: 'retro',
+        args: '本周',
+        separator: ' ',
+        skillPath: '/repo/.agents/skills/retro/SKILL.md',
+      };
+      const claude = buildPrompt([messageOr('/retro 本周')], [], [], [], BOT, undefined, 'claude', slash);
+      expect(claude.mode).toBe('slash-command');
+      expect(claude.prompt).toBe('/retro 本周');
+      expect(claude.appendSystemPrompt).toContain('<bridge_context>');
+
+      const agy = buildPrompt([messageOr('/retro 本周')], [], [], [], BOT, ['附加'], 'antigravity', slash);
+      expect(agy.mode).toBe('slash-command');
+      expect(agy.prompt).toBe('/retro 本周');
+      expect(agy.appendSystemPrompt).toContain('附加');
+      expect(agy.appendSystemPrompt).not.toContain('danger-full-access');
+
+      const codex = buildPrompt([messageOr('/Retro 本周')], [], [], [], BOT, undefined, 'codex', slash);
+      expect(codex.mode).toBe('slash-command');
+      expect(codex.skills).toEqual([{ name: 'retro', path: '/repo/.agents/skills/retro/SKILL.md' }]);
+      expect(codex.prompt).toContain('$retro 本周');
+
+      expect(buildPrompt([messageOr('/retro 本周')], [], [], [], BOT, undefined, 'codex').mode).toBe('text');
+      expect(buildPrompt([messageOr('/retro 本周')], [], [], [], BOT, undefined, 'claude').mode).toBe('slash-command');
     });
   });
 });
+
+function messageOr(content: string): NormalizedMessage {
+  return makeMsg({ chatType: 'p2p', content });
+}
