@@ -21,10 +21,10 @@ import type { InterruptedRunStore } from './interrupted-runs';
 import {
   awaitRenderAwareStream,
   createLazyProgressStream,
-  extractStreamMessageId,
-  isStreamResultFailed,
+  isProgressStreamActive,
   processAgentStream,
   recallIfEmptyStreamedReply,
+  settleProgressStream,
   shouldOpenProgressStream,
   type LazyProgressStream,
   type WorkingReactionTracker,
@@ -41,7 +41,6 @@ export interface OutboundDeliveryContext {
   agentKind: AgentKind;
   replyMode: ReplyMode;
   cotMessages: CotMessagesMode;
-  cotEnabled: boolean;
   cotClient: CotClient;
   originMessageId: string;
   originContent: string;
@@ -91,7 +90,7 @@ export function finalResultCardState(
   };
 }
 
-export function finalPlainReplyState(state: RunState, agentKind: string): RunState {
+export function finalPlainReplyState(state: RunState, agentKind: AgentKind): RunState {
   return agentKind === 'codex' || state.finalText?.trim()
     ? finalAnswerOnlyState(state)
     : state;
@@ -160,7 +159,7 @@ export async function sendMarkdownChunks(
   }
 }
 
-export async function sendCotDegradedNotice(input: {
+async function sendCotDegradedNotice(input: {
   channel: Pick<LarkChannel, 'send'>;
   chatId: string;
   scope: string;
@@ -212,20 +211,11 @@ export async function sendFinalReply(input: {
     await sendMarkdownChunks(input.channel, input.chatId, overflowChunks, input);
     return result.messageId;
   }
-  if (input.replyMode === 'markdown') {
-    if (body.trim()) {
-      const result = await input.channel.send(input.chatId, { markdown: body }, input.sendOpts);
-      requireMessageReceipt(result, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
-      return result.messageId;
-    }
-  } else if (body.trim()) {
-    const result = await input.channel.send(input.chatId, { markdown: body }, input.sendOpts);
-    requireMessageReceipt(result, 'text');
-    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
-    return result.messageId;
-  }
-  return undefined;
+  const type = input.replyMode === 'markdown' ? 'markdown' : 'text';
+  const result = await input.channel.send(input.chatId, { markdown: body }, input.sendOpts);
+  requireMessageReceipt(result, type);
+  log.info('outbound', 'sent', outboundLogFields(input, type, body, result));
+  return result.messageId;
 }
 
 /** 交付 CoT 过程消息通道；若创建阶段已禁用则返回 `'fallback'` 交由既有回复方式接管。 */
@@ -287,7 +277,7 @@ export async function deliverCotRun(
   return 'delivered';
 }
 
-/** 交付流式 Markdown 卡片通道，完整保留控屏、溢出续发、弃流撤回与空恢复重试。 */
+/** 交付流式 Markdown 卡片通道，完整保留运行中控长、更新去重、溢出续发、弃流撤回与空恢复重试。 */
 export async function deliverMarkdownStream(ctx: OutboundDeliveryContext): Promise<void> {
   let latestState: RunState = initialState;
   let producerStarted = false;
@@ -313,7 +303,7 @@ export async function deliverMarkdownStream(ctx: OutboundDeliveryContext): Promi
     lastStreamedMarkdown = rendered;
     await ctrl.setContent(rendered);
   };
-  const progress = createLazyProgressStream(ctx.scope, ctx.replyMode as 'markdown', () =>
+  const progress = createLazyProgressStream(ctx.scope, 'markdown', () =>
     ctx.channel
       .stream(
         ctx.chatId,
@@ -363,25 +353,21 @@ export async function deliverMarkdownStream(ctx: OutboundDeliveryContext): Promi
     progressStreamFailed = true;
     log.fail('stream', err, { mode: ctx.replyMode, step: 'progress-stream' });
   }
-  const streamResult =
-    progress.opened() && !progress.abandoned() && !progressStreamFailed
-      ? await progress.settled.catch(() => undefined)
-      : undefined;
-  if (isStreamResultFailed(streamResult)) {
-    progressStreamFailed = true;
-    log.warn('stream', 'markdown-stream-failed', { scope: ctx.scope });
-  }
-  if (ctx.openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
-    await ctx.tryBindOpenedTopic(extractStreamMessageId(streamResult));
-  }
+  const settled = await settleProgressStream({
+    progress,
+    streamFailed: progressStreamFailed,
+    scope: ctx.scope,
+    failLogEvent: 'markdown-stream-failed',
+    openingNewGroupTopic: ctx.openingNewGroupTopic,
+    tryBindOpenedTopic: ctx.tryBindOpenedTopic,
+  });
+  progressStreamFailed = settled.streamFailed;
   const filteredFinalState = ctx.filterForPrefs(latestState);
   const finalMarkdownState = withMissingFinalTextBlock(filteredFinalState);
   await recallIfEmptyStreamedReply(ctx.channel, progress, finalMarkdownState, ctx.scope);
   if (await ctx.retryEmptyResumedRun(latestState)) return;
   const streamSurvived =
-    progress.opened() &&
-    !progress.abandoned() &&
-    !progressStreamFailed &&
+    isProgressStreamActive(progress, progressStreamFailed) &&
     renderText(finalMarkdownState).trim() !== '';
   if (streamSurvived) {
     await sendMarkdownChunks(ctx.channel, ctx.chatId, terminalOverflowChunks, {

@@ -15,7 +15,7 @@ import type { InterruptedRunStore } from './interrupted-runs';
 import { addWorkingReaction, removeReaction } from './reaction';
 
 const DEFAULT_STREAM_TERMINAL_GRACE_MS = 3000;
-export const REACTION_CLEANUP_GRACE_MS = 1000;
+const REACTION_CLEANUP_GRACE_MS = 1000;
 export const EAGER_CARD_TYPING_DEFER_MS = 500;
 
 export interface WorkingReactionTracker {
@@ -152,7 +152,35 @@ export function isStreamResultFailed(streamResult: unknown): boolean {
   return (streamResult as { failed?: unknown } | undefined)?.failed === true;
 }
 
-/** 消费 Agent 事件流并规约为 `RunState`，每次状态变化回调 `flush`（工具在途期间暂停空闲超时）。 */
+/** 统一判断进度流是否仍处于可用状态（已开流、未弃用、未失败）。 */
+export function isProgressStreamActive(progress: LazyProgressStream, streamFailed: boolean): boolean {
+  return progress.opened() && !progress.abandoned() && !streamFailed;
+}
+
+/** 统一收尾进度流：等待活跃流结果、判失败打日志，并在新开群话题时尝试绑定线程。 */
+export async function settleProgressStream(input: {
+  progress: LazyProgressStream;
+  streamFailed: boolean;
+  scope: string;
+  failLogEvent: 'card-stream-failed' | 'markdown-stream-failed';
+  openingNewGroupTopic: boolean;
+  tryBindOpenedTopic: (replyMessageId?: string) => Promise<void>;
+}): Promise<{ streamResult: unknown; streamFailed: boolean }> {
+  let failed = input.streamFailed;
+  const streamResult = isProgressStreamActive(input.progress, failed)
+    ? await input.progress.settled.catch(() => undefined)
+    : undefined;
+  if (isStreamResultFailed(streamResult)) {
+    failed = true;
+    log.warn('stream', input.failLogEvent, { scope: input.scope });
+  }
+  if (input.openingNewGroupTopic && isProgressStreamActive(input.progress, failed)) {
+    await input.tryBindOpenedTopic(extractStreamMessageId(streamResult));
+  }
+  return { streamResult, streamFailed: failed };
+}
+
+/** 消费 Agent 事件流并规约为 `RunState`，每次状态变化回调 `flush`（工具在途期间暂停既有 `idleTimeout`，区别于『无进展超时』）。 */
 export async function processAgentStream(
   handle: RunHandle,
   events: AsyncIterable<AgentEvent>,
@@ -220,7 +248,7 @@ export async function processAgentStream(
         log.info('card', 'transition', { footer: state.footer, terminal: state.terminal });
       }
       await flushWithTiming();
-      if (state.terminal !== 'running') break;
+      if (state.terminal !== 'running') break; // 部分 CLI 在终态后不会立即关闭 stdout，避免 for-await 永久挂起。
     }
   } finally {
     if (timer) clearTimeout(timer);
@@ -249,13 +277,7 @@ function recordUsageMetrics(
   evt: Extract<AgentEvent, { type: 'usage' }>,
   runUsage?: { contextUsed?: number; contextWindow?: number },
 ): void {
-  const {
-    costUsd,
-    inputTokens,
-    outputTokens,
-    lastRequestContextTokens,
-    contextWindowTokens,
-  } = evt;
+  const { costUsd, inputTokens, outputTokens, lastRequestContextTokens, contextWindowTokens } = evt;
   if (runUsage) {
     if (lastRequestContextTokens !== undefined && lastRequestContextTokens > 0) {
       runUsage.contextUsed = lastRequestContextTokens;
@@ -333,7 +355,7 @@ export async function awaitRenderAwareStream(input: {
     return;
   }
 
-  const graceMs = streamTerminalGraceMs();
+  const graceMs = streamTerminalGraceMs(); // 开卡涉及多次 API 往返，终态后给流留出收尾宽限以避免重复回复。
   const terminal = await Promise.race([
     streamResult,
     delay(graceMs).then(() => undefined),
@@ -367,7 +389,7 @@ export async function awaitRenderAwareStream(input: {
   }
 }
 
-export async function runFallbackReply(
+async function runFallbackReply(
   mode: 'card' | 'markdown',
   state: RunState,
   fallback: (state: RunState) => Promise<void>,
@@ -379,7 +401,7 @@ export async function runFallbackReply(
   }
 }
 
-export function delay(ms: number): Promise<void> {
+function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -449,14 +471,8 @@ function scheduleWorkingReactionCleanup(
 ): void {
   if (!reactionPromise) return;
   void (async () => {
-    const reactionResult = reactionPromise.then(
-      (reactionId) => ({ ok: true as const, reactionId }),
-      (err) => ({ ok: false as const, err }),
-    );
-    const settled = await Promise.race([
-      reactionResult,
-      delay(REACTION_CLEANUP_GRACE_MS).then(() => undefined),
-    ]);
+    const reactionResult = reactionPromise.then((reactionId) => ({ ok: true as const, reactionId }), (err) => ({ ok: false as const, err }));
+    const settled = await Promise.race([reactionResult, delay(REACTION_CLEANUP_GRACE_MS).then(() => undefined)]);
     if (!settled) {
       log.warn('reaction', 'cleanup-deferred', { messageId, graceMs: REACTION_CLEANUP_GRACE_MS });
       void reactionResult.then((result) => {

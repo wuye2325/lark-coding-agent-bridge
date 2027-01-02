@@ -93,9 +93,9 @@ describe('stream-lifecycle', () => {
       expect(progress.abandoned()).toBe(true);
       expect(recallAbandonedProgressStream(channel, progress, 'oc_chat')).toBe(true);
 
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(recallMessage).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => {
+        expect(recallMessage).toHaveBeenCalledTimes(2);
+      });
       expect(recallMessage).toHaveBeenCalledWith('c1');
       expect(recallMessage).toHaveBeenCalledWith('om_stream');
     });
@@ -161,8 +161,9 @@ describe('stream-lifecycle', () => {
       expect(finalState.finalText).toBe('最终答复');
       expect(finalState.blocks).toEqual([]);
       expect(runUsage).toEqual({ contextUsed: 500, contextWindow: 1000 });
-      expect(timing.durationMs).toBeGreaterThanOrEqual(0);
-      expect(flush).toHaveBeenCalled();
+      expect(typeof timing.durationMs).toBe('number');
+      // system、被抑制的中间 text 与 usage 均不触发 flush；仅 final_text、done 与收尾触发。
+      expect(flush).toHaveBeenCalledTimes(3);
     });
 
     it('pauses idle timeout while a tool is in flight and stops when idle after tool completes', async () => {
@@ -177,14 +178,23 @@ describe('stream-lifecycle', () => {
             events: (async function* () {})(),
           },
         });
-        let releaseStream!: () => void;
-        const gate = new Promise<void>((resolve) => {
-          releaseStream = resolve;
+        let releaseTool!: () => void;
+        let releasePostTool!: () => void;
+        const toolGate = new Promise<void>((resolve) => {
+          releaseTool = resolve;
+        });
+        const postToolGate = new Promise<void>((resolve) => {
+          releasePostTool = resolve;
+        });
+        stop.mockImplementation(async () => {
+          releasePostTool();
         });
 
         async function* stalledAfterTool(): AsyncIterable<AgentEvent> {
           yield { type: 'tool_use', id: 't1', name: 'shell', input: { cmd: 'sleep' } };
-          await gate;
+          await toolGate;
+          yield { type: 'tool_result', id: 't1', output: 'ok', isError: false };
+          await postToolGate;
         }
 
         const promise = processAgentStream(
@@ -200,9 +210,12 @@ describe('stream-lifecycle', () => {
         expect(stop).not.toHaveBeenCalled();
         expect(handle.interrupted).toBe(false);
 
-        releaseStream();
+        releaseTool();
+        await vi.advanceTimersByTimeAsync(150);
         const state = await promise;
-        expect(state.terminal).toBe('done');
+        expect(stop).toHaveBeenCalled();
+        expect(handle.interrupted).toBe(true);
+        expect(state.terminal).toBe('idle_timeout');
       } finally {
         vi.useRealTimers();
       }

@@ -176,7 +176,16 @@ describe('outbound-delivery helpers', () => {
 describe('deliverCardStream', () => {
   it('opens eager CardKit stream immediately for non-Codex and skips duplicate card JSON updates', async () => {
     const updates: object[] = [];
+    let streamOpenedResolve!: () => void;
+    const streamOpened = new Promise<void>((resolve) => {
+      streamOpenedResolve = resolve;
+    });
+    let releaseFirstEvent!: () => void;
+    const firstEventGate = new Promise<void>((resolve) => {
+      releaseFirstEvent = resolve;
+    });
     const stream = vi.fn().mockImplementation(async (_chatId, payload) => {
+      streamOpenedResolve();
       await payload.card.producer({
         messageId: 'om_card',
         update: async (next: object) => {
@@ -198,14 +207,15 @@ describe('deliverCardStream', () => {
       agentKind: 'antigravity',
       replyMode: 'card',
       cotMessages: 'off',
-      cotEnabled: false,
       cotClient: {} as OutboundDeliveryContext['cotClient'],
       originMessageId: 'om_1',
       originContent: '你好',
       sendOpts: { replyTo: 'om_1' },
       handle: makeHandle(),
       eventStream: (async function* (): AsyncIterable<AgentEvent> {
+        await firstEventGate;
         yield { type: 'text', delta: '完成' };
+        yield { type: 'text', delta: '' };
         yield { type: 'final_text', content: '完成' };
         yield { type: 'done', terminationReason: 'normal' };
       })(),
@@ -225,13 +235,19 @@ describe('deliverCardStream', () => {
       retryEmptyResumedRun: vi.fn().mockResolvedValue(false),
     };
 
-    await deliverCardStream(ctx);
-
+    const runPromise = deliverCardStream(ctx);
+    await streamOpened;
+    // 首事件尚未发出即已亮卡，证明非 Codex 为立即亮卡。
     expect(stream).toHaveBeenCalledTimes(1);
+
+    releaseFirstEvent();
+    await runPromise;
+
     expect(workingClear).toHaveBeenCalledTimes(1);
     expect(updateRun).toHaveBeenCalledWith('run_1', { cardMessageId: 'om_card' });
-    expect(updates.length).toBeGreaterThanOrEqual(1);
-    expect(JSON.stringify(updates[updates.length - 1])).toContain('完成');
+    const serialized = updates.map((card) => JSON.stringify(card));
+    expect(new Set(serialized).size).toBe(serialized.length);
+    expect(serialized[serialized.length - 1]).toContain('完成');
     expect(send).not.toHaveBeenCalled();
   });
 });

@@ -11,12 +11,12 @@ import {
 import {
   awaitRenderAwareStream,
   createLazyProgressStream,
-  extractStreamMessageId,
-  isStreamResultFailed,
+  isProgressStreamActive,
   processAgentStream,
   recallAbandonedProgressStream,
   recallIfEmptyStreamedReply,
   recallStreamedMessage,
+  settleProgressStream,
   shouldOpenProgressStream,
 } from './stream-lifecycle';
 
@@ -178,28 +178,29 @@ export async function deliverCardStream(ctx: OutboundDeliveryContext): Promise<v
     stopSilentWait();
   }
   if (retriedEmptyResume) return;
-  const streamResult =
-    progress.opened() && !progress.abandoned() && !progressStreamFailed
-      ? await progress.settled.catch(() => undefined)
-      : undefined;
-  if (isStreamResultFailed(streamResult)) {
+  const settled = await settleProgressStream({
+    progress,
+    streamFailed: progressStreamFailed,
+    scope: ctx.scope,
+    failLogEvent: 'card-stream-failed',
+    openingNewGroupTopic: ctx.openingNewGroupTopic,
+    tryBindOpenedTopic: ctx.tryBindOpenedTopic,
+  });
+  const streamResult = settled.streamResult;
+  if (settled.streamFailed && !progressStreamFailed) {
     progressStreamFailed = true;
     cardStreamPatchFailed = true;
-    log.warn('stream', 'card-stream-failed', { scope: ctx.scope });
   }
   if (
     eagerCardStream &&
     ctx.canRetryEmptyResumedRun(latestState) &&
     (await ctx.retryEmptyResumedRun(latestState, async () => {
-      if (progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+      if (isProgressStreamActive(progress, progressStreamFailed)) {
         await recallStreamedMessage(ctx.channel, streamResult, ctx.scope);
       }
     }))
   ) {
     return;
-  }
-  if (ctx.openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
-    await ctx.tryBindOpenedTopic(extractStreamMessageId(streamResult));
   }
   if (eagerCardStream) {
     recallAbandonedProgressStream(ctx.channel, progress, ctx.scope);
@@ -214,7 +215,7 @@ export async function deliverCardStream(ctx: OutboundDeliveryContext): Promise<v
         cardRenderOptions: ctx.renderOptionsForState(latestState),
       });
       await ctx.tryBindOpenedTopic(sentMsgId);
-    } else if (progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+    } else if (isProgressStreamActive(progress, progressStreamFailed)) {
       await sendMarkdownChunks(ctx.channel, ctx.chatId, terminalCardOverflowChunks, {
         scope: ctx.scope,
         replyMode: ctx.replyMode,
