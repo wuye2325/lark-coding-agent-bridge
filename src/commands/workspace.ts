@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { isAbsolute } from 'node:path';
 import { isManaged, sendManagedCard, updateManagedCard } from '../card/managed';
 import { workspacesCard } from '../card/templates';
 import { log } from '../core/logger';
@@ -5,12 +7,20 @@ import { resolveWorkingDirectory } from '../policy/workspace';
 import {
   commandReplyOptions,
   effectiveWorkspaceCwd,
-  expandTilde,
   interruptEffectiveRun,
-  isAbsoluteOrTilde,
   reply,
   type CommandContext,
 } from './shared';
+
+function expandTilde(p: string): string {
+  if (p === '~') return homedir();
+  if (p.startsWith('~/')) return `${homedir()}${p.slice(1)}`;
+  return p;
+}
+
+function isAbsoluteOrTilde(p: string): boolean {
+  return isAbsolute(p) || p === '~' || p.startsWith('~/');
+}
 
 export async function handleCd(args: string, ctx: CommandContext): Promise<void> {
   const input = args.trim();

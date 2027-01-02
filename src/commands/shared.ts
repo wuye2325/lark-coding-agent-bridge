@@ -1,5 +1,3 @@
-import { dirname, isAbsolute } from 'node:path';
-import { homedir } from 'node:os';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { ActiveRuns } from '../bot/active-runs';
 import type { KnownChat } from '../bot/lark-info';
@@ -7,7 +5,7 @@ import type { ProcessPool } from '../bot/process-pool';
 import { replySendOpts } from '../bot/reply-send-opts';
 import type { CommandCatalogProvider } from '../agent/command-catalog';
 import type { AgentAdapter } from '../agent/types';
-import { resolveAppPaths } from '../config/app-paths';
+import { profileAppPaths } from '../config/config-ops';
 import { accessToClaudePermissionMode } from '../config/permissions';
 import type { ProfileConfig } from '../config/profile-schema';
 import { getReplyInThreadInGroup, type AppConfig } from '../config/schema';
@@ -20,7 +18,11 @@ import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog'
 import type { ListCodexThreadHistoryOptions, CodexThreadHistoryEntry } from '../session/codex-history';
 import type { SessionSummary } from '../session/history';
 import type { SessionStore } from '../session/store';
-import type { FetchAntigravityUsageOptions, AntigravityUsageResult } from '../agent/antigravity-usage';
+import {
+  fetchAntigravityUsage,
+  type AntigravityUsageResult,
+  type FetchAntigravityUsageOptions,
+} from '../agent/antigravity-usage';
 import type { WorkspaceStore } from '../workspace/store';
 
 export interface Controls {
@@ -151,16 +153,6 @@ function isMessageAuditReject(err: unknown): boolean {
   return /not pass the audit/i.test(message);
 }
 
-export function expandTilde(p: string): string {
-  if (p === '~') return homedir();
-  if (p.startsWith('~/')) return `${homedir()}${p.slice(1)}`;
-  return p;
-}
-
-export function isAbsoluteOrTilde(p: string): boolean {
-  return isAbsolute(p) || p === '~' || p.startsWith('~/');
-}
-
 export async function recallMessage(ctx: CommandContext, messageId: string): Promise<void> {
   try {
     await ctx.channel.recallMessage(messageId);
@@ -170,9 +162,17 @@ export async function recallMessage(ctx: CommandContext, messageId: string): Pro
 }
 
 export function commandProfilePaths(ctx: CommandContext) {
-  return resolveAppPaths({
-    rootDir: dirname(ctx.controls.configPath),
-    profile: ctx.controls.profile,
+  return profileAppPaths(ctx.controls);
+}
+
+export function runAntigravityUsageQuery(
+  ctx: CommandContext,
+  force: boolean,
+): Promise<AntigravityUsageResult> {
+  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
+  return provider({
+    binary: ctx.controls.profileConfig.antigravity?.binaryPath,
+    force,
   });
 }
 

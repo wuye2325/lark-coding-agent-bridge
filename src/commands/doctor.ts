@@ -15,11 +15,11 @@ import { evaluateRunPolicy } from '../policy/run-policy';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import { RunRejected } from '../runtime/errors';
 import type { RunExecutor } from '../runtime/run-executor';
-import { runAntigravityUsageQuery } from './diagnostics';
 import {
   effectiveWorkspaceCwd,
   formatOwnerState,
   reply,
+  runAntigravityUsageQuery,
   runtimeAccessStatus,
   type CommandContext,
 } from './shared';

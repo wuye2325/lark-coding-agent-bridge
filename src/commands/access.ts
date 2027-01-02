@@ -76,7 +76,7 @@ async function submitAccount(ctx: CommandContext): Promise<void> {
 
   // CRITICAL: detach the work from the cardAction handler. Lark's client
   // keeps the form locked while the handler is pending — if we await the
-  // 2s settle window inline, the lock holds, and the moment we return the
+  // 1s settle window inline, the lock holds, and the moment we return the
   // client snaps the card back to its cached form state (overwriting any
   // update we made). Returning immediately lets the lock release; the
   // delayed updateManagedCard then sticks.

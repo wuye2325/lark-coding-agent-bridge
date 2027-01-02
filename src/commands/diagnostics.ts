@@ -1,10 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import {
-  fetchAntigravityUsage,
   formatAntigravityUsageReport,
   formatAntigravityUsageSummary,
   getCachedAntigravityUsage,
-  type AntigravityUsageResult,
 } from '../agent/antigravity-usage';
 import { helpCard, psCard, statusCard } from '../card/templates';
 import { getRunIdleTimeoutMs } from '../config/schema';
@@ -18,6 +16,7 @@ import {
   effectiveWorkspaceCwd,
   formatOwnerState,
   reply,
+  runAntigravityUsageQuery,
   runtimeAccessStatus,
   type CommandContext,
 } from './shared';
@@ -281,17 +280,6 @@ export async function handleReconnect(args: string, ctx: CommandContext): Promis
   } finally {
     resumeNewRuns?.();
   }
-}
-
-export function runAntigravityUsageQuery(
-  ctx: CommandContext,
-  force: boolean,
-): Promise<AntigravityUsageResult> {
-  const provider = ctx.antigravityUsageProvider ?? fetchAntigravityUsage;
-  return provider({
-    binary: ctx.controls.profileConfig.antigravity?.binaryPath,
-    force,
-  });
 }
 
 export async function handleUsage(_args: string, ctx: CommandContext): Promise<void> {
