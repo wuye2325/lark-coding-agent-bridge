@@ -1,18 +1,19 @@
-import type { CardActionEvent, CardActionResponse, NormalizedMessage } from '@larksuite/channel';
+import type { CardActionEvent, NormalizedMessage, SendOptions } from '@larksuite/channel';
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentAdapter, AgentEvent } from '../../../src/agent/types.js';
-import { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
-import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import type { AgentEvent } from '../../../src/agent/types.js';
+import type { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
 import { log } from '../../../src/core/logger.js';
-import { SessionCatalog } from '../../../src/session/catalog.js';
-import { SessionStore } from '../../../src/session/store.js';
-import { WorkspaceStore } from '../../../src/workspace/store.js';
-import { createTmpProfile } from '../../helpers/tmp-profile.js';
+import type {
+  AgentRunHandle,
+  AgentRunOptions,
+  BotCleanupFn,
+  BotFakeChannel,
+} from '../../helpers/bot-channel-harness.js';
 
 const sdkMock = vi.hoisted(() => ({
-  channel: undefined as FakeGroupChannel | undefined,
+  channel: undefined as BotFakeChannel | undefined,
   createLarkChannel: vi.fn(() => {
     if (!sdkMock.channel) throw new Error('fake channel not configured');
     return sdkMock.channel;
@@ -27,51 +28,21 @@ vi.mock('@larksuite/channel', async (importOriginal) => {
   };
 });
 
-import { startChannel } from '../../../src/bot/channel.js';
+import {
+  buildBotMessage,
+  runCleanups,
+  startBotBridgeHarness,
+  terminalActionButtonValues,
+  waitFor,
+} from '../../helpers/bot-channel-harness.js';
 
-interface MessageHandlerMap {
-  message?: (msg: NormalizedMessage) => Promise<void> | void;
-  cardAction?: (evt: CardActionEvent) => Promise<void | CardActionResponse> | void | CardActionResponse;
-}
-
-interface FakeGroupChannel {
-  botIdentity: { openId: string; name: string };
-  handlers: MessageHandlerMap;
-  sent: Array<{ messageId: string; chatId: string; content: unknown; options?: { replyTo?: string; replyInThread?: boolean } }>;
-  streams: Array<{ messageId: string; chatId: string; content: unknown; options?: { replyTo?: string; replyInThread?: boolean } }>;
-  streamLatestCards: Map<string, unknown>;
-  rawThreadIds: Map<string, string>;
-  threadByReplyTo: Map<string, string>;
-  rawClient: {
-    request: ReturnType<typeof vi.fn>;
-    application: { v6: { application: { get: ReturnType<typeof vi.fn> } } };
-    im: {
-      v1: {
-        message: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> };
-        messageReaction: { create: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> };
-      };
-    };
-  };
-  on(handlers: MessageHandlerMap): void;
-  connect(): Promise<void>;
-  disconnect(): Promise<void>;
-  getChatMode(chatId: string): Promise<'p2p' | 'group' | 'topic'>;
-  getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
-  fetchRawMessage(messageId: string): Promise<Array<{ message_id?: unknown; thread_id?: unknown }>>;
-  send(chatId: string, content: unknown, options?: { replyTo?: string; replyInThread?: boolean }): Promise<{ messageId: string }>;
-  stream(chatId: string, input: unknown, options?: { replyTo?: string; replyInThread?: boolean }): Promise<{ messageId: string }>;
-  recallMessage(messageId: string): Promise<void>;
-  addReaction(messageId: string, emojiType: string): Promise<string>;
-  removeReaction(messageId: string, reactionId: string): Promise<void>;
-}
-
-const cleanups: Array<() => Promise<void>> = [];
+const cleanups: BotCleanupFn[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  await runCleanups(cleanups);
 });
 
 describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
@@ -177,30 +148,6 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
       agentKind: 'claude',
       chatMode: 'group',
       busyMessageMode: 'steer',
-      onRun: async (opts, runIdx) => {
-        if (opts.prompt.includes('TOPIC-A')) {
-          startedByPrompt.set('A', runIdx);
-          await releaseA.promise;
-          return [
-            { type: 'system', sessionId: 'sess-topic-A' },
-            { type: 'final_text', content: 'A首轮' },
-            { type: 'done', terminationReason: 'normal' },
-          ];
-        }
-        if (opts.prompt.includes('TOPIC-B')) {
-          startedByPrompt.set('B', runIdx);
-          await releaseB.promise;
-          return [
-            { type: 'system', sessionId: 'sess-topic-B' },
-            { type: 'final_text', content: 'B首轮' },
-            { type: 'done', terminationReason: 'normal' },
-          ];
-        }
-        return [
-          { type: 'final_text', content: `追问-${runIdx}` },
-          { type: 'done', terminationReason: 'normal' },
-        ];
-      },
       customRun: (opts, runIdx, base) => {
         const events = (async function* (): AsyncIterable<AgentEvent> {
           if (opts.prompt.includes('TOPIC-A')) {
@@ -571,28 +518,30 @@ async function setupBridge(options: {
   messageReply?: 'card' | 'markdown' | 'text';
   busyMessageMode?: 'queue' | 'steer';
   onRun?: (
-    opts: Parameters<AgentAdapter['run']>[0],
+    opts: AgentRunOptions,
     runIdx: number,
     registry: CallbackRegistryStore,
   ) => Promise<AgentEvent[]>;
   customRun?: (
-    opts: Parameters<AgentAdapter['run']>[0],
+    opts: AgentRunOptions,
     runIdx: number,
-    base: ReturnType<AgentAdapter['run']>,
-  ) => ReturnType<AgentAdapter['run']>;
+    base: AgentRunHandle,
+  ) => AgentRunHandle;
   onStreamUpdate?: (
     messageId: string,
     card: unknown,
-    opts?: { replyTo?: string; replyInThread?: boolean },
+    opts?: SendOptions,
   ) => void;
 }) {
-  const tmp = await createTmpProfile('group-topic-handoff-');
-  const workspace = await realpath(tmp.workspace);
-  const baseProfileConfig = createDefaultProfileConfig({
+  return startBotBridgeHarness({
+    tmpPrefix: 'group-topic-handoff-',
     agentKind: options.agentKind,
-    accounts: { app: { id: 'cli_test', secret: 'secret', tenant: 'feishu' } },
-    access: { allowedChats: ['oc_group'], allowedUsers: ['ou_user'] },
-    ...(options.agentKind === 'codex' ? { codex: { binaryPath: '/usr/local/bin/codex' } } : {}),
+    processId: 'proc_group_handoff',
+    chatMode: options.chatMode,
+    assignThreadOnReply: true,
+    allowedChats: ['oc_group'],
+    allowedUsers: ['ou_user'],
+    debounceMs: 20,
     preferences: {
       messageReply: options.messageReply ?? 'card',
       showToolCalls: false,
@@ -600,175 +549,33 @@ async function setupBridge(options: {
       replyInThreadInGroup: true,
       ...(options.busyMessageMode ? { busyMessageMode: options.busyMessageMode } : {}),
     },
+    cleanups,
+    attachChannel: (channel) => {
+      sdkMock.channel = channel;
+    },
+    onStreamUpdate: options.onStreamUpdate,
+    runEvents: async function* (opts, runIdx, registry) {
+      const events = (await options.onRun?.(opts, runIdx, registry)) ?? [];
+      for (const event of events) yield event;
+    },
+    customRun: options.customRun
+      ? (opts, runIdx, base) => options.customRun!(opts, runIdx, base)
+      : undefined,
   });
-  const profileConfig = {
-    ...baseProfileConfig,
-    workspaces: { ...baseProfileConfig.workspaces, default: workspace },
-  };
-  const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
-  const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
-  const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
-  const registry = new CallbackRegistryStore(join(tmp.profile, 'callback-registry.json'));
-
-  const handlers: MessageHandlerMap = {};
-  const sent: FakeGroupChannel['sent'] = [];
-  const streams: FakeGroupChannel['streams'] = [];
-  const streamLatestCards = new Map<string, unknown>();
-  const rawThreadIds = new Map<string, string>();
-  const threadByReplyTo = new Map<string, string>();
-  const assignThreadIfOpening = (
-    messageId: string,
-    opts?: { replyTo?: string; replyInThread?: boolean },
-  ) => {
-    if (!opts?.replyInThread || !opts.replyTo) return;
-    const tid = threadByReplyTo.get(opts.replyTo) ?? `omt_${opts.replyTo}`;
-    threadByReplyTo.set(opts.replyTo, tid);
-    rawThreadIds.set(messageId, tid);
-  };
-
-  const channel: FakeGroupChannel = {
-    handlers,
-    sent,
-    streams,
-    streamLatestCards,
-    rawThreadIds,
-    threadByReplyTo,
-    botIdentity: { openId: 'ou_bot', name: 'Bridge' },
-    rawClient: {
-      request: vi.fn(async () => ({ data: { items: [] } })),
-      application: {
-        v6: { application: { get: vi.fn(async () => ({ data: { app: { owner: { owner_id: 'ou_owner' } } } })) } },
-      },
-      im: {
-        v1: {
-          message: {
-            get: vi.fn(async () => ({ data: { items: [] } })),
-            list: vi.fn(async () => ({ data: { items: [] } })),
-          },
-          messageReaction: {
-            create: vi.fn(async () => ({ data: { reaction_id: 'r1' } })),
-            delete: vi.fn(async () => ({})),
-          },
-        },
-      },
-    },
-    on(next) { Object.assign(handlers, next); },
-    async connect() {},
-    async disconnect() {},
-    async getChatMode() { return options.chatMode; },
-    getConnectionStatus() { return { state: 'connected', reconnectAttempts: 0 }; },
-    async fetchRawMessage(messageId) {
-      const threadId = rawThreadIds.get(messageId);
-      return [threadId ? { message_id: messageId, thread_id: threadId } : { message_id: messageId }];
-    },
-    async send(chatId, content, sendOptions) {
-      const messageId = `om_sent_${sent.length + 1}`;
-      sent.push({ messageId, chatId, content, options: sendOptions });
-      assignThreadIfOpening(messageId, sendOptions);
-      return { messageId };
-    },
-    async stream(chatId, input, streamOptions) {
-      const messageId = `om_stream_${streams.length + 1}`;
-      streams.push({ messageId, chatId, content: input, options: streamOptions });
-      assignThreadIfOpening(messageId, streamOptions);
-      if (input && typeof input === 'object' && 'card' in input) {
-        const cardInput = input as {
-          card: { initial?: unknown; producer: (ctrl: { update(next: unknown): Promise<void> }) => Promise<void> };
-        };
-        if (cardInput.card.initial) {
-          streamLatestCards.set(messageId, cardInput.card.initial);
-          options.onStreamUpdate?.(messageId, cardInput.card.initial, streamOptions);
-        }
-        await cardInput.card.producer({
-          async update(next) {
-            streamLatestCards.set(messageId, next);
-            options.onStreamUpdate?.(messageId, next, streamOptions);
-          },
-        });
-      } else if (input && typeof input === 'object' && 'markdown' in input) {
-        const mdInput = input as { markdown: (ctrl: { setContent(md: string): Promise<void> }) => Promise<void> };
-        await mdInput.markdown({ async setContent() {} });
-      }
-      return { messageId };
-    },
-    async recallMessage() {},
-    async addReaction() { return 'r1'; },
-    async removeReaction() {},
-  };
-  sdkMock.channel = channel;
-
-  const runOptions: Parameters<AgentAdapter['run']>[0][] = [];
-  const agent: AgentAdapter = {
-    id: options.agentKind,
-    displayName: options.agentKind,
-    isAvailable: async () => true,
-    run(opts) {
-      runOptions.push(opts);
-      const runIdx = runOptions.length;
-      const base: ReturnType<AgentAdapter['run']> = {
-        runId: opts.runId,
-        stop: async () => {},
-        waitForExit: async () => true,
-        events: (async function* (): AsyncIterable<AgentEvent> {
-          const evts = (await options.onRun?.(opts, runIdx, registry)) ?? [];
-          for (const e of evts) yield e;
-        })(),
-      };
-      return options.customRun ? options.customRun(opts, runIdx, base) : base;
-    },
-  };
-
-  const controls = {
-    profile: options.agentKind,
-    profileConfig,
-    ownerRefreshState: 'unknown' as const,
-    async refreshOwner() {},
-    async restart() {},
-    async exit() {},
-    configPath: join(tmp.profile, 'config.json'),
-    cfg: profileConfig,
-    processId: 'proc_group_handoff',
-  };
-
-  const bridge = await startChannel({
-    cfg: profileConfig,
-    agent,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    controls,
-    debounceMs: 20,
-    appPaths: {
-      mediaDir: join(tmp.profile, 'media'),
-      secretsFile: join(tmp.profile, 'secrets.enc'),
-      keystoreSaltFile: join(tmp.profile, '.keystore.salt'),
-    },
-  });
-  cleanups.push(async () => {
-    await bridge.disconnect();
-    await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush(), registry.flush()]);
-    await tmp.cleanup();
-  });
-  return { tmp, channel, runOptions, sessions, sessionCatalog, workspaces };
 }
 
 function groupRootMessage(messageId: string, content: string): NormalizedMessage {
-  return {
+  return buildBotMessage({
     messageId,
     chatId: 'oc_group',
     chatType: 'group',
     rootId: messageId,
     parentId: messageId,
-    senderId: 'ou_user',
-    senderName: 'User',
     content,
-    rawContentType: 'text',
-    resources: [],
     mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'Bridge', isBot: true }],
-    mentionAll: false,
     mentionedBot: true,
     createTime: 1760000001000,
-  } as NormalizedMessage;
+  } as Partial<NormalizedMessage> & Pick<NormalizedMessage, 'messageId' | 'content'>);
 }
 
 function groupThreadMessage(
@@ -777,39 +584,18 @@ function groupThreadMessage(
   threadId: string,
   content: string,
 ): NormalizedMessage {
-  return {
+  return buildBotMessage({
     messageId,
     chatId: 'oc_group',
     chatType: 'group',
     rootId,
     parentId: rootId,
     threadId,
-    senderId: 'ou_user',
-    senderName: 'User',
     content,
-    rawContentType: 'text',
-    resources: [],
     mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'Bridge', isBot: true }],
-    mentionAll: false,
     mentionedBot: true,
     createTime: 1760000002000,
-  } as NormalizedMessage;
-}
-
-function terminalActionButtonValues(card: unknown): Array<Record<string, unknown>> {
-  type Button = { behaviors?: Array<{ value?: Record<string, unknown> }> };
-  type Column = { elements?: Button[] };
-  type Element = { tag?: string; columns?: Column[] };
-  const elements = (card as { body?: { elements?: Element[] } } | undefined)?.body?.elements ?? [];
-  return elements.flatMap((element) =>
-    element.tag === 'column_set'
-      ? (element.columns ?? []).flatMap((column) =>
-          (column.elements ?? []).flatMap((button) =>
-            button.behaviors?.flatMap((behavior) => (behavior.value ? [behavior.value] : [])) ?? [],
-          ),
-        )
-      : [],
-  );
+  } as Partial<NormalizedMessage> & Pick<NormalizedMessage, 'messageId' | 'content'>);
 }
 
 function stopButtonValue(card: unknown): Record<string, unknown> | undefined {
@@ -827,16 +613,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error('timed out waiting for async work');
-}
-
-function completedStreamCardCount(channel: Pick<FakeGroupChannel, 'streamLatestCards'>): number {
+function completedStreamCardCount(channel: Pick<BotFakeChannel, 'streamLatestCards'>): number {
   let count = 0;
   for (const card of channel.streamLatestCards.values()) {
     if (JSON.stringify(card).includes('已完成')) count += 1;

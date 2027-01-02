@@ -1,17 +1,11 @@
-import type { CardActionEvent, CardActionResponse, NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentAdapter, AgentEvent } from '../../../src/agent/types.js';
-import { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
-import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
-import { SessionCatalog } from '../../../src/session/catalog.js';
-import { SessionStore } from '../../../src/session/store.js';
-import { WorkspaceStore } from '../../../src/workspace/store.js';
-import { createTmpProfile } from '../../helpers/tmp-profile.js';
+import type { AgentEvent } from '../../../src/agent/types.js';
+import type { CallbackRegistryStore } from '../../../src/card/callback-registry.js';
+import type { AgentRunOptions, BotCleanupFn, BotFakeChannel } from '../../helpers/bot-channel-harness.js';
 
 const sdkMock = vi.hoisted(() => ({
-  channel: undefined as FakeP2pChannel | undefined,
+  channel: undefined as BotFakeChannel | undefined,
   createLarkChannel: vi.fn(() => {
     if (!sdkMock.channel) throw new Error('fake channel not configured');
     return sdkMock.channel;
@@ -26,48 +20,21 @@ vi.mock('@larksuite/channel', async (importOriginal) => {
   };
 });
 
-import { startChannel } from '../../../src/bot/channel.js';
+import {
+  buildBotMessage,
+  runCleanups,
+  startBotBridgeHarness,
+  terminalActionButtonValues,
+  waitFor,
+} from '../../helpers/bot-channel-harness.js';
 
-interface MessageHandlerMap {
-  message?: (msg: NormalizedMessage) => Promise<void> | void;
-  cardAction?: (evt: CardActionEvent) => Promise<void | CardActionResponse> | void | CardActionResponse;
-}
-
-interface FakeP2pChannel {
-  botIdentity: { openId: string; name: string };
-  handlers: MessageHandlerMap;
-  sent: Array<{ messageId: string; chatId: string; content: unknown; options?: unknown }>;
-  rawThreadIds: Map<string, string>;
-  rawClient: {
-    request: ReturnType<typeof vi.fn>;
-    application: { v6: { application: { get: ReturnType<typeof vi.fn> } } };
-    im: {
-      v1: {
-        message: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> };
-        messageReaction: { create: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> };
-      };
-    };
-  };
-  on(handlers: MessageHandlerMap): void;
-  connect(): Promise<void>;
-  disconnect(): Promise<void>;
-  getChatMode(chatId: string): Promise<'p2p' | 'group' | 'topic'>;
-  getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
-  fetchRawMessage(messageId: string): Promise<Array<{ message_id?: unknown; thread_id?: unknown }>>;
-  send(chatId: string, content: unknown, options?: unknown): Promise<{ messageId: string }>;
-  stream(chatId: string, input: unknown, options?: unknown): Promise<void>;
-  recallMessage(messageId: string): Promise<void>;
-  addReaction(messageId: string, emojiType: string): Promise<string>;
-  removeReaction(messageId: string, reactionId: string): Promise<void>;
-}
-
-const cleanups: Array<() => Promise<void>> = [];
+const cleanups: BotCleanupFn[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  await runCleanups(cleanups);
 });
 
 describe('p2p 话题内卡片回调端到端续接', () => {
@@ -237,187 +204,33 @@ describe('p2p 话题内卡片回调端到端续接', () => {
 async function setupBridge(
   agentKind: 'claude' | 'codex' | 'antigravity',
   onRun: (
-    opts: Parameters<AgentAdapter['run']>[0],
+    opts: AgentRunOptions,
     runIdx: number,
     registry: CallbackRegistryStore,
   ) => Promise<AgentEvent[]>,
 ) {
-  const tmp = await createTmpProfile('p2p-thread-card-callback-');
-  const workspace = await realpath(tmp.workspace);
-  const baseProfileConfig = createDefaultProfileConfig({
+  return startBotBridgeHarness({
+    tmpPrefix: 'p2p-thread-card-callback-',
     agentKind,
-    accounts: { app: { id: 'cli_test', secret: 'secret', tenant: 'feishu' } },
-    access: { allowedUsers: ['ou_user'] },
-    ...(agentKind === 'codex' ? { codex: { binaryPath: '/usr/local/bin/codex' } } : {}),
-    ...(agentKind === 'antigravity' ? { antigravity: { binaryPath: '/usr/local/bin/agy' } } : {}),
-    preferences: { messageReply: 'card', showToolCalls: false, cotMessages: 'off' },
-  });
-  const profileConfig = {
-    ...baseProfileConfig,
-    workspaces: { ...baseProfileConfig.workspaces, default: workspace },
-  };
-  const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
-  const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
-  const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
-  const registry = new CallbackRegistryStore(join(tmp.profile, 'callback-registry.json'));
-
-  const handlers: MessageHandlerMap = {};
-  const sent: FakeP2pChannel['sent'] = [];
-  const rawThreadIds = new Map<string, string>();
-  const channel: FakeP2pChannel = {
-    handlers,
-    sent,
-    rawThreadIds,
-    botIdentity: { openId: 'ou_bot', name: 'Bridge' },
-    rawClient: {
-      request: vi.fn(async () => ({ data: { items: [] } })),
-      application: {
-        v6: { application: { get: vi.fn(async () => ({ data: { app: { owner: { owner_id: 'ou_owner' } } } })) } },
-      },
-      im: {
-        v1: {
-          message: {
-            get: vi.fn(async () => ({ data: { items: [] } })),
-            list: vi.fn(async () => ({ data: { items: [] } })),
-          },
-          messageReaction: {
-            create: vi.fn(async () => ({ data: { reaction_id: 'r1' } })),
-            delete: vi.fn(async () => ({})),
-          },
-        },
-      },
-    },
-    on(next) { Object.assign(handlers, next); },
-    async connect() {},
-    async disconnect() {},
-    async getChatMode() { return 'p2p'; },
-    getConnectionStatus() { return { state: 'connected', reconnectAttempts: 0 }; },
-    async fetchRawMessage(messageId) {
-      const threadId = rawThreadIds.get(messageId);
-      return [threadId ? { message_id: messageId, thread_id: threadId } : { message_id: messageId }];
-    },
-    async send(chatId, content, options) {
-      const messageId = `om_sent_${sent.length + 1}`;
-      sent.push({ messageId, chatId, content, options });
-      return { messageId };
-    },
-    async stream() {},
-    async recallMessage() {},
-    async addReaction() { return 'r1'; },
-    async removeReaction() {},
-  };
-  sdkMock.channel = channel;
-
-  const runOptions: Parameters<AgentAdapter['run']>[0][] = [];
-  const agent: AgentAdapter = {
-    id: agentKind,
-    displayName: agentKind,
-    isAvailable: async () => true,
-    run(opts) {
-      runOptions.push(opts);
-      const runIdx = runOptions.length;
-      return {
-        runId: opts.runId,
-        stop: async () => {},
-        waitForExit: async () => true,
-        events: (async function* (): AsyncIterable<AgentEvent> {
-          const evts = await onRun(opts, runIdx, registry);
-          for (const e of evts) yield e;
-        })(),
-      };
-    },
-  };
-
-  const controls = {
-    profile: agentKind,
-    profileConfig,
-    ownerRefreshState: 'unknown' as const,
-    async refreshOwner() {},
-    async restart() {},
-    async exit() {},
-    configPath: join(tmp.profile, 'config.json'),
-    cfg: profileConfig,
     processId: 'proc_p2p_cb',
-  };
-
-  const bridge = await startChannel({
-    cfg: profileConfig,
-    agent,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    controls,
     debounceMs: 20,
-    appPaths: {
-      mediaDir: join(tmp.profile, 'media'),
-      secretsFile: join(tmp.profile, 'secrets.enc'),
-      keystoreSaltFile: join(tmp.profile, '.keystore.salt'),
+    streamMode: 'noop',
+    cleanups,
+    attachChannel: (channel) => {
+      sdkMock.channel = channel;
+    },
+    runEvents: async function* (opts, runIdx, registry) {
+      for (const event of await onRun(opts, runIdx, registry)) {
+        yield event;
+      }
     },
   });
-  cleanups.push(async () => {
-    await bridge.disconnect();
-    await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush(), registry.flush()]);
-    await tmp.cleanup();
-  });
-  return { channel, runOptions };
 }
 
 function p2pRootMessage(messageId: string, content: string): NormalizedMessage {
-  return {
-    messageId,
-    chatId: 'oc_dm',
-    chatType: 'p2p',
-    senderId: 'ou_user',
-    senderName: 'User',
-    content,
-    rawContentType: 'text',
-    resources: [],
-    mentions: [],
-    mentionAll: false,
-    mentionedBot: false,
-    createTime: 1760000001000,
-  };
+  return buildBotMessage({ messageId, content, createTime: 1760000001000 });
 }
 
 function p2pThreadMessage(messageId: string, content: string, threadId: string): NormalizedMessage {
-  return {
-    messageId,
-    chatId: 'oc_dm',
-    chatType: 'p2p',
-    threadId,
-    senderId: 'ou_user',
-    senderName: 'User',
-    content,
-    rawContentType: 'text',
-    resources: [],
-    mentions: [],
-    mentionAll: false,
-    mentionedBot: false,
-    createTime: 1760000001000,
-  };
-}
-
-function terminalActionButtonValues(card: unknown): Array<Record<string, unknown>> {
-  type Button = { behaviors?: Array<{ value?: Record<string, unknown> }> };
-  type Column = { elements?: Button[] };
-  type Element = { tag?: string; columns?: Column[] };
-  const elements = (card as { body?: { elements?: Element[] } } | undefined)?.body?.elements ?? [];
-  return elements.flatMap((element) =>
-    element.tag === 'column_set'
-      ? (element.columns ?? []).flatMap((column) =>
-          (column.elements ?? []).flatMap((button) =>
-            button.behaviors?.flatMap((behavior) => (behavior.value ? [behavior.value] : [])) ?? [],
-          ),
-        )
-      : [],
-  );
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error('timed out waiting for async work');
+  return buildBotMessage({ messageId, content, threadId, createTime: 1760000001000 });
 }
