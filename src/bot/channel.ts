@@ -1047,7 +1047,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     runId: execution.runId,
     anchorMessageId: lastMsg.messageId,
     scopeContext,
-    attachments,
+    policyAttachments,
     prompt,
     cwd,
     accessDecision,

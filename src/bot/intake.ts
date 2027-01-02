@@ -22,7 +22,7 @@ import { PendingQueue, type QueuedMessage } from './pending-queue';
 import type { ProcessPool } from './process-pool';
 import { replySendOpts } from './reply-send-opts';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
-import { shouldAttemptSteer, tryRouteSteer } from './steer-router';
+import { enqueueScopeChain, shouldAttemptSteer, tryRouteSteer } from './steer-router';
 import { lookupMessageThreadId } from './thread-id';
 
 export const DEBOUNCE_MS = 600;
@@ -77,6 +77,28 @@ export interface FlushBatchInput {
   mode: ChatMode;
 }
 
+/** 若消息已带 `threadId` 但缓存模式仍非 `topic`，则强制切换并失效过期缓存。 */
+function applyThreadModeOverride(input: {
+  chatModeCache: ChatModeCache;
+  chatId: string;
+  resolvedMode: ChatMode;
+  threadId: string | undefined;
+  logThreadModeOverride: LogThreadModeOverride;
+}): ChatMode {
+  if (!input.threadId) return input.resolvedMode;
+  if (
+    input.resolvedMode !== 'topic' &&
+    input.chatModeCache.invalidateIfStale(input.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
+  ) {
+    input.logThreadModeOverride({
+      chatId: input.chatId,
+      resolvedMode: input.resolvedMode,
+      threadId: input.threadId,
+    });
+  }
+  return 'topic';
+}
+
 /** 创建带防抖合批与群话题模式覆盖逻辑的 `PendingQueue`（新开群话题不阻塞其他根消息）。 */
 export function createDebouncedPendingQueue(input: {
   channel: LarkChannel;
@@ -108,18 +130,13 @@ export function createDebouncedPendingQueue(input: {
       try {
         const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
         // 转换后的话题群可能仍被缓存为 group，消息自带 threadId 时以 threadId 为准。
-        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (
-          firstMsg.threadId &&
-          resolvedMode !== 'topic' &&
-          chatModeCache.invalidateIfStale(firstMsg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
-        ) {
-          logThreadModeOverride({
-            chatId: firstMsg.chatId,
-            resolvedMode,
-            threadId: firstMsg.threadId,
-          });
-        }
+        const mode = applyThreadModeOverride({
+          chatModeCache,
+          chatId: firstMsg.chatId,
+          resolvedMode,
+          threadId: firstMsg.threadId,
+          logThreadModeOverride,
+        });
         const lastMsg = batch[batch.length - 1];
         const openingNewGroupTopic = Boolean(
           lastMsg &&
@@ -206,18 +223,13 @@ export async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
   const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
-  const chatMode = threadId ? 'topic' : resolvedMode;
-  if (
-    threadId &&
-    resolvedMode !== 'topic' &&
-    chatModeCache.invalidateIfStale(msg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
-  ) {
-    logThreadModeOverride({
-      chatId: msg.chatId,
-      resolvedMode,
-      threadId,
-    });
-  }
+  const chatMode = applyThreadModeOverride({
+    chatModeCache,
+    chatId: msg.chatId,
+    resolvedMode,
+    threadId,
+    logThreadModeOverride,
+  });
   const scope = chatMode === 'topic' && threadId ? `${msg.chatId}:${threadId}` : msg.chatId;
   log.info('intake', 'enter', {
     scope,
@@ -380,68 +392,59 @@ export async function handleReactionIntake(input: {
   pending: PendingQueue;
 }): Promise<void> {
   const { evt, reactionIntakes, channel, appId, controls, chatModeCache, pending } = input;
-  const previous = reactionIntakes.get(evt.messageId) ?? Promise.resolve();
-  const task = previous
-    .then(() =>
-      withTrace({ msgId: evt.messageId }, async () => {
-        const result = await channel.rawClient.im.v1.message.get({
-          path: { message_id: evt.messageId },
-        });
-        const target = result.data?.items?.[0];
-        const chatId = target?.chat_id;
-        const senderId = target?.sender?.id;
-        if (
-          !chatId ||
-          !senderId ||
-          (senderId !== channel.botIdentity?.openId && senderId !== appId)
-        ) {
-          log.info('reaction', 'skip-target', { messageId: evt.messageId, senderId });
-          return;
-        }
-        const mode = await chatModeCache.resolve(channel, chatId);
-        const access =
-          mode === 'p2p'
-            ? canUseDm(controls.profileConfig, controls, evt.operator.openId)
-            : canUseGroup(controls.profileConfig, controls, chatId, evt.operator.openId);
-        if (!access.ok) {
-          log.info('reaction', 'denied', { messageId: evt.messageId, reason: access.reason });
-          return;
-        }
-        const threadId = target.thread_id;
-        const scope = threadId ? `${chatId}:${threadId}` : chatId;
-        pending.push(scope, {
+  await enqueueScopeChain(reactionIntakes, evt.messageId, () =>
+    withTrace({ msgId: evt.messageId }, async () => {
+      const result = await channel.rawClient.im.v1.message.get({
+        path: { message_id: evt.messageId },
+      });
+      const target = result.data?.items?.[0];
+      const chatId = target?.chat_id;
+      const senderId = target?.sender?.id;
+      if (
+        !chatId ||
+        !senderId ||
+        (senderId !== channel.botIdentity?.openId && senderId !== appId)
+      ) {
+        log.info('reaction', 'skip-target', { messageId: evt.messageId, senderId });
+        return;
+      }
+      const mode = await chatModeCache.resolve(channel, chatId);
+      const access =
+        mode === 'p2p'
+          ? canUseDm(controls.profileConfig, controls, evt.operator.openId)
+          : canUseGroup(controls.profileConfig, controls, chatId, evt.operator.openId);
+      if (!access.ok) {
+        log.info('reaction', 'denied', { messageId: evt.messageId, reason: access.reason });
+        return;
+      }
+      const threadId = target.thread_id;
+      const scope = threadId ? `${chatId}:${threadId}` : chatId;
+      pending.push(scope, {
+        messageId: evt.messageId,
+        chatId,
+        chatType: mode === 'p2p' ? 'p2p' : 'group',
+        threadId,
+        senderId: evt.operator.openId,
+        content: `[reaction] ${JSON.stringify({
+          action: evt.action,
+          emojiType: evt.emojiType,
+          operatorOpenId: evt.operator.openId,
           messageId: evt.messageId,
-          chatId,
-          chatType: mode === 'p2p' ? 'p2p' : 'group',
-          threadId,
-          senderId: evt.operator.openId,
-          content: `[reaction] ${JSON.stringify({
-            action: evt.action,
-            emojiType: evt.emojiType,
-            operatorOpenId: evt.operator.openId,
-            messageId: evt.messageId,
-          })}`,
-          rawContentType: 'reaction',
-          resources: [],
-          mentions: [],
-          mentionAll: false,
-          mentionedBot: false,
-          createTime: evt.actionTime ?? Date.now(),
-        });
-        log.info('reaction', 'enqueued', { scope, action: evt.action, emojiType: evt.emojiType });
-        if (evt.action === 'added') {
-          // DONE 是飞书的勾选类表情；这里仅表示输入已接受。
-          void channel.addReaction(evt.messageId, 'DONE').catch((err) =>
-            log.warn('reaction', 'ack-failed', { messageId: evt.messageId, err: String(err) }),
-          );
-        }
-      }),
-    )
-    .catch((err) => log.fail('reaction', err));
-  reactionIntakes.set(evt.messageId, task);
-  try {
-    await task;
-  } finally {
-    if (reactionIntakes.get(evt.messageId) === task) reactionIntakes.delete(evt.messageId);
-  }
+        })}`,
+        rawContentType: 'reaction',
+        resources: [],
+        mentions: [],
+        mentionAll: false,
+        mentionedBot: false,
+        createTime: evt.actionTime ?? Date.now(),
+      });
+      log.info('reaction', 'enqueued', { scope, action: evt.action, emojiType: evt.emojiType });
+      if (evt.action === 'added') {
+        // DONE 是飞书的勾选类表情；这里仅表示输入已接受。
+        void channel.addReaction(evt.messageId, 'DONE').catch((err) =>
+          log.warn('reaction', 'ack-failed', { messageId: evt.messageId, err: String(err) }),
+        );
+      }
+    }).catch((err) => log.fail('reaction', err)),
+  );
 }

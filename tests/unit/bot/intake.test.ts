@@ -5,10 +5,11 @@ import type { Controls } from '../../../src/commands';
 import type { ChatModeCache } from '../../../src/bot/chat-mode-cache';
 import {
   createDebouncedPendingQueue,
-  DEBOUNCE_MS,
+  handleReactionIntake,
   isForwardFetchFailed,
   type FlushBatchInput,
 } from '../../../src/bot/intake';
+import type { PendingQueue } from '../../../src/bot/pending-queue';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -33,7 +34,6 @@ function makeMsg(overrides: Partial<NormalizedMessage> = {}): NormalizedMessage 
 
 describe('intake', () => {
   it('detects only merge_forward fetch_failed sentinels', () => {
-    expect(DEBOUNCE_MS).toBe(600);
     expect(
       isForwardFetchFailed(
         makeMsg({
@@ -87,7 +87,7 @@ describe('intake', () => {
     pending.push('oc_group:omt_1', makeMsg({ threadId: 'omt_1' }));
     await vi.advanceTimersByTimeAsync(49);
     expect(flushed).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(5);
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(flushed).toHaveLength(1);
     expect(flushed[0]?.mode).toBe('topic');
@@ -98,5 +98,91 @@ describe('intake', () => {
       resolvedMode: 'group',
       threadId: 'omt_1',
     });
+  });
+
+  it('enqueues allowed bot-target reactions and acks DONE only on added events', async () => {
+    const push = vi.fn();
+    const addReaction = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      botIdentity: { openId: 'ou_bot' },
+      addReaction,
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              get: vi.fn().mockResolvedValue({
+                data: {
+                  items: [{ chat_id: 'oc_dm', sender: { id: 'ou_bot' } }],
+                },
+              }),
+            },
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+    const controls = {
+      profileConfig: {
+        access: { dmMode: 'allowlist', allowedUsers: ['ou_user'], admins: [], allowedChats: [] },
+      },
+    } as unknown as Controls;
+    const chatModeCache = { resolve: vi.fn().mockResolvedValue('p2p') } as unknown as ChatModeCache;
+    const reactionIntakes = new Map<string, Promise<void>>();
+
+    await handleReactionIntake({
+      evt: {
+        messageId: 'om_bot_msg',
+        action: 'added',
+        emojiType: 'THUMBSUP',
+        operator: { openId: 'ou_user' },
+        actionTime: 123,
+      },
+      reactionIntakes,
+      channel,
+      appId: 'cli_app',
+      controls,
+      chatModeCache,
+      pending: { push } as unknown as PendingQueue,
+    });
+    expect(push).toHaveBeenCalledWith(
+      'oc_dm',
+      expect.objectContaining({ rawContentType: 'reaction', messageId: 'om_bot_msg' }),
+    );
+    expect(addReaction).toHaveBeenCalledWith('om_bot_msg', 'DONE');
+
+    addReaction.mockClear();
+    await handleReactionIntake({
+      evt: {
+        messageId: 'om_bot_msg',
+        action: 'removed',
+        emojiType: 'THUMBSUP',
+        operator: { openId: 'ou_user' },
+        actionTime: 124,
+      },
+      reactionIntakes,
+      channel,
+      appId: 'cli_app',
+      controls,
+      chatModeCache,
+      pending: { push } as unknown as PendingQueue,
+    });
+    expect(addReaction).not.toHaveBeenCalled();
+
+    push.mockClear();
+    await handleReactionIntake({
+      evt: {
+        messageId: 'om_bot_msg',
+        action: 'added',
+        emojiType: 'THUMBSUP',
+        operator: { openId: 'ou_stranger' },
+        actionTime: 125,
+      },
+      reactionIntakes,
+      channel,
+      appId: 'cli_app',
+      controls,
+      chatModeCache,
+      pending: { push } as unknown as PendingQueue,
+    });
+    expect(push).not.toHaveBeenCalled();
   });
 });

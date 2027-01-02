@@ -40,13 +40,32 @@ export interface SteerEligibilityInput {
   scope: string;
 }
 
+function isSteerEligible(
+  controls: Pick<Controls, 'cfg'>,
+  matchedOpening: boolean,
+  msg: NormalizedMessage,
+  botIdentity: SlashBotIdentity | undefined,
+): boolean {
+  return (
+    getBusyMessageMode(controls.cfg) === 'steer' &&
+    !matchedOpening &&
+    !isSlashPrefixedMessage(msg, botIdentity)
+  );
+}
+
+function canSteerRun(
+  run: ReturnType<Pick<ActiveRuns, 'get'>['get']>,
+): run is NonNullable<ReturnType<Pick<ActiveRuns, 'get'>['get']>> & {
+  run: { steer: NonNullable<NonNullable<ReturnType<Pick<ActiveRuns, 'get'>['get']>>['run']['steer']> };
+} {
+  return Boolean(run && !run.interrupted && run.run.steer);
+}
+
 /** 判定当前消息是否满足发起实时插话（steer）的前置条件。 */
 export function shouldAttemptSteer(input: SteerEligibilityInput): boolean {
   return (
-    getBusyMessageMode(input.controls.cfg) === 'steer' &&
-    !input.matchedOpening &&
-    !isSlashPrefixedMessage(input.emsg, input.botIdentity) &&
-    Boolean(input.activeRuns.get(input.scope)?.run.steer)
+    isSteerEligible(input.controls, input.matchedOpening, input.emsg, input.botIdentity) &&
+    canSteerRun(input.activeRuns.get(input.scope))
   );
 }
 
@@ -85,13 +104,10 @@ export async function tryRouteSteer(input: TryRouteSteerInput): Promise<void> {
 
   await enqueueScopeChain(steerWrites, scope, async () => {
     const current =
-      getBusyMessageMode(controls.cfg) === 'steer' &&
-      !matchedOpening &&
-      !isSlashPrefixedMessage(emsg, channel.botIdentity) &&
-      !pending.has(scope)
+      isSteerEligible(controls, matchedOpening, emsg, channel.botIdentity) && !pending.has(scope)
         ? activeRuns.get(scope)
         : undefined;
-    if (current && !current.interrupted && current.run.steer) {
+    if (canSteerRun(current)) {
       try {
         const steerResourceItems = emsg.resources.map((r) => ({
           messageId: emsg.messageId,
@@ -134,10 +150,8 @@ export async function tryRouteSteer(input: TryRouteSteerInput): Promise<void> {
             : [];
         const latest = activeRuns.get(scope);
         const accepted =
-          latest &&
           latest === current &&
-          !latest.interrupted &&
-          latest.run.steer &&
+          canSteerRun(latest) &&
           !pending.has(scope) &&
           getBusyMessageMode(controls.cfg) === 'steer'
             ? await latest.run.steer(

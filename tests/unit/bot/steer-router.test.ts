@@ -106,9 +106,12 @@ describe('steer-router', () => {
 
     expect(steer).toHaveBeenCalledTimes(1);
     expect(steer.mock.calls[0]?.[0]).toContain('实时插话');
+    expect(steer.mock.calls[0]?.[0]).toContain('改用方案 B');
     expect(steer.mock.calls[0]?.[1]).toEqual({ images: ['/tmp/a.png'] });
+    expect(addReaction).toHaveBeenCalledWith('om_steer', expect.any(String));
     expect(push).not.toHaveBeenCalled();
 
+    addReaction.mockClear();
     steer.mockResolvedValueOnce(false);
     await tryRouteSteer({
       channel,
@@ -124,6 +127,42 @@ describe('steer-router', () => {
       debounceMs: 600,
     });
 
+    expect(addReaction).not.toHaveBeenCalled();
     expect(push).toHaveBeenCalledWith('oc_chat', expect.objectContaining({ messageId: 'om_fallback' }));
+
+    steer.mockRejectedValueOnce(new Error('steer transport failed'));
+    await tryRouteSteer({
+      channel,
+      controls: makeControls('steer', 'claude'),
+      activeRuns,
+      pending,
+      media,
+      steerWrites,
+      scope: 'oc_chat',
+      chatMode: 'p2p',
+      emsg: makeMsg({ messageId: 'om_throw' }),
+      matchedOpening: false,
+      debounceMs: 600,
+    });
+
+    expect(steer.mock.calls[2]?.[1]).toBeUndefined();
+    expect(push).toHaveBeenCalledWith('oc_chat', expect.objectContaining({ messageId: 'om_throw' }));
+
+    steer.mockClear();
+    await tryRouteSteer({
+      channel,
+      controls: makeControls('steer', 'claude'),
+      activeRuns,
+      pending: { has: () => true, push } as unknown as PendingQueue,
+      media,
+      steerWrites,
+      scope: 'oc_chat',
+      chatMode: 'p2p',
+      emsg: makeMsg({ messageId: 'om_queued_guard' }),
+      matchedOpening: false,
+      debounceMs: 600,
+    });
+    expect(steer).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledWith('oc_chat', expect.objectContaining({ messageId: 'om_queued_guard' }));
   });
 });

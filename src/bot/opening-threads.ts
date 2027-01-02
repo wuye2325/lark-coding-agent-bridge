@@ -3,8 +3,7 @@ import type { AgentEvent } from '../agent/types';
 import type { CallbackRegistryStore } from '../card/callback-registry';
 import type { Controls } from '../commands';
 import { log } from '../core/logger';
-import type { LocalAttachment } from '../media/cache';
-import { toPolicyAttachment } from '../media/attachment';
+import type { AgentAttachment } from '../policy/run-policy';
 import type { AccessDecision } from '../policy/access';
 import { evaluateRunPolicy, type RunPolicyAllow, type ScopeContext } from '../policy/run-policy';
 import type { AgentCapability } from '../agent/capability';
@@ -124,7 +123,7 @@ export interface OpenedTopicBinderInput {
   runId: string;
   anchorMessageId: string;
   scopeContext: ScopeContext;
-  attachments: readonly LocalAttachment[];
+  policyAttachments: AgentAttachment[];
   prompt: string;
   cwd: string;
   accessDecision: AccessDecision;
@@ -148,7 +147,6 @@ export interface OpenedTopicBinder {
 export function createOpenedTopicBinder(input: OpenedTopicBinderInput): OpenedTopicBinder {
   let observedSystemEvent: Extract<AgentEvent, { type: 'system' }> | undefined;
   let boundTopic: { threadId: string; scope: string; policy: RunPolicyAllow } | undefined;
-  const policyAttachments = input.attachments.map(toPolicyAttachment);
 
   const tryBind = async (
     replyMessageId?: string,
@@ -179,7 +177,7 @@ export function createOpenedTopicBinder(input: OpenedTopicBinderInput): OpenedTo
     const topicScope = `${input.chatId}:${resolvedThreadId}`;
     const topicPolicy = evaluateRunPolicy({
       scope: { ...input.scopeContext, threadId: resolvedThreadId },
-      attachments: policyAttachments,
+      attachments: input.policyAttachments,
       prompt: input.prompt,
       requestedCwd: input.cwd,
       cwdRealpath: input.cwd,
