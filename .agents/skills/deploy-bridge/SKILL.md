@@ -7,6 +7,8 @@ description: 本工作区的上线流程——先确认飞书侧没有未结束�
 
 以下命令在仓库根目录执行。重启会强制结束正在运行的 run，所以先过第二步。机器相关事实全部放在 `.deploy-bridge.local.json`（Git 忽略），脚本读不到时才用默认值。
 
+> **正式发版前置**：若本次部署包含代码迭代，先在开发机更新 `CHANGELOG.md` 的 `## [X.Y.Z]` 章节并提交，再执行 `bash scripts/release.sh <patch|minor|major|X.Y.Z> --push` 完成全量门禁、升版构建、实装 SDK 验活、annotated tag 与 GitHub Release，最后按目标节点串行执行以下上线流程。
+
 ## 一、生成本机配置
 
 ```bash

@@ -8,8 +8,9 @@
 
 ## 部署与发布脚本
 
+- 正式发版：先读 [`scripts/release.sh`](scripts/release.sh)，从干净且不落后远端的 `develop` 执行（`bash scripts/release.sh <patch|minor|major|X.Y.Z> [--push] [--dry-run]`），按「`pnpm ci:local` → 升版并构建 → `scripts/verify-release.sh` 实装验活 → 校验 `CHANGELOG.md` 含目标版本 → 升版 commit 与 annotated tag → 推送与 GitHub Release」门禁收口。
 - 本机部署：先读 [`scripts/deploy-local.sh`](scripts/deploy-local.sh)，从干净的 `develop` 工作区执行；该入口会更新全局 CLI 并调用本机机器人重启脚本。
-- 发布打包：先读 [`scripts/pack-release.sh`](scripts/pack-release.sh)，用于打包已构建的产物与补丁 SDK。
+- 发布打包：先读 [`scripts/pack-release.sh`](scripts/pack-release.sh)，用于打包已构建的产物与补丁 SDK（含 `CHANGELOG.md`）。
 - 安装产物验证：先读 [`scripts/verify-release.sh`](scripts/verify-release.sh)，在临时目录安装产物并验证 SDK 回调与 CLI 启动。
 - 备份／回滚：上述脚本不提供运行配置、会话或凭据备份，也不自动回滚；执行前需另行核对备份范围与恢复方案。
 
