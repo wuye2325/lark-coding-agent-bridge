@@ -1362,6 +1362,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     resolvedSlash = gated.resolved;
   }
 
+  const openingNewGroupTopic = isOpeningNewGroupTopic(batch, sendOpts, threadId);
+  const cotMessages = getCotMessages(controls.cfg);
+  const cotEnabled = cotMessages !== 'off' && !openingNewGroupTopic;
+  if (cotMessages !== 'off' && openingNewGroupTopic) {
+    log.info('cot', 'skip-opening-group-topic', { scope, messageId: lastMsg.messageId });
+  }
+  // 在拉附件、查引用与预检前先挂「敲键盘」表情作为秒级确认，
+  // 流式卡亮出或本轮结束后立即撤除；CoT 开启时由 CoT 气泡承担。
+  const workingReaction = createWorkingReactionTracker({
+    channel,
+    messageId: lastMsg.messageId,
+    enabled: !(emptyResumeRetryAttempted || cotEnabled || lastMsg.rawContentType === 'reaction'),
+    interruptedRuns,
+  });
+
+  try {
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
@@ -1450,7 +1466,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // Group replies thread under the triggering message — see replySendOpts.
   // Follow-ups in a topic opened this way get their own scope and pull the
   // thread as context, same as any topic-group conversation.
-  const openingNewGroupTopic = isOpeningNewGroupTopic(batch, sendOpts, threadId);
   const runScope = openingNewGroupTopic ? `${chatId}:opening:${lastMsg.messageId}` : scope;
   const openingEntry: OpeningGroupThread | undefined = openingNewGroupTopic
     ? {
@@ -1488,11 +1503,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const modelPref = controls.profileConfig.preferences.model;
   const modelSelection = normalizeModelSelection(agentKind, modelPref, availableModels);
   const requestedModel = resolveModelArg(agentKind, modelPref, availableModels);
-  const cotMessages = getCotMessages(controls.cfg);
-  const cotEnabled = cotMessages !== 'off' && !openingNewGroupTopic;
-  if (cotMessages !== 'off' && openingNewGroupTopic) {
-    log.info('cot', 'skip-opening-group-topic', { scope, messageId: lastMsg.messageId });
-  }
   const prevModel = openingNewGroupTopic ? undefined : lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   if (!openingNewGroupTopic) {
@@ -1864,16 +1874,20 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(getShowToolCalls(controls.cfg) ? { firstToolError: firstToolErrorFromState(state) } : {}),
   });
 
-  const retryEmptyResumedRun = async (state: RunState): Promise<boolean> => {
-    if (
-      emptyResumeRetryAttempted ||
-      capability.agentId !== 'claude' ||
-      !flow.resumeFrom ||
-      state.terminal !== 'done' ||
-      state.finalText?.trim() ||
-      state.blocks.length > 0 ||
-      state.reasoning.content.trim()
-    ) {
+  const canRetryEmptyResumedRun = (state: RunState): boolean => !(
+    emptyResumeRetryAttempted ||
+    capability.agentId !== 'claude' ||
+    !flow.resumeFrom ||
+    state.terminal !== 'done' ||
+    state.finalText?.trim() ||
+    state.blocks.length > 0 ||
+    state.reasoning.content.trim()
+  );
+  const retryEmptyResumedRun = async (
+    state: RunState,
+    beforeRetry?: () => Promise<void>,
+  ): Promise<boolean> => {
+    if (!canRetryEmptyResumedRun(state)) {
       return false;
     }
     log.warn('run', 'empty-resume-retry', { scope });
@@ -1888,22 +1902,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
       return false;
     }
+    await beforeRetry?.();
     await runAgentBatch({ ...deps, emptyResumeRetryAttempted: true });
     return true;
   };
-
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  // 表情事件已在入队时回执，撤回也不能因运行启动而追加 Typing。
-  const reactionPromise =
-    emptyResumeRetryAttempted ||
-    cotEnabled ||
-    replyMode === 'card' ||
-    lastMsg.rawContentType === 'reaction'
-      ? undefined
-      : addWorkingReaction(channel, lastMsg.messageId);
 
   if (interruptedRuns && bootId) {
     const nowMs = Date.now();
@@ -1920,13 +1922,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       updatedAt: nowMs,
       status: 'running',
     });
-  }
-  if (reactionPromise && interruptedRuns) {
-    void reactionPromise.then((reactionId) => {
-      if (reactionId) {
-        interruptedRuns.updateRun(execution.runId, { typingReactionId: reactionId });
-      }
-    });
+    workingReaction.attachRun(execution.runId);
   }
 
   try {
@@ -1989,6 +1985,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
 
     if (replyMode === 'card') {
+      const eagerCardStream = agentKind !== 'codex';
       let latestState: RunState = initialState;
       let producerStarted = false;
       let progressStreamFailed = false;
@@ -2004,10 +2001,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         ctrl: { update(next: object | ((current: object) => object)): Promise<void> },
         state: RunState,
       ): Promise<void> => {
-        const projected = filterForPrefs(state);
+        const baseProjected = filterForPrefs(state);
+        const projected = eagerCardStream ? withMissingFinalTextBlock(baseProjected) : baseProjected;
         const options = renderOptionsForState(state);
         let card: object;
-        if (controls.profileConfig.agentKind !== 'codex' && state.terminal !== 'running') {
+        if (eagerCardStream && state.terminal !== 'running') {
           const rendered = renderCardWithOverflow(projected, options);
           card = rendered.card;
           terminalCardOverflowChunks = rendered.overflowChunks;
@@ -2035,6 +2033,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producer: async (ctrl) => {
                 producerStarted = true;
                 if (progress.abandoned()) return;
+                workingReaction.clear();
                 cardCtrl = ctrl;
                 if (ctrl.messageId) {
                   interruptedRuns?.updateRun(execution.runId, { cardMessageId: ctrl.messageId });
@@ -2078,6 +2077,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         silentWaitTimer.unref?.();
       };
       scheduleSilentWait(silentInitialMs);
+      if (eagerCardStream) progress.ensureOpen();
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -2085,16 +2085,17 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         idleTimeoutMs,
         recordSession,
         async (state) => {
+          const projected = filterForPrefs(state);
           if (
-            state.terminal !== 'running' ||
-            state.blocks.length > 0 ||
-            state.reasoning.content.trim().length > 0
+            projected.terminal !== 'running' ||
+            projected.blocks.length > 0 ||
+            projected.reasoning.content.trim().length > 0
           ) {
             stopSilentWait();
           }
           await loadTerminalMetadata(state);
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state), 'card')) progress.ensureOpen();
+          if (shouldOpenProgressStream(projected, 'card')) progress.ensureOpen();
           if (cardCtrl) {
             await pushProgressCard(cardCtrl, state);
           }
@@ -2113,12 +2114,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               retriedEmptyResume = true;
               return;
             }
-            if (controls.profileConfig.agentKind === 'codex') return;
+            if (!eagerCardStream) return;
             const sentMsgId = await sendFinalReply({
               channel,
               chatId,
               scope,
-              state: filterForPrefs(state),
+              state: withMissingFinalTextBlock(filterForPrefs(state)),
               replyMode,
               sendOpts,
               cardRenderOptions: renderOptionsForState(state),
@@ -2127,7 +2128,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           },
         });
       } catch (err) {
-        if (controls.profileConfig.agentKind !== 'codex') throw err;
+        if (eagerCardStream) throw err;
         progressStreamFailed = true;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       } finally {
@@ -2143,12 +2144,25 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         cardStreamPatchFailed = true;
         log.warn('stream', 'card-stream-failed', { scope });
       }
+      if (
+        eagerCardStream &&
+        canRetryEmptyResumedRun(latestState) &&
+        (await retryEmptyResumedRun(latestState, async () => {
+          if (progress.opened() && !progress.abandoned() && !progressStreamFailed) {
+            await recallStreamedMessage(channel, streamResult, scope);
+          }
+        }))
+      ) {
+        return;
+      }
       if (openingNewGroupTopic && progress.opened() && !progress.abandoned() && !progressStreamFailed) {
         await tryBindOpenedTopic(extractStreamMessageId(streamResult));
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope, {
+        onlyIfAbandoned: eagerCardStream,
+      });
       if (
-        controls.profileConfig.agentKind === 'codex' &&
+        !eagerCardStream &&
         (progressStreamFailed || !progress.opened() || progress.abandoned() || latestState.finalText?.trim())
       ) {
         const sentMsgId = await sendFinalReply({
@@ -2161,19 +2175,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           cardRenderOptions: renderOptionsForState(latestState),
         });
         await tryBindOpenedTopic(sentMsgId);
-      } else if (controls.profileConfig.agentKind !== 'codex' && cardStreamPatchFailed) {
+      } else if (eagerCardStream && cardStreamPatchFailed) {
         const sentMsgId = await sendFinalReply({
           channel,
           chatId,
           scope,
-          state: filterForPrefs(latestState),
+          state: withMissingFinalTextBlock(filterForPrefs(latestState)),
           replyMode,
           sendOpts,
           cardRenderOptions: renderOptionsForState(latestState),
         });
         await tryBindOpenedTopic(sentMsgId);
       } else if (
-        controls.profileConfig.agentKind !== 'codex' &&
+        eagerCardStream &&
         progress.opened() &&
         !progress.abandoned() &&
         !progressStreamFailed
@@ -2216,6 +2230,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
             markdown: async (ctrl) => {
               producerStarted = true;
               if (progress.abandoned()) return;
+              workingReaction.clear();
               markdownCtrl = ctrl;
               await pushProgressMarkdown(ctrl, latestState);
               await renderDone;
@@ -2340,10 +2355,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         err: err instanceof Error ? err.message : String(err),
       });
     });
-    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
   } finally {
     releaseOpeningEntry();
+  }
+  } finally {
+    workingReaction.clear();
   }
 }
 
@@ -2474,6 +2491,7 @@ async function recallIfEmptyStreamedReply(
   progress: LazyProgressStream,
   finalState: RunState,
   scope: string,
+  options: { onlyIfAbandoned?: boolean } = {},
 ): Promise<void> {
   if (!progress.opened()) return;
   // An abandoned stream renders nothing, so whatever message it eventually
@@ -2486,6 +2504,7 @@ async function recallIfEmptyStreamedReply(
     );
     return;
   }
+  if (options.onlyIfAbandoned) return;
   if (renderText(finalState).trim() !== '') return;
   const result = await progress.settled.catch(() => undefined);
   await recallStreamedMessage(channel, result, scope);
@@ -2827,7 +2846,7 @@ async function awaitRenderAwareStream(input: {
   fallback: (state: RunState) => Promise<void>;
 }): Promise<void> {
   const streamResult = input.progress.settled.then(
-    () => ({ kind: 'stream' as const, ok: true as const }),
+    (value) => ({ kind: 'stream' as const, ok: true as const, value }),
     (err) => ({ kind: 'stream' as const, ok: false as const, err }),
   );
   const renderResult = input.renderDone.then(
@@ -2849,6 +2868,9 @@ async function awaitRenderAwareStream(input: {
   if (first.kind === 'stream') {
     const rendered = await renderResult;
     if (!rendered.ok) throw rendered.err;
+    if (!input.producerStarted() && !isStreamResultFailed(first.value)) {
+      await runFallbackReply(input.mode, rendered.state, input.fallback);
+    }
     return;
   }
 
@@ -2898,7 +2920,44 @@ async function awaitRenderAwareStream(input: {
     log.fail('stream', terminal.err, { mode: input.mode, step: 'stream' });
     input.progress.abandon();
     await runFallbackReply(input.mode, first.state, input.fallback);
+    return;
   }
+
+  if (!input.producerStarted() && !isStreamResultFailed(terminal.value)) {
+    await runFallbackReply(input.mode, first.state, input.fallback);
+  }
+}
+
+function createWorkingReactionTracker(input: {
+  channel: LarkChannel;
+  messageId: string;
+  enabled: boolean;
+  interruptedRuns?: InterruptedRunStore;
+}): { attachRun(runId: string): void; clear(): void } {
+  const reactionPromise = input.enabled
+    ? addWorkingReaction(input.channel, input.messageId)
+    : undefined;
+  let cleared = false;
+  let activeRunId: string | undefined;
+  return {
+    attachRun(runId: string): void {
+      activeRunId = runId;
+      if (!reactionPromise || !input.interruptedRuns || cleared) return;
+      void reactionPromise.then((reactionId) => {
+        if (reactionId && !cleared) {
+          input.interruptedRuns?.updateRun(runId, { typingReactionId: reactionId });
+        }
+      });
+    },
+    clear(): void {
+      if (cleared) return;
+      cleared = true;
+      if (activeRunId) {
+        input.interruptedRuns?.updateRun(activeRunId, { typingReactionId: undefined });
+      }
+      scheduleWorkingReactionCleanup(input.channel, input.messageId, reactionPromise);
+    },
+  };
 }
 
 async function runFallbackReply(

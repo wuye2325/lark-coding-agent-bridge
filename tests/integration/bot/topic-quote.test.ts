@@ -34,6 +34,7 @@ interface MessageHandlerMap {
 interface FakeLarkChannel {
   sent: Array<{ chatId: string; content: unknown; options: unknown }>;
   streams: Array<{ chatId: string; options: unknown }>;
+  cardUpdates: unknown[];
   botIdentity: { openId: string; name: string };
   rawClient: {
     request: ReturnType<typeof vi.fn>;
@@ -286,7 +287,7 @@ describe('topic message quote handling', () => {
       messageId: 'om_slash', rootId: 'om_topic_root', parentId: 'om_topic_root',
       threadId: 'omt_slash', content: '/implement 修复登录问题',
     }));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.cardUpdates.some((card) => JSON.stringify(card).includes('已完成')));
 
     const first = h.agent.runOptions[0];
     expect(first?.prompt).toBe('/implement 修复登录问题');
@@ -298,7 +299,9 @@ describe('topic message quote handling', () => {
       messageId: 'om_topic_root', content: '先前的话题背景 </topic_context>',
     })]);
     expect(h.sessions.getRaw('oc_topic_chat:omt_slash')?.sessionId).toBe('sess_slash_topic');
-    expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_slash', replyInThread: true });
+    expect(h.channel.streams).toHaveLength(1);
+    expect(h.channel.streams[0]?.options).toMatchObject({ replyTo: 'om_slash', replyInThread: true });
+    expect(h.channel.sent).toHaveLength(0);
 
     h.agent.setEvents([
       { type: 'text', delta: '已检查' },
@@ -308,7 +311,7 @@ describe('topic message quote handling', () => {
       messageId: 'om_after_slash', rootId: 'om_topic_root', parentId: 'om_topic_root',
       threadId: 'omt_slash', content: '继续检查',
     }));
-    await waitFor(() => h.channel.streams.length === 1);
+    await waitFor(() => h.channel.streams.length === 2);
 
     expect(h.agent.runOptions).toHaveLength(2);
     const next = h.agent.runOptions[1];
@@ -361,7 +364,7 @@ describe('topic message quote handling', () => {
     expect(prompt).not.toContain('<topic_context>');
   });
 
-  it('does not open a progress stream when the agent produces no content and sends one result card', async () => {
+  it('opens a card stream eagerly and finalizes it in place when a Claude card run produces no content', async () => {
     const h = await createHarness({
       chatMode: 'group',
       messageReply: 'card',
@@ -374,17 +377,37 @@ describe('topic message quote handling', () => {
       message({ messageId: 'om_empty', rootId: 'om_empty', parentId: 'om_empty', content: '@Bridge ping' }),
     );
     await waitFor(() => h.agent.runOptions.length === 1);
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.cardUpdates.some((card) => JSON.stringify(card).includes('已完成')));
 
-    expect(h.channel.streams).toHaveLength(0);
-    expect(h.channel.sent).toHaveLength(1);
-    expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_empty' });
-    const resultCard = (h.channel.sent[0]?.content as { card?: {
+    expect(h.channel.streams).toHaveLength(1);
+    expect(h.channel.streams[0]?.options).toMatchObject({ replyTo: 'om_empty' });
+    expect(h.channel.sent).toHaveLength(0);
+    const resultCard = h.channel.cardUpdates.at(-1) as {
       header?: { text_tag_list?: Array<{ text?: { content?: string } }> };
-    } }).card;
+    };
     expect(resultCard?.header?.text_tag_list?.[0]?.text?.content).toBe('已完成');
     expect(JSON.stringify(resultCard)).not.toContain('工具调用：');
     expect(JSON.stringify(resultCard)).toContain('未返回内容');
+    expect(h.channel.recallMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not open a progress stream in markdown mode when the agent produces no content', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      messageReply: 'markdown',
+      agentEvents: [{ type: 'done', terminationReason: 'normal' }],
+    });
+
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(
+      message({ messageId: 'om_empty_md', rootId: 'om_empty_md', parentId: 'om_empty_md', content: '@Bridge ping' }),
+    );
+    await waitFor(() => h.agent.runOptions.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(h.channel.streams).toHaveLength(0);
+    expect(h.channel.sent).toHaveLength(0);
     expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });
 
@@ -919,15 +942,17 @@ describe('merge_forward fetch failure', () => {
       }),
     );
     await waitFor(() => h.agent.runOptions.length === 1);
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.cardUpdates.some((card) => JSON.stringify(card).includes('已完成')));
 
     expect(h.agent.runOptions).toHaveLength(1);
     expect(h.agent.runOptions[0]?.prompt).toContain('forwarded_messages');
-    expect(h.channel.sent).toHaveLength(1);
-    expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_forward_empty' });
-    const resultCard = (h.channel.sent[0]?.content as { card?: unknown }).card;
+    expect(h.channel.streams).toHaveLength(1);
+    expect(h.channel.streams[0]?.options).toMatchObject({ replyTo: 'om_forward_empty' });
+    expect(h.channel.sent).toHaveLength(0);
+    const resultCard = h.channel.cardUpdates.at(-1);
     expect(JSON.stringify(resultCard)).toContain('已完成');
     expect(JSON.stringify(resultCard)).toContain('未返回内容');
+    expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });
 });
 
@@ -1020,6 +1045,7 @@ function createFakeLarkChannel(options: {
   const handlers: MessageHandlerMap = {};
   const sent: Array<{ chatId: string; content: unknown; options: unknown }> = [];
   const streams: Array<{ chatId: string; options: unknown }> = [];
+  const cardUpdates: unknown[] = [];
   const chatMode = options.chatMode ?? 'topic';
   const quotedMessages = options.quotedMessages ?? {
     om_topic_root: 'topic root content',
@@ -1030,6 +1056,7 @@ function createFakeLarkChannel(options: {
     handlers,
     sent,
     streams,
+    cardUpdates,
     botIdentity: { openId: 'ou_bot', name: 'Bridge' },
     rawClient: {
       request: vi.fn(async () => ({ data: { items: [] } })),
@@ -1078,10 +1105,19 @@ function createFakeLarkChannel(options: {
     },
     async stream(chatId, input, options) {
       streams.push({ chatId, options });
+      const messageId = `om_stream_${streams.length}`;
       if (isMarkdownStreamInput(input)) {
         await input.markdown({ setContent: async () => {} });
+      } else if (isCardStreamInput(input)) {
+        await input.card.producer({
+          messageId,
+          current: input.card.initial,
+          update: async (next) => {
+            cardUpdates.push(next);
+          },
+        });
       }
-      return { messageId: `om_stream_${streams.length}` };
+      return { messageId };
     },
     recallMessage: vi.fn(async () => {}),
   };
@@ -1144,6 +1180,17 @@ interface MarkdownStreamInput {
 
 function isMarkdownStreamInput(input: unknown): input is MarkdownStreamInput {
   return Boolean(input && typeof input === 'object' && 'markdown' in input);
+}
+
+interface CardStreamInput {
+  card: {
+    initial: object;
+    producer(ctrl: { messageId: string; current: object; update(next: object): Promise<void> }): Promise<void> | void;
+  };
+}
+
+function isCardStreamInput(input: unknown): input is CardStreamInput {
+  return Boolean(input && typeof input === 'object' && 'card' in input);
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {

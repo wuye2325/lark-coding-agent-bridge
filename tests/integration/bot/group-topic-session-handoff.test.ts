@@ -39,6 +39,7 @@ interface FakeGroupChannel {
   handlers: MessageHandlerMap;
   sent: Array<{ messageId: string; chatId: string; content: unknown; options?: { replyTo?: string; replyInThread?: boolean } }>;
   streams: Array<{ messageId: string; chatId: string; content: unknown; options?: { replyTo?: string; replyInThread?: boolean } }>;
+  streamLatestCards: Map<string, unknown>;
   rawThreadIds: Map<string, string>;
   threadByReplyTo: Map<string, string>;
   rawClient: {
@@ -113,7 +114,11 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
       });
 
       await h.channel.handlers.message?.(groupRootMessage('om_root_1', '@Bridge /grill-me 需求'));
-      await waitFor(() => h.channel.sent.length === 1);
+      await waitFor(() =>
+        agentKind === 'claude'
+          ? completedStreamCardCount(h.channel) === 1
+          : h.channel.sent.length === 1,
+      );
 
       expect(h.runOptions).toHaveLength(1);
       if (agentKind === 'claude') {
@@ -127,7 +132,10 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
       expect(h.sessions.getRaw('oc_group')?.sessionId).toBe('sess-legacy-group');
       expect(infoSpy.mock.calls.some(([phase, event]) => phase === 'session' && event === 'fresh')).toBe(true);
 
-      const openedThreadId = h.channel.rawThreadIds.get(h.channel.sent[0]!.messageId)!;
+      const firstMsgId = agentKind === 'claude'
+        ? h.channel.streams[0]!.messageId
+        : h.channel.sent[0]!.messageId;
+      const openedThreadId = h.channel.rawThreadIds.get(firstMsgId)!;
       expect(openedThreadId).toBe('omt_om_root_1');
       expect(h.workspaces.cwdFor(`oc_group:${openedThreadId}`)).toBe(customCwd);
       expect(h.sessions.getIdleTimeoutMinutes(`oc_group:${openedThreadId}`)).toBe(17);
@@ -136,7 +144,11 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
       await h.channel.handlers.message?.(
         groupThreadMessage('om_followup_1', 'om_root_1', openedThreadId, '@Bridge 回答问卷'),
       );
-      await waitFor(() => h.channel.sent.length === 2);
+      await waitFor(() =>
+        agentKind === 'claude'
+          ? completedStreamCardCount(h.channel) === 2
+          : h.channel.sent.length === 2,
+      );
 
       expect(h.runOptions).toHaveLength(2);
       expect(h.runOptions[1]?.cwd).toBe(customCwd);
@@ -225,7 +237,7 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
 
     releaseA.resolve();
     releaseB.resolve();
-    await waitFor(() => h.channel.sent.length === 2);
+    await waitFor(() => completedStreamCardCount(h.channel) === 2);
 
     await h.channel.handlers.message?.(
       groupThreadMessage('om_fu_A', 'om_root_A', 'omt_om_root_A', '@Bridge FOLLOWUP-A'),
@@ -233,7 +245,8 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
     await h.channel.handlers.message?.(
       groupThreadMessage('om_fu_B', 'om_root_B', 'omt_om_root_B', '@Bridge FOLLOWUP-B'),
     );
-    await waitFor(() => h.channel.sent.length === 4);
+    await waitFor(() => completedStreamCardCount(h.channel) === 4);
+    expect(h.channel.sent).toHaveLength(0);
 
     const fuA = h.runOptions.find((o) => o.prompt.includes('FOLLOWUP-A'));
     const fuB = h.runOptions.find((o) => o.prompt.includes('FOLLOWUP-B'));
@@ -274,7 +287,8 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
     expect(h.runOptions).toHaveLength(1);
 
     finishFirst.resolve();
-    await waitFor(() => h.channel.sent.length === 2, 2500);
+    await waitFor(() => completedStreamCardCount(h.channel) === 2, 2500);
+    expect(h.channel.sent).toHaveLength(0);
     expect(h.runOptions).toHaveLength(2);
     expect(h.runOptions[1]?.sessionId).toBe('sess-serial-1');
   });
@@ -298,7 +312,8 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
     await h.channel.handlers.message?.(
       groupThreadMessage('om_t2', 'om_t2_root', 'omt_t2', '@Bridge T2'),
     );
-    await waitFor(() => h.channel.sent.length === 2);
+    await waitFor(() => completedStreamCardCount(h.channel) === 2);
+    expect(h.channel.sent).toHaveLength(0);
 
     const r1 = h.runOptions.find((o) => o.prompt.includes('T1'));
     const r2 = h.runOptions.find((o) => o.prompt.includes('T2'));
@@ -344,10 +359,19 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
       });
 
       await h.channel.handlers.message?.(groupRootMessage('om_card_root', '@Bridge 生成卡片'));
-      await waitFor(() => h.channel.sent.length === 1);
+      await waitFor(() =>
+        agentKind === 'claude'
+          ? completedStreamCardCount(h.channel) === 1
+          : h.channel.sent.length === 1,
+      );
 
-      const cardMsg = h.channel.sent[0]!;
-      const openedThreadId = h.channel.rawThreadIds.get(cardMsg.messageId)!;
+      const cardMessageId = agentKind === 'claude'
+        ? h.channel.streams[0]!.messageId
+        : h.channel.sent[0]!.messageId;
+      const cardPayload = agentKind === 'claude'
+        ? h.channel.streamLatestCards.get(cardMessageId)
+        : (h.channel.sent[0]!.content as { card?: unknown })?.card;
+      const openedThreadId = h.channel.rawThreadIds.get(cardMessageId)!;
       expect(openedThreadId).toBe('omt_om_card_root');
       h.channel.rawThreadIds.set('om_open_interactive', openedThreadId);
 
@@ -360,23 +384,31 @@ describe('普通群开话题回复 session 交接与隔离 (#25)', () => {
         raw: { header: { event_id: `evt_open_cb_${agentKind}` } },
       } as unknown as CardActionEvent);
       expect(cbResp).toEqual({ toast: { type: 'success', content: '已提交，正在处理' } });
-      await waitFor(() => h.channel.sent.length === 2);
+      await waitFor(() =>
+        agentKind === 'claude'
+          ? completedStreamCardCount(h.channel) === 2
+          : h.channel.sent.length === 2,
+      );
       expect(h.runOptions[1]).toMatchObject(
         agentKind === 'claude' ? { sessionId: 'sess-card-open' } : { threadId: 'thread-card-open' },
       );
 
       // 2. 结果卡终态快捷动作按钮：须落到 oc_group:omt_om_card_root 并 resume。
-      const values = terminalActionButtonValues((cardMsg.content as { card?: unknown })?.card);
+      const values = terminalActionButtonValues(cardPayload);
       const customAction = values.find((v) => v.cmd === 'prompt.custom');
       expect(customAction?.terminal_action_token).toBeTruthy();
       const actionResp = await h.channel.handlers.cardAction?.({
-        messageId: cardMsg.messageId,
+        messageId: cardMessageId,
         chatId: 'oc_group',
         operator: { openId: 'ou_user', name: 'User' },
         action: { tag: 'button', value: customAction! },
       } as CardActionEvent);
       expect(actionResp).toEqual({ toast: { type: 'info', content: '已发起，准备处理' } });
-      await waitFor(() => h.channel.sent.length === 3);
+      await waitFor(() =>
+        agentKind === 'claude'
+          ? completedStreamCardCount(h.channel) === 3
+          : h.channel.sent.length === 3,
+      );
       expect(h.runOptions[2]).toMatchObject(
         agentKind === 'claude' ? { sessionId: 'sess-card-open' } : { threadId: 'thread-card-open' },
       );
@@ -581,6 +613,7 @@ async function setupBridge(options: {
   const handlers: MessageHandlerMap = {};
   const sent: FakeGroupChannel['sent'] = [];
   const streams: FakeGroupChannel['streams'] = [];
+  const streamLatestCards = new Map<string, unknown>();
   const rawThreadIds = new Map<string, string>();
   const threadByReplyTo = new Map<string, string>();
   const assignThreadIfOpening = (
@@ -597,6 +630,7 @@ async function setupBridge(options: {
     handlers,
     sent,
     streams,
+    streamLatestCards,
     rawThreadIds,
     threadByReplyTo,
     botIdentity: { openId: 'ou_bot', name: 'Bridge' },
@@ -641,9 +675,13 @@ async function setupBridge(options: {
         const cardInput = input as {
           card: { initial?: unknown; producer: (ctrl: { update(next: unknown): Promise<void> }) => Promise<void> };
         };
-        if (cardInput.card.initial) options.onStreamUpdate?.(messageId, cardInput.card.initial, streamOptions);
+        if (cardInput.card.initial) {
+          streamLatestCards.set(messageId, cardInput.card.initial);
+          options.onStreamUpdate?.(messageId, cardInput.card.initial, streamOptions);
+        }
         await cardInput.card.producer({
           async update(next) {
+            streamLatestCards.set(messageId, next);
             options.onStreamUpdate?.(messageId, next, streamOptions);
           },
         });
@@ -795,4 +833,12 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error('timed out waiting for async work');
+}
+
+function completedStreamCardCount(channel: Pick<FakeGroupChannel, 'streamLatestCards'>): number {
+  let count = 0;
+  for (const card of channel.streamLatestCards.values()) {
+    if (JSON.stringify(card).includes('已完成')) count += 1;
+  }
+  return count;
 }

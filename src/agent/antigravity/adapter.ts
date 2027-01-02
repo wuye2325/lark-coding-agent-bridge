@@ -23,6 +23,7 @@ import { AntigravityAcpRun } from './acp-run';
 import { AGY_PROBE_ENV, antigravitySessionExists, resolveAntigravityBinary } from './binary';
 
 const DEFAULT_AUTH_CACHE_TTL_MS = 5 * 60_000;
+const DEFAULT_AUTH_BG_RETRY_BACKOFF_MS = 60_000;
 
 export interface AntigravityAdapterOptions {
   binaryPath?: string;
@@ -52,6 +53,8 @@ export class AntigravityAdapter implements AgentAdapter {
     | undefined;
   private resolvedBinary: string | undefined;
   private authVerifiedCache: { binary: string; expiresAt: number } | undefined;
+  private authRefreshInFlight: Promise<void> | undefined;
+  private authRefreshBackoffUntil = 0;
   private botIdentity: AgentBotIdentity | undefined;
 
   constructor(opts: AntigravityAdapterOptions = {}) {
@@ -72,12 +75,13 @@ export class AntigravityAdapter implements AgentAdapter {
     return (await this.checkAvailability()).ok;
   }
 
-  async checkAvailability(): Promise<AgentAvailability> {
+  async checkAvailability(opts?: { bypassAuthCache?: boolean }): Promise<AgentAvailability> {
     let binary: string;
     try {
       binary = await resolveAntigravityBinary(this.savedBinaryPath);
       this.resolvedBinary = binary;
     } catch (err) {
+      this.authVerifiedCache = undefined;
       const diagnostic = {
         code: 'agent-binary-not-found' as const,
         agentId: 'antigravity' as const,
@@ -99,10 +103,14 @@ export class AntigravityAdapter implements AgentAdapter {
       binaryPath: binary,
       env: mergeProcessEnv(process.env, AGY_PROBE_ENV),
     });
-    if (!versionCheck.ok) return versionCheck;
+    if (!versionCheck.ok) {
+      this.authVerifiedCache = undefined;
+      return versionCheck;
+    }
 
     const now = Date.now();
     if (
+      !opts?.bypassAuthCache &&
       this.authCacheTtlMs > 0 &&
       this.authVerifiedCache &&
       this.authVerifiedCache.binary === binary &&
@@ -112,19 +120,33 @@ export class AntigravityAdapter implements AgentAdapter {
     }
 
     const authCheck = await checkAntigravityAuth(binary, this.displayName);
-    if (!authCheck.ok) return authCheck;
+    if (!authCheck.ok) {
+      if (authCheck.diagnostic.code === 'agent-not-authenticated') {
+        this.authVerifiedCache = undefined;
+      }
+      return authCheck;
+    }
 
     if (this.authCacheTtlMs > 0) {
       this.authVerifiedCache = {
         binary,
         expiresAt: Date.now() + this.authCacheTtlMs,
       };
+      this.authRefreshBackoffUntil = 0;
     }
 
     return versionCheck;
   }
 
   async prepareRun(): Promise<void> {
+    if (this.authCacheTtlMs > 0 && this.authVerifiedCache) {
+      this.resolvedBinary = this.authVerifiedCache.binary;
+      const now = Date.now();
+      if (now >= this.authVerifiedCache.expiresAt && now >= this.authRefreshBackoffUntil) {
+        this.triggerBackgroundPreflightRefresh();
+      }
+      return;
+    }
     const availability = await this.checkAvailability();
     if (!availability.ok) {
       // 瞬态网络/代理抖动导致 `agy login --status` 失败或超时时，不在 preflight
@@ -148,6 +170,45 @@ export class AntigravityAdapter implements AgentAdapter {
         availability.diagnostic,
       );
     }
+  }
+
+  private triggerBackgroundPreflightRefresh(): void {
+    if (this.authRefreshInFlight) return;
+    const task = (async (): Promise<void> => {
+      try {
+        const availability = await this.checkAvailability({ bypassAuthCache: true });
+        if (availability.ok) return;
+        if (isTransientAuthCheckFailure(availability.diagnostic)) {
+          this.authRefreshBackoffUntil =
+            Date.now() + Math.min(this.authCacheTtlMs, DEFAULT_AUTH_BG_RETRY_BACKOFF_MS);
+          log.warn('antigravity', 'auth-preflight-bg-degraded', {
+            code: availability.diagnostic.code,
+            args: availability.diagnostic.args,
+            exitCode: availability.diagnostic.exitCode,
+            signal: availability.diagnostic.signal,
+            stderrExcerpt: availability.diagnostic.stderrExcerpt,
+          });
+          return;
+        }
+        this.authVerifiedCache = undefined;
+        log.warn('antigravity', 'auth-preflight-bg-invalidated', {
+          code: availability.diagnostic.code,
+          args: availability.diagnostic.args,
+          exitCode: availability.diagnostic.exitCode,
+          signal: availability.diagnostic.signal,
+          stderrExcerpt: availability.diagnostic.stderrExcerpt,
+        });
+      } catch (err) {
+        this.authRefreshBackoffUntil =
+          Date.now() + Math.min(this.authCacheTtlMs, DEFAULT_AUTH_BG_RETRY_BACKOFF_MS);
+        log.warn('antigravity', 'auth-preflight-bg-degraded', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        this.authRefreshInFlight = undefined;
+      }
+    })();
+    this.authRefreshInFlight = task;
   }
 
   async hasSession(sessionId: string): Promise<boolean> {

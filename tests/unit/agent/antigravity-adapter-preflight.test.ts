@@ -209,4 +209,136 @@ describe('AntigravityAdapter.prepareRun', () => {
       message: 'antigravity binary check failed',
     });
   });
+
+  it('reuses cached preflight within TTL and refreshes asynchronously without blocking after expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-27T16:00:00Z'));
+      mocks.resolveAntigravityBinary.mockResolvedValue('/mock/bin/agy');
+      mocks.checkAgentAvailability.mockResolvedValue({ ok: true, version: '1.6.4' });
+
+      let pendingRefreshCb: ((err: Error | null, stdout: string, stderr: string) => void) | undefined;
+      mocks.execFile
+        .mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+          cb(null, 'Signed in as user@example.com (Google OAuth).', '');
+        })
+        .mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+          pendingRefreshCb = cb as typeof pendingRefreshCb;
+        });
+
+      const adapter = new AntigravityAdapter({ authCacheTtlMs: 60_000 });
+
+      // Cold start runs synchronously and seeds cache.
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      expect(mocks.checkAgentAvailability).toHaveBeenCalledTimes(1);
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+
+      // Within TTL: skips both version check and login --status.
+      vi.advanceTimersByTime(30_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      expect(mocks.checkAgentAvailability).toHaveBeenCalledTimes(1);
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+
+      // After TTL expiry: returns immediately without awaiting login --status,
+      // and deduplicates concurrent background refreshes.
+      vi.advanceTimersByTime(31_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mocks.checkAgentAvailability).toHaveBeenCalledTimes(2);
+      expect(mocks.execFile).toHaveBeenCalledTimes(2);
+      expect(pendingRefreshCb).toBeDefined();
+
+      // Finish background refresh cleanly.
+      pendingRefreshCb!(null, 'Signed in as user@example.com (Google OAuth).', '');
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('invalidates cache when background refresh sees explicit logout and backs off on transient failure', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-27T16:00:00Z'));
+      mocks.resolveAntigravityBinary.mockResolvedValue('/mock/bin/agy');
+      mocks.checkAgentAvailability.mockResolvedValue({ ok: true, version: '1.6.4' });
+
+      const adapter = new AntigravityAdapter({ authCacheTtlMs: 60_000 });
+
+      // Seed cache.
+      mocks.execFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+        cb(null, 'Signed in as user@example.com (Google OAuth).', '');
+      });
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+
+      // Transient failure in background preserves cache and backs off for min(ttl, 60_000).
+      mocks.execFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+        cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'Post "https://oauth2.googleapis.com/token": EOF');
+      });
+      vi.advanceTimersByTime(61_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.execFile).toHaveBeenCalledTimes(2);
+
+      // Within backoff window: does not re-probe.
+      vi.advanceTimersByTime(30_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.execFile).toHaveBeenCalledTimes(2);
+
+      // After backoff expires: background refresh runs and sees explicit logout.
+      mocks.execFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+        cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'Not signed in');
+      });
+      vi.advanceTimersByTime(31_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.execFile).toHaveBeenCalledTimes(3);
+
+      // Next prepareRun blocks synchronously because cache was invalidated.
+      mocks.execFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+        cb(Object.assign(new Error('exit 1'), { code: 1 }), '', 'Not signed in');
+      });
+      await expect(adapter.prepareRun()).rejects.toMatchObject({
+        name: 'SpawnFailed',
+        code: 'agent-not-authenticated',
+      });
+      expect(mocks.execFile).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('invalidates cache when background refresh cannot resolve the binary', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-27T16:00:00Z'));
+      mocks.resolveAntigravityBinary.mockResolvedValueOnce('/mock/bin/agy');
+      mocks.checkAgentAvailability.mockResolvedValue({ ok: true, version: '1.6.4' });
+      mocks.execFile.mockImplementationOnce((_bin: string, _args: string[], _opts: unknown, cb: Function) => {
+        cb(null, 'Signed in as user@example.com (Google OAuth).', '');
+      });
+
+      const adapter = new AntigravityAdapter({ authCacheTtlMs: 60_000 });
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+
+      // Binary disappears before background refresh runs.
+      mocks.resolveAntigravityBinary.mockRejectedValue(new Error('agy not found'));
+      vi.advanceTimersByTime(61_000);
+      await expect(adapter.prepareRun()).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Next prepareRun blocks synchronously and surfaces binary-not-found.
+      await expect(adapter.prepareRun()).rejects.toMatchObject({
+        name: 'SpawnFailed',
+        code: 'agent-binary-not-found',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

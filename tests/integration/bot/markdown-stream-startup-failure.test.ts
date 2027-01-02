@@ -1533,6 +1533,7 @@ describe('CoT 与最终结果卡片联动', () => {
         { type: 'tool_result', id: 'hidden-failed-tool', output: 'hidden output', isError: true },
         { type: 'done', terminationReason: 'normal' },
       ],
+      stream: async () => ({ failed: true }),
     });
     await startTestBridge(h);
 
@@ -1561,6 +1562,7 @@ describe('CoT 与最终结果卡片联动', () => {
         { type: 'tool_result', id: 'hidden-failed-tool', output: 'hidden output', isError: true },
         { type: 'done', terminationReason: 'normal' },
       ],
+      stream: async () => ({ failed: true }),
       send: async () => ({ messageId: '' }),
     });
     await startTestBridge(h);
