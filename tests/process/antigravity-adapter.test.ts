@@ -79,6 +79,21 @@ if (args[0] === 'acp') {
           ],
         },
       });
+      if (process.env.MOCK_AVAILABLE_COMMANDS === '1') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [
+                { name: 'retro', description: 'Weekly retro' },
+                { name: 'compact', description: 'Compact session' },
+              ],
+            },
+          },
+        });
+      }
       return;
     }
     if (msg.method === 'session/resume') {
@@ -467,6 +482,7 @@ afterEach(() => {
   delete process.env.MOCK_INLINE_EXECUTOR_ERROR;
   delete process.env.MOCK_INLINE_EXECUTOR_ERROR_WITH_USAGE;
   delete process.env.MOCK_INLINE_UPSTREAM_ERROR_TEXT;
+  delete process.env.MOCK_AVAILABLE_COMMANDS;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -1061,4 +1077,77 @@ describe('AntigravityAdapter process tests', () => {
       }
     },
   );
+
+  it('tracks base systemPromptHash separately from per-turn slash delta across ordinary -> /skill -> ordinary turns', async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, 'log.jsonl');
+    const binary = writeMockAgy(dir, logPath);
+    const smallImg = join(dir, 'slash.png');
+    writeFileSync(smallImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01]));
+    const receivedCommands: Array<readonly { name: string; description?: string }[]> = [];
+    process.env.MOCK_AVAILABLE_COMMANDS = '1';
+
+    const adapter = new AntigravityAdapter({
+      binaryPath: binary,
+      onAvailableCommands: (_cwd, cmds) => {
+        receivedCommands.push(cmds);
+      },
+    });
+
+    // Turn 1: ordinary new session sends base BRIDGE_SYSTEM_PROMPT and returns baseHash.
+    const t1: AgentEvent[] = [];
+    for await (const e of adapter.run({ runId: 'r1', cwd: dir, prompt: 'hello' }).events) {
+      t1.push(e);
+    }
+    const baseHash = (t1.find((e) => e.type === 'system') as Extract<AgentEvent, { type: 'system' }>).systemPromptHash;
+    expect(baseHash).toBeTruthy();
+
+    // Turn 2: slash turn sends ONLY the delta (no base prompt), keeps baseHash, and sends image block.
+    const t2: AgentEvent[] = [];
+    for await (const e of adapter.run({
+      runId: 'r2',
+      cwd: dir,
+      prompt: '/retro 参数',
+      sessionId: 'sess-new-1',
+      lastSystemPromptHash: baseHash,
+      appendSystemPrompt: 'TURN_DELTA_ONLY_OM_2',
+      images: [smallImg],
+    }).events) {
+      t2.push(e);
+    }
+    const hash2 = (t2.find((e) => e.type === 'system') as Extract<AgentEvent, { type: 'system' }>).systemPromptHash;
+    expect(hash2).toBe(baseHash);
+
+    // Turn 3: ordinary resume with same baseHash sends NO _meta at all.
+    for await (const _e of adapter.run({
+      runId: 'r3',
+      cwd: dir,
+      prompt: 'follow up',
+      sessionId: 'sess-new-1',
+      lastSystemPromptHash: hash2,
+    }).events) {
+      // drain
+    }
+
+    const entries = readLog(logPath);
+    const sessionNew = entries.find((e) => e.rpc === 'session/new');
+    expect(sessionNew?.params._meta?.antigravity?.systemPrompt?.append).toContain('lark-channel-bridge 运行约定');
+
+    const resumes = entries.filter((e) => e.rpc === 'session/resume');
+    expect(resumes).toHaveLength(2);
+    expect(resumes[0]?.params._meta?.antigravity?.systemPrompt?.append).toBe('TURN_DELTA_ONLY_OM_2');
+    expect(resumes[0]?.params._meta?.antigravity?.systemPrompt?.append).not.toContain('lark-channel-bridge 运行约定');
+    expect(resumes[1]?.params._meta).toBeUndefined();
+
+    const prompts = entries.filter((e) => e.rpc === 'session/prompt');
+    expect(prompts[1]?.params.prompt[0]).toEqual({ type: 'text', text: '/retro 参数' });
+    expect(prompts[1]?.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png' });
+
+    expect(receivedCommands).toEqual([
+      [
+        { name: 'retro', description: 'Weekly retro' },
+        { name: 'compact', description: 'Compact session' },
+      ],
+    ]);
+  });
 });

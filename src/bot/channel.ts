@@ -11,6 +11,7 @@ import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/m
 import { modelCatalogOptions, resolveAvailableModels } from '../agent/claude-models';
 import {
   buildAgentPrompt,
+  buildAntigravitySlashDelta,
   buildSlashCommandPrompt,
   type AgentPromptBundle,
   type BridgePromptInteractiveCard,
@@ -18,6 +19,7 @@ import {
   type BridgePromptQuotedMessage,
   type BridgePromptTopicMessage,
 } from '../agent/prompt';
+import { defaultCommandCatalog, type CommandCatalogProvider } from '../agent/command-catalog';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import type { AgentKind } from '../config/profile-schema';
 import { handleCardAction } from '../card/dispatcher';
@@ -49,9 +51,9 @@ import {
   STREAM_MAX_ELEMENT_CHARS,
 } from '../card/text-renderer';
 import {
+  BUILTIN_COMMAND_NAMES,
   cancelPendingSlashScopeGrants,
   tryHandleCommand,
-  tryHandleUnsupportedCodexSlashCommand,
   type Controls,
 } from '../commands';
 import type { AppConfig } from '../config/schema';
@@ -114,6 +116,15 @@ import { lookupMessageThreadId } from './thread-id';
 import { addSteerReaction, addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import { startSlashCommandSync } from './slash-commands';
+import {
+  checkBlockedCliCommand,
+  classifySlashBatch,
+  formatCodexSkillUserText,
+  formatSlashCommandText,
+  isRegisteredBuiltinCommand,
+  isSlashPrefixedMessage,
+  senderTypeOf,
+} from './slash-routing';
 import type { AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
@@ -255,6 +266,7 @@ export interface StartChannelDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: Controls;
+  commandCatalog?: CommandCatalogProvider;
   deferInterruptedRunRecovery?: boolean;
   /** 测试注入用：覆盖流式卡片长静默报时节奏（默认首次 10s，间隔 10s）。 */
   silentWaitTimings?: { initialMs: number; intervalMs: number };
@@ -441,6 +453,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessionCatalog,
           workspaces,
           media,
+          commandCatalog: deps.commandCatalog ?? defaultCommandCatalog,
           ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
           batch,
           controls,
@@ -499,8 +512,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           }),
         ).catch((err) => log.fail('intake', err));
 
-      const trimmed = msg.content.trim();
-      const mayBeCommand = trimmed.startsWith('/') || /^@\S+\s+\//.test(trimmed);
+      const mayBeCommand = isRegisteredBuiltinCommand(
+        msg,
+        channel.botIdentity,
+        BUILTIN_COMMAND_NAMES,
+      );
       if (mayBeCommand) {
         await runIntake();
         return;
@@ -1126,7 +1142,6 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }
-  if (await tryHandleUnsupportedCodexSlashCommand(commandContext)) return;
 
   if (matchedOpening) {
     matchedOpening.linkedChildScopes.add(scope);
@@ -1142,14 +1157,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const shouldAttemptSteer =
     getBusyMessageMode(controls.cfg) === 'steer' &&
     !matchedOpening &&
-    !emsg.content.trim().startsWith('/') &&
+    !isSlashPrefixedMessage(emsg, channel.botIdentity) &&
     Boolean(activeRuns.get(scope)?.run.steer);
   if (shouldAttemptSteer || steerWrites.has(scope)) {
     await enqueueScopeChain(steerWrites, scope, async () => {
       const current =
         getBusyMessageMode(controls.cfg) === 'steer' &&
         !matchedOpening &&
-        !emsg.content.trim().startsWith('/') &&
+        !isSlashPrefixedMessage(emsg, channel.botIdentity) &&
         !pending.has(scope)
           ? activeRuns.get(scope)
           : undefined;
@@ -1242,6 +1257,7 @@ interface RunBatchDeps {
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
   media: MediaCache;
+  commandCatalog: CommandCatalogProvider;
   /** Profile state dir, used to locate an isolated Codex home. */
   profileDir?: string;
   batch: QueuedMessage[];
@@ -1270,7 +1286,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     sessionCatalog,
     workspaces,
     media,
-    batch,
+    commandCatalog,
+    batch: rawBatch,
     controls,
     cotClient,
     interruptedRuns,
@@ -1286,7 +1303,23 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     scope,
     mode,
   } = deps;
-  if (batch.length === 0) return;
+  if (rawBatch.length === 0) return;
+
+  const slashClassification = classifySlashBatch(rawBatch, channel.botIdentity);
+  let batch = rawBatch;
+  if (slashClassification.kind === 'split-and-slash') {
+    batch = slashClassification.currentBatch;
+    for (const deferred of slashClassification.deferredMessages) {
+      pending.push(scope, deferred);
+    }
+    log.info('flush', 'slash-batch-split', {
+      scope,
+      currentSize: batch.length,
+      deferredSize: slashClassification.deferredMessages.length,
+      command: slashClassification.slash.rawCommand,
+    });
+  }
+
   const firstMsg = batch[0];
   const lastMsg = batch[batch.length - 1];
   if (!firstMsg || !lastMsg) return;
@@ -1295,6 +1328,100 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   const chatId = firstMsg.chatId;
   const threadId = firstMsg.threadId;
+  const sendOpts = replySendOpts({
+    chatType: firstMsg.chatType,
+    chatMode: mode,
+    threadId,
+    messageId: lastMsg.messageId,
+    replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
+  });
+
+  // Resolve and gate Agent slash commands after debouncing so preceding
+  // attachments in the same window are never orphaned and unknown commands
+  // stop at 0 tokens before downloading media or fetching quotes.
+  let resolvedSlash: ResolvedSlashCommand | undefined;
+  if (slashClassification.kind !== 'text') {
+    const { slash, mergedArgs } = slashClassification;
+    const blockedMsg = checkBlockedCliCommand(slash.name);
+    if (blockedMsg) {
+      log.info('slash', 'blocked-cli-command', { scope, command: slash.rawCommand });
+      await channel.send(chatId, { markdown: blockedMsg }, sendOpts);
+      return;
+    }
+    const agentKind = controls.profileConfig.agentKind;
+    const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
+    const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
+    if (ws?.ok) {
+      const lookup = await commandCatalog.resolveCommand({
+        agentKind,
+        cwd: ws.cwdRealpath,
+        commandName: slash.name,
+        ...(agentKind === 'codex' && controls.profileConfig.codex?.binaryPath
+          ? { binaryPath: controls.profileConfig.codex.binaryPath }
+          : {}),
+        ...(agentKind === 'antigravity' && controls.profileConfig.antigravity?.binaryPath
+          ? { binaryPath: controls.profileConfig.antigravity.binaryPath }
+          : {}),
+        ...(controls.profileConfig.codex?.codexHome
+          ? { codexHome: controls.profileConfig.codex.codexHome }
+          : {}),
+        ...(controls.profileConfig.codex?.inheritCodexHome !== undefined
+          ? { inheritCodexHome: controls.profileConfig.codex.inheritCodexHome }
+          : {}),
+        ...(deps.profileDir ? { profileStateDir: deps.profileDir } : {}),
+      });
+      if (lookup.status === 'disabled') {
+        log.info('slash', 'disabled-skill', { scope, command: slash.rawCommand });
+        await channel.send(
+          chatId,
+          {
+            markdown: `技能 \`/${lookup.canonicalName}\` 当前在 Codex 中已禁用，未执行。`,
+          },
+          sendOpts,
+        );
+        return;
+      }
+      if (lookup.status === 'unknown') {
+        log.info('slash', 'unknown-command', { scope, command: slash.rawCommand, agentKind });
+        await channel.send(
+          chatId,
+          {
+            markdown: `未找到命令或技能 \`/${slash.name}\`。\n\n查看 Bridge 内建命令请发送 \`/help\`。`,
+          },
+          sendOpts,
+        );
+        return;
+      }
+      if (lookup.status === 'found') {
+        resolvedSlash = {
+          canonicalName: lookup.canonicalName,
+          args: mergedArgs,
+          separator: slash.separator,
+          ...(lookup.entry.path ? { skillPath: lookup.entry.path } : {}),
+        };
+      } else {
+        log.warn('command-catalog', 'probe-unavailable-fallback', {
+          scope,
+          agentKind,
+          command: slash.rawCommand,
+          error: lookup.error,
+        });
+        resolvedSlash = {
+          canonicalName: slash.name,
+          args: mergedArgs,
+          separator: slash.separator,
+          degradedFallback: true,
+        };
+      }
+    } else {
+      resolvedSlash = {
+        canonicalName: slash.name,
+        args: mergedArgs,
+        separator: slash.separator,
+        degradedFallback: true,
+      };
+    }
+  }
 
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
@@ -1384,13 +1511,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // Group replies thread under the triggering message — see replySendOpts.
   // Follow-ups in a topic opened this way get their own scope and pull the
   // thread as context, same as any topic-group conversation.
-  const sendOpts = replySendOpts({
-    chatType: firstMsg.chatType,
-    chatMode: mode,
-    threadId,
-    messageId: lastMsg.messageId,
-    replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
-  });
   const openingNewGroupTopic = isOpeningNewGroupTopic(batch, sendOpts, threadId);
   const runScope = openingNewGroupTopic ? `${chatId}:opening:${lastMsg.messageId}` : scope;
   const openingEntry: OpeningGroupThread | undefined = openingNewGroupTopic
@@ -1478,8 +1598,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     channel.botIdentity,
     extraInstructions.length > 0 ? extraInstructions : undefined,
     agentKind,
+    resolvedSlash,
   );
-  const { prompt, appendSystemPrompt } = builtPrompt;
+  const { prompt, appendSystemPrompt, skills } = builtPrompt;
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     promptMode: builtPrompt.mode,
@@ -1534,6 +1655,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     },
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
+    ...(skills && skills.length > 0 ? { skills } : {}),
     observability: {
       profile: controls.profile,
       agent: capability.agentId,
@@ -2908,6 +3030,14 @@ function enqueueScopeChain<T>(
   return run;
 }
 
+export interface ResolvedSlashCommand {
+  canonicalName: string;
+  args: string;
+  separator: string;
+  skillPath?: string;
+  degradedFallback?: boolean;
+}
+
 export function buildPrompt(
   batch: NormalizedMessage[],
   attachments: LocalAttachment[],
@@ -2916,6 +3046,7 @@ export function buildPrompt(
   botIdentity?: { openId: string; name?: string },
   extraInstructions?: string[],
   agentKind?: AgentKind,
+  resolvedSlash?: ResolvedSlashCommand,
 ): AgentPromptBundle {
   const first = batch[0];
   if (!first) return { mode: 'text', prompt: '' };
@@ -2961,21 +3092,62 @@ export function buildPrompt(
       ? [...BRIDGE_AGENT_INSTRUCTIONS, ...extraInstructions]
       : BRIDGE_AGENT_INSTRUCTIONS;
 
-  const slashCommand = resolveSlashCommand({
-    batch,
-    agentKind,
-    senderType,
-    userPart,
-  });
-  if (slashCommand) {
-    return buildSlashCommandPrompt({
-      command: slashCommand,
-      context,
-      instructions,
-      topicContext: topicContext.map(toPromptTopicMessage),
-      quotedMessages: quotes.map(toPromptQuote),
-      attachments: attachments.map(toPromptAttachment),
-    });
+  const effectiveSlash =
+    resolvedSlash ?? resolveImplicitSlash(batch, botIdentity, agentKind);
+  if (effectiveSlash) {
+    if (agentKind === 'claude') {
+      return buildSlashCommandPrompt({
+        command: formatSlashCommandText(
+          effectiveSlash.canonicalName,
+          effectiveSlash.args,
+          effectiveSlash.separator,
+        ),
+        context,
+        instructions,
+        topicContext: topicContext.map(toPromptTopicMessage),
+        quotedMessages: quotes.map(toPromptQuote),
+        attachments: attachments.map(toPromptAttachment),
+      });
+    }
+    if (agentKind === 'antigravity') {
+      return {
+        mode: 'slash-command',
+        prompt: formatSlashCommandText(
+          effectiveSlash.canonicalName,
+          effectiveSlash.args,
+          effectiveSlash.separator,
+        ),
+        appendSystemPrompt: buildAntigravitySlashDelta({
+          context,
+          extraInstructions,
+          topicContext: topicContext.map(toPromptTopicMessage),
+          quotedMessages: quotes.map(toPromptQuote),
+          attachments: attachments.map(toPromptAttachment),
+        }),
+      };
+    }
+    if (agentKind === 'codex' && (effectiveSlash.skillPath || effectiveSlash.degradedFallback)) {
+      const codexUserInput = formatCodexSkillUserText(
+        effectiveSlash.canonicalName,
+        effectiveSlash.args,
+        effectiveSlash.separator,
+      );
+      return {
+        mode: 'slash-command',
+        prompt: buildAgentPrompt({
+          context,
+          instructions,
+          userInput: codexUserInput,
+          ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
+          quotedMessages: quotes.map(toPromptQuote),
+          interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
+          attachments: attachments.map(toPromptAttachment),
+        }),
+        ...(effectiveSlash.skillPath
+          ? { skills: [{ name: effectiveSlash.canonicalName, path: effectiveSlash.skillPath }] }
+          : {}),
+      };
+    }
   }
 
   return {
@@ -2992,43 +3164,19 @@ export function buildPrompt(
   };
 }
 
-/** The CLI expands slash commands only when the prompt starts with `/`. */
-const SLASH_COMMAND_RE = /^\/[A-Za-z0-9][\w:-]*(?:\s|$)/;
-
-function resolveSlashCommand(input: {
-  batch: NormalizedMessage[];
-  agentKind?: AgentKind;
-  senderType: 'user' | 'bot' | undefined;
-  userPart: string;
-}): string | undefined {
-  const first = input.batch[0];
-  if (!first) return undefined;
-  // Codex has no separate system-prompt channel, so passthrough would drop
-  // context without enabling expansion. Only Claude is supported.
-  if (input.agentKind !== 'claude') return undefined;
-  // Bot-authored messages and card payloads are not user-typed commands.
-  // Feishu reports bot senders as `app`, so use senderTypeOf's mapping rather
-  // than NormalizedMessage.senderIsBot (which only matches the literal `bot`).
-  if (input.senderType === 'bot') return undefined;
-  if (first.rawContentType === 'interactive') return undefined;
-  // 合并消息仍需结构化 prompt；话题历史、引用和附件则随系统提示携带。
-  if (input.batch.length !== 1) return undefined;
-  const command = input.userPart.trim();
-  return SLASH_COMMAND_RE.test(command) ? command : undefined;
-}
-
-/**
- * Classify the sender as human or bot from the raw Feishu event
- * (`sender.sender_type`: 'user' = human, 'app' = bot). The normalizer drops
- * this field, so read it off `msg.raw` (`includeRawEvent: true` above).
- * Unknown / missing values return undefined — omit rather than guess.
- */
-function senderTypeOf(msg: NormalizedMessage): 'user' | 'bot' | undefined {
-  const raw = msg.raw as { sender?: { sender_type?: unknown } } | undefined;
-  const senderType = raw?.sender?.sender_type;
-  if (senderType === 'user') return 'user';
-  if (senderType === 'app' || senderType === 'bot') return 'bot';
-  return undefined;
+function resolveImplicitSlash(
+  batch: NormalizedMessage[],
+  botIdentity: { openId?: string; name?: string } | undefined,
+  agentKind?: AgentKind,
+): ResolvedSlashCommand | undefined {
+  if (agentKind !== 'claude' && agentKind !== 'antigravity') return undefined;
+  const classified = classifySlashBatch(batch, botIdentity);
+  if (classified.kind !== 'slash') return undefined;
+  return {
+    canonicalName: classified.slash.name,
+    args: classified.mergedArgs,
+    separator: classified.slash.separator,
+  };
 }
 
 function senderAnnotation(msg: NormalizedMessage): string {

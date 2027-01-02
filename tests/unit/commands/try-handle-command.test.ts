@@ -1,73 +1,78 @@
 import { describe, expect, it, vi } from 'vitest';
-import {
-  tryHandleCommand,
-  tryHandleUnsupportedCodexSlashCommand,
-  type CommandContext,
-} from '../../../src/commands';
+import { tryHandleCommand, type CommandContext } from '../../../src/commands';
 
 function commandContext(
   content: string,
-  agentKind: 'claude' | 'codex',
-  rawSenderType?: string,
+  agentKind: 'claude' | 'codex' | 'antigravity',
+  overrides: Partial<CommandContext['msg']> = {},
 ) {
   const send = vi.fn().mockResolvedValue({ messageId: 'om_reply' });
   const ctx = {
-    channel: { send },
+    channel: { send, botIdentity: { openId: 'ou_bot', name: '小吴助手' } },
     msg: {
       content,
       chatId: 'oc_chat',
       messageId: 'om_command',
       senderId: 'ou_user',
       rawContentType: 'text',
-      ...(rawSenderType ? { raw: { sender: { sender_type: rawSenderType } } } : {}),
+      resources: [],
+      mentions: [],
+      mentionedBot: false,
+      ...overrides,
     },
     chatMode: 'p2p',
-    agent: { displayName: agentKind === 'codex' ? 'Codex CLI' : 'Claude Code' },
+    agent: {
+      displayName:
+        agentKind === 'codex'
+          ? 'Codex CLI'
+          : agentKind === 'antigravity'
+            ? 'Antigravity CLI'
+            : 'Claude Code',
+    },
     controls: { profileConfig: { agentKind } },
   } as unknown as CommandContext;
   return { ctx, send };
 }
 
-describe('tryHandleCommand unknown slash commands', () => {
-  it('gives Codex users an explicit skill invocation path without treating the hint as a control command', async () => {
-    const { ctx, send } = commandContext('/retro', 'codex');
+describe('tryHandleCommand built-in slash commands', () => {
+  it('leaves non-builtin slash commands to debounced Agent slash routing', async () => {
+    for (const agentKind of ['claude', 'codex', 'antigravity'] as const) {
+      const { ctx, send } = commandContext('/retro', agentKind);
+      expect(await tryHandleCommand(ctx)).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
 
-    expect(await tryHandleCommand(ctx)).toBe(false);
-    expect(await tryHandleUnsupportedCodexSlashCommand(ctx)).toBe(true);
-    expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0]?.[1]).toEqual({
-      markdown: expect.stringContaining('把前缀改成 `$` 后重发（如 `$retro`）'),
+  it('matches built-in commands after stripping image placeholders and leftover @bot mentions', async () => {
+    const postHelp = commandContext('![image](img_1)\n/help', 'claude', {
+      resources: [{ type: 'image', fileKey: 'img_1' }],
     });
-    expect(send.mock.calls[0]?.[2]).toEqual({ replyTo: 'om_command' });
+    expect(await tryHandleCommand(postHelp.ctx)).toBe(true);
+    expect(postHelp.send).toHaveBeenCalledOnce();
+
+    const groupHelp = commandContext('@小吴助手 /help', 'antigravity', {
+      chatType: 'group',
+      mentionedBot: true,
+      mentions: [{ key: '@_bot', openId: 'ou_bot', name: '小吴助手', isBot: true }],
+    });
+    expect(await tryHandleCommand(groupHelp.ctx)).toBe(true);
+    expect(groupHelp.send).toHaveBeenCalledOnce();
   });
 
-  it('leaves unknown slash commands available to Claude CLI', async () => {
-    const { ctx, send } = commandContext('/implement 修复登录问题', 'claude');
+  it('shows unified /<skill> syntax across agents and preserves Codex $skill compatibility in help card', async () => {
+    const codex = commandContext('/help', 'codex');
+    expect(await tryHandleCommand(codex.ctx)).toBe(true);
+    const codexText = JSON.stringify(codex.send.mock.calls[0]?.[1]);
+    expect(codexText).toContain('/<skill>');
+    expect(codexText).toContain('$skill-name');
+    expect(codexText).toContain('/skills');
 
-    expect(await tryHandleCommand(ctx)).toBe(false);
-    expect(await tryHandleUnsupportedCodexSlashCommand(ctx)).toBe(false);
-    expect(send).not.toHaveBeenCalled();
-  });
+    const claude = commandContext('/help', 'claude');
+    expect(await tryHandleCommand(claude.ctx)).toBe(true);
+    expect(JSON.stringify(claude.send.mock.calls[0]?.[1])).toContain('/<skill>');
 
-  it('leaves slash-prefixed paths alone in a Codex profile', async () => {
-    const { ctx, send } = commandContext('/Users/wuye/project', 'codex');
-
-    expect(await tryHandleUnsupportedCodexSlashCommand(ctx)).toBe(false);
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it('does not interpret a bot-authored slash message as a Codex command', async () => {
-    const { ctx, send } = commandContext('/retro', 'codex', 'app');
-
-    expect(await tryHandleUnsupportedCodexSlashCommand(ctx)).toBe(false);
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it('shows Codex skill syntax in the help card', async () => {
-    const { ctx, send } = commandContext('/help', 'codex');
-
-    expect(await tryHandleCommand(ctx)).toBe(true);
-    expect(JSON.stringify(send.mock.calls[0]?.[1])).toContain('$skill-name');
-    expect(JSON.stringify(send.mock.calls[0]?.[1])).toContain('/skills');
+    const agy = commandContext('/help', 'antigravity');
+    expect(await tryHandleCommand(agy.ctx)).toBe(true);
+    expect(JSON.stringify(agy.send.mock.calls[0]?.[1])).toContain('/<skill>');
   });
 });

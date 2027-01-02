@@ -396,9 +396,10 @@ export function helpCard(agentName = 'Agent', agentKind?: 'claude' | 'codex' | '
     '- `/cd <path>` — 切换工作目录（会重置 session）',
     '- `/ws list|save <name>|use <name>|remove <name>` — 管理工作目录',
     '- `/stop` — 结束当前正在跑的任务（也可点卡片底部「终止」按钮）',
+    '- `/<skill> [参数]` — 调用工作区或全局技能与有效 CLI 指令（三端统一支持）',
     ...(agentKind === 'codex'
       ? [
-          '- Codex 技能：飞书里发送 `$skill-name`（如 `$retro`）；' +
+          '- Codex 兼容：也支持 `$skill-name`（如 `$retro`）；' +
             '`/skills` 选择器仅在 Codex 交互终端可用。',
         ]
       : []),

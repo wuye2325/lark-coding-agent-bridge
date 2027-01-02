@@ -40,12 +40,16 @@ export interface AntigravityAcpRunOptions {
   imageInlineMaxBytes?: number;
   subagentPollIntervalMs?: number;
   prompt: string;
-  /** Full system prompt to append via `_meta.antigravity.systemPrompt.append`. */
+  /** Base system prompt to append once per session via `_meta.antigravity.systemPrompt.append`. */
   systemPrompt?: string;
-  /** Hash of `systemPrompt`, recorded on the `system` event when applied. */
+  /** Hash of `systemPrompt` (excluding per-turn deltas), recorded on the `system` event. */
   systemPromptHash?: string;
-  /** Previous hash persisted for `sessionId`; skips resending when unchanged. */
+  /** Previous base hash persisted for `sessionId`; skips resending base prompt when unchanged. */
   lastSystemPromptHash?: string;
+  /** Minimal per-turn context delta for slash-command turns (never alters `systemPromptHash`). */
+  turnSystemPromptDelta?: string;
+  /** Live command catalog calibration hook fed from `available_commands_update`. */
+  onAvailableCommands?: (commands: readonly { name: string; description?: string }[]) => void;
   env: NodeJS.ProcessEnv;
   stopGraceMs: number;
   runId: string;
@@ -441,15 +445,21 @@ export class AntigravityAcpRun implements AgentRun {
       );
       if (this.shouldAbortStart()) return;
 
-      const shouldSendSystemPrompt = Boolean(
+      const shouldSendBasePrompt = Boolean(
         this.opts.systemPrompt &&
           (!this.opts.sessionId ||
             !this.opts.systemPromptHash ||
             this.opts.systemPromptHash !== this.opts.lastSystemPromptHash),
       );
-      const sessionMeta = shouldSendSystemPrompt
-        ? { antigravity: { systemPrompt: { append: this.opts.systemPrompt } } }
-        : undefined;
+      const turnDelta = this.opts.turnSystemPromptDelta?.trim();
+      const appendParts = [
+        shouldSendBasePrompt ? this.opts.systemPrompt : undefined,
+        turnDelta || undefined,
+      ].filter((part): part is string => Boolean(part));
+      const sessionMeta =
+        appendParts.length > 0
+          ? { antigravity: { systemPrompt: { append: appendParts.join('\n\n') } } }
+          : undefined;
 
       let sessionResult: unknown;
       if (this.opts.sessionId) {
@@ -531,7 +541,7 @@ export class AntigravityAcpRun implements AgentRun {
 
       await this.subagentTracker.attachParentSession(sessionId);
 
-      const appliedPromptHash = shouldSendSystemPrompt
+      const appliedPromptHash = shouldSendBasePrompt
         ? this.opts.systemPromptHash
         : this.opts.lastSystemPromptHash;
 
@@ -772,6 +782,24 @@ export class AntigravityAcpRun implements AgentRun {
 
     // Notification.
     if (method === 'session/update') {
+      const update = recordValue(recordValue(msg.params)?.update) ?? recordValue(msg.params);
+      if (
+        stringValue(update?.sessionUpdate) === 'available_commands_update' &&
+        Array.isArray(update?.availableCommands)
+      ) {
+        const parsed = update.availableCommands
+          .map((item) => {
+            const rec = recordValue(item);
+            const name = stringValue(rec?.name)?.trim();
+            if (!name) return undefined;
+            const description = stringValue(rec?.description)?.trim();
+            return { name, ...(description ? { description } : {}) };
+          })
+          .filter((item): item is { name: string; description?: string } => Boolean(item));
+        if (parsed.length > 0) {
+          this.opts.onAvailableCommands?.(parsed);
+        }
+      }
       this.translator.handleSessionUpdate(msg.params);
     }
   }

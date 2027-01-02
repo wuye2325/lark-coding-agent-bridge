@@ -133,6 +133,7 @@ export class CodexAdapter implements AgentAdapter {
         ? { configOverrides: this.configOverrides }
         : {}),
       ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      ...(opts.skills && opts.skills.length > 0 ? { skills: opts.skills } : {}),
       ...(opts.images && opts.images.length > 0 ? { images: opts.images } : {}),
       prompt,
       systemPromptHash,

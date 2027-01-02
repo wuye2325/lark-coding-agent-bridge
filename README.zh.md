@@ -220,9 +220,11 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
 
-上表之外的 `/技能名`（如 `/implement`、`/tdd`）在 Claude profile 下会直通给本地 CLI：仅限单条文本消息（非交互卡片）、无附件/引用、发送者不是 bot 的情况，原文作为 prompt 交给 CLI 展开，`bridge_context` 改由 system prompt 提供。首次参与话题时，话题历史也放入 system prompt 的 `topic_context`，不会阻断技能展开或混入技能参数；历史只作背景，不作为本轮指令。技能内可能包含写文件、运行测试或 git 提交；访问控制仍在 run-flow 生效、未被绕过，但任何能 @bot 的群成员都可以触发。
+上表之外的 `/<skill>`（如 `/implement`、`/tdd`、`/retro`，含仅限用户显式触发的技能与有效 CLI 指令）在 Claude、Antigravity 与 Codex 三端均统一支持：
 
-Codex profile 使用非交互的 `codex exec`：飞书里的 `/...` 只用于 Bridge 内置命令；未知斜杠命令会直接提示，不会作为普通任务转发。要显式调用 Codex 技能，请发送 `$skill-name`（如 `$retro`）；`/skills` 选择器仅在 Codex 交互终端可用。以 `/` 开头的普通路径（如 `/Users/...`）不会被识别为斜杠命令。
+- **统一识别与合批**：剥离 `@bot` 与附件占位符后仅在消息开头匹配；同一人类发送者在 600ms 防抖窗口内「先图/附件 + 指令」或「指令 + 补字」会合并为同一轮执行，多条斜杠指令会拆分顺次执行；运行中 `steer` 模式下 `/` 开头消息自动排队不插话。
+- **三端原生执行**：Claude 与 Antigravity 走首字符 `/` 原文直通（会话元数据走系统提示通道；Antigravity 仅在斜杠回合注入本轮最小增量，不重复叠加基础提示）；Codex 通过 `skills/list` 命中已启用技能后以结构化 `UserInput::Skill` 注入，并改写首词为 `$skill-name`（同时保留手打 `$skill-name` 兼容）。
+- **统一拦截**：未命中 Bridge 内建命令与指令目录的未知 `/xxx` 在合批后由 Bridge 显式拦截提示（不消耗模型回合、不孤立前序附件）；`/clear`、`/model`、`/effort` 等冲突或纯 TUI 指令给出 Bridge 替代引导。以 `/` 开头的普通路径（如 `/Users/...`）不会被识别为斜杠命令；访问控制仍在 run-flow 生效。
 
 ## 回复展示与 COT
 

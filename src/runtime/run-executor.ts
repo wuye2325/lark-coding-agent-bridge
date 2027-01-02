@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions, AgentSteerOptions } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions, AgentSkillInput, AgentSteerOptions } from '../agent/types';
 import type { CallbackRegistryStore, CallbackRunContext } from '../card/callback-registry';
 import type { TerminalActionDeclaration } from '../card/terminal-actions';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
@@ -31,6 +31,7 @@ export interface SubmitRunInput {
   model?: string;
   reasoningEffort?: string;
   images?: readonly string[];
+  skills?: readonly AgentSkillInput[];
   stopGraceMs?: number;
   appendSystemPrompt?: string;
   lastSystemPromptHash?: string;
@@ -137,6 +138,7 @@ export class RunExecutor {
       model: input.model,
       reasoningEffort: input.reasoningEffort,
       images: input.images,
+      ...(input.skills && input.skills.length > 0 ? { skills: input.skills } : {}),
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
       accessMode: input.policy.accessMode,

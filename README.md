@@ -186,7 +186,11 @@ DMs do not require an @ mention. Groups and topic groups require `@bot` by defau
 
 ### Custom slash commands and Codex skills
 
-Claude profiles can pass eligible standalone custom slash commands such as `/implement` to the local CLI. Codex profiles use non-interactive `codex exec`: only built-in bridge commands are handled as `/...` commands in Lark, and unknown slash commands receive direct guidance instead of being forwarded as ordinary prompts. To explicitly invoke a Codex skill from Lark, send `$skill-name` (for example, `$retro`). The `/skills` picker is available in the interactive Codex terminal, not as a Lark command.
+Claude, Antigravity, and Codex profiles all support invoking `/<skill>` (including `disable-model-invocation: true` skills and supported CLI built-in commands) from Lark:
+
+- **Unified matching & batching**: after stripping `@bot` and attachment placeholders, only leading `/command` tokens match. Same-sender attachments/follow-up text within the 600ms debounce window merge into the same slash turn; multiple slash commands split and run sequentially; slash messages always queue instead of steering an active turn.
+- **Native execution per agent**: Claude and Antigravity pass the command verbatim starting with `/` (metadata travels via the system prompt channel; Antigravity sends only a minimal per-turn delta to avoid stacking the base prompt). Codex resolves enabled skills via `skills/list`, attaches structured `UserInput::Skill` items alongside context/images, and rewrites the leading token to `$skill-name` (direct `$skill-name` input stays compatible).
+- **Consistent rejection**: unknown `/xxx` commands (after one rescan) and conflicting/TUI-only CLI commands (`/clear`, `/model`, `/effort`, etc.) are blocked by the bridge with guidance and zero model tokens. Plain paths such as `/Users/...` are not treated as slash commands.
 
 ## Reply Display and COT
 

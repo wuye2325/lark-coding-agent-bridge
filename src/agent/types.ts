@@ -54,6 +54,11 @@ export type AgentEvent =
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 
+export interface AgentSkillInput {
+  readonly name: string;
+  readonly path: string;
+}
+
 export interface AgentRunOptions {
   runId: string;
   prompt: string;
@@ -68,6 +73,8 @@ export interface AgentRunOptions {
    */
   reasoningEffort?: string;
   images?: readonly string[];
+  /** Structured skill invocations (e.g. Codex `UserInput::Skill`). */
+  skills?: readonly AgentSkillInput[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
   accessMode?: import('../config/permissions').AccessMode;
@@ -100,6 +107,8 @@ export interface AgentSteerOptions {
    * only inject text ignore this; the prompt already carries attachment paths.
    */
   images?: readonly string[];
+  /** Structured skill invocations (e.g. Codex `UserInput::Skill`). */
+  skills?: readonly AgentSkillInput[];
 }
 
 export interface AgentRun {

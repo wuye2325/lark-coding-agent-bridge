@@ -9,7 +9,7 @@ import {
   terminateProcessTree,
   type SpawnedProcessByStdio,
 } from '../../platform/spawn';
-import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
+import type { AgentEvent, AgentRun, AgentSkillInput, AgentSteerOptions } from '../types';
 import {
   CodexAppServerEventTranslator,
   errorText,
@@ -28,6 +28,7 @@ export interface CodexAppServerOptions {
   reasoningEffort?: string;
   configOverrides?: readonly string[];
   threadId?: string;
+  skills?: readonly AgentSkillInput[];
   images?: readonly string[];
   prompt: string;
   systemPromptHash?: string;
@@ -456,6 +457,11 @@ export class CodexAppServerRun implements AgentRun {
 
       const input: unknown[] = [
         { type: 'text', text: this.opts.prompt, text_elements: [] },
+        ...(this.opts.skills ?? []).map((skill) => ({
+          type: 'skill',
+          name: skill.name,
+          path: skill.path,
+        })),
         ...(this.opts.images ?? []).map((path) => ({ type: 'localImage', path })),
       ];
       this.turnStartPromise = this.request('turn/start', {

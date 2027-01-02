@@ -5,6 +5,7 @@ import { log } from '../../core/logger';
 import { mergeProcessEnv } from '../../platform/spawn';
 import { SpawnFailed } from '../../runtime/errors';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
+import { defaultCommandCatalog } from '../command-catalog';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import {
   AgentPreflightError,
@@ -30,6 +31,10 @@ export interface AntigravityAdapterOptions {
   imageInlineMaxBytes?: number;
   authCacheTtlMs?: number;
   larkChannel?: LarkChannelEnvContext;
+  onAvailableCommands?: (
+    cwd: string,
+    commands: readonly { name: string; description?: string }[],
+  ) => void;
 }
 
 export class AntigravityAdapter implements AgentAdapter {
@@ -42,6 +47,9 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly imageInlineMaxBytes: number | undefined;
   private readonly authCacheTtlMs: number;
   private readonly larkChannel: LarkChannelEnvContext | undefined;
+  private readonly onAvailableCommands:
+    | ((cwd: string, commands: readonly { name: string; description?: string }[]) => void)
+    | undefined;
   private resolvedBinary: string | undefined;
   private authVerifiedCache: { binary: string; expiresAt: number } | undefined;
   private botIdentity: AgentBotIdentity | undefined;
@@ -53,6 +61,7 @@ export class AntigravityAdapter implements AgentAdapter {
     this.imageInlineMaxBytes = opts.imageInlineMaxBytes;
     this.authCacheTtlMs = opts.authCacheTtlMs ?? DEFAULT_AUTH_CACHE_TTL_MS;
     this.larkChannel = opts.larkChannel;
+    this.onAvailableCommands = opts.onAvailableCommands;
   }
 
   setBotIdentity(identity: AgentBotIdentity): void {
@@ -150,10 +159,20 @@ export class AntigravityAdapter implements AgentAdapter {
       throw new Error('cwd is required for AntigravityAdapter.run');
     }
     const binary = this.resolvedBinary ?? this.savedBinaryPath ?? 'agy';
-    const systemPrompt =
-      buildBridgeSystemPrompt(this.botIdentity) +
-      (opts.appendSystemPrompt ? `\n\n${opts.appendSystemPrompt}` : '');
+    // Keep base system prompt hash isolated from per-turn slash deltas so agy
+    // never re-appends the full base prompt across resumes.
+    const systemPrompt = buildBridgeSystemPrompt(this.botIdentity);
     const systemPromptHash = createHash('sha256').update(systemPrompt).digest('hex');
+    const cwd = opts.cwd;
+    const onAvailableCommands = (
+      commands: readonly { name: string; description?: string }[],
+    ): void => {
+      if (this.onAvailableCommands) {
+        this.onAvailableCommands(cwd, commands);
+        return;
+      }
+      defaultCommandCatalog.recordAntigravityRuntimeCommands(cwd, commands);
+    };
 
     const envOverrides: NodeJS.ProcessEnv = {
       ...buildLarkChannelEnv(this.larkChannel, opts.callbackToken),
@@ -162,7 +181,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
     return new AntigravityAcpRun({
       binary,
-      cwd: opts.cwd,
+      cwd,
       accessMode: opts.accessMode ?? this.defaultAccessMode,
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
@@ -175,6 +194,8 @@ export class AntigravityAdapter implements AgentAdapter {
       systemPrompt,
       systemPromptHash,
       ...(opts.lastSystemPromptHash ? { lastSystemPromptHash: opts.lastSystemPromptHash } : {}),
+      ...(opts.appendSystemPrompt ? { turnSystemPromptDelta: opts.appendSystemPrompt } : {}),
+      onAvailableCommands,
       env: mergeProcessEnv(process.env, envOverrides),
       stopGraceMs: opts.stopGraceMs ?? this.defaultStopGraceMs,
       runId: opts.runId,

@@ -8,7 +8,7 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 ## bridge_context
 
-每条普通消息的 user message 顶部会带一个 \`<bridge_context>\` 块；Claude profile 收到符合条件的单条用户斜杠命令时，CLI 会先展开该命令，这个块改由系统提示提供。Codex 与 Antigravity profile 的普通 user message 始终包含该块：
+每条普通消息的 user message 顶部会带一个 \`<bridge_context>\` 块；Claude 与 Antigravity profile 收到符合条件的 **Agent 斜杠指令** 时，CLI 会直接展开首字符为 \`/\` 的命令，会话元数据改由系统提示提供（Antigravity 仅在斜杠回合追加本轮最小增量，不重复发送基础提示）。Codex profile 的普通 user message 始终包含该块，命中技能时会附带原生结构化技能项：
 
 \`\`\`
 <bridge_context>
@@ -27,10 +27,10 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 
 ## 命令和技能
 
-- Bridge 内置的斜杠命令（如 \`/new\`、\`/reset\`、\`/cd\`）在送入 agent 前由 Bridge 处理。
-- Claude profile 可把符合条件的单条用户 \`/命令\` 交给 Claude CLI 展开。
-- Codex profile 通过非交互的 \`codex app-server\` 运行，Antigravity profile 通过非交互的 \`agy acp\` 运行；飞书消息中的 \`/命令\` 不会打开交互式命令菜单。Bridge 未识别的斜杠命令会直接提示用户，不会作为普通任务转发。
-- Codex 技能仅在用户消息中出现明确调用格式时加载；不要因本段说明或普通任务自动调用。飞书端的格式见 \`/help\`；\`/skills\` 选择器仅在 Codex 交互终端中使用。
+- **Bridge 内建命令**（如 \`/new\`、\`/reset\`、\`/cd\`）在送入 agent 前由 Bridge 处理，同名时优先于底层 CLI 指令。
+- Claude、Antigravity 与 Codex 三端均支持在飞书侧输入 \`/<skill>\` 调用工作区与全局技能（含仅限用户显式触发的技能）以及有效的 CLI 原生指令。
+- Claude 与 Antigravity 走首字符 \`/\` 原文直通（元数据走系统提示通道）；Codex 通过 \`skills/list\` 命中已启用技能后以结构化技能项注入，并保留既有美元符号前缀调用兼容；未命中 Bridge 内建命令与指令目录的 \`/xxx\` 以及冲突/纯 TUI 指令（如 \`/clear\`、\`/model\`、\`/effort\`）由 Bridge 统一拦截并提示。
+- \`/skills\` 选择器仅在交互终端中使用；飞书端命令见 \`/help\`。
 
 ## 与其他 bot 协作（bot-at-bot）
 

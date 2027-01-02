@@ -1022,6 +1022,43 @@ describe('CodexAdapter app-server process contract', () => {
       /failed to spawn codex|spawn returned no pid|codex exited with code/,
     );
   });
+
+  it('sends structured UserInput::Skill items alongside text and localImage in turn/start', async () => {
+    const fake = await createFakeAppServer({
+      threadId: 'thread-skill',
+      turnId: 'turn-skill',
+      notifications: [
+        { method: 'turn/completed', params: { turn: { id: 'turn-skill', status: 'completed' } } },
+      ],
+    });
+    cleanup.push(fake.dir);
+    const cwd = await realpath(fake.dir);
+    const imgPath = join(cwd, 'shot.png');
+    await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const run = new CodexAdapter({
+      binary: fake.path,
+      profileStateDir: fake.dir,
+      sandbox: 'read-only',
+    }).run({
+      runId: 'run-skill',
+      prompt: '$retro 检查截图',
+      cwd,
+      skills: [{ name: 'retro', path: '/repo/.agents/skills/retro/SKILL.md' }],
+      images: [imgPath],
+    });
+
+    const events = await collect(run.events);
+    expect(events.at(-1)).toMatchObject({ type: 'done', threadId: 'thread-skill', terminationReason: 'normal' });
+
+    const record = await readRecord(fake.recordPath);
+    const turnStart = record.requests.find((r) => r.method === 'turn/start');
+    expect(turnStart?.params?.input).toEqual([
+      expect.objectContaining({ type: 'text', text_elements: [] }),
+      { type: 'skill', name: 'retro', path: '/repo/.agents/skills/retro/SKILL.md' },
+      { type: 'localImage', path: imgPath },
+    ]);
+  });
 });
 
 async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]> {

@@ -10,7 +10,7 @@ import {
   resolveReasoningLevels,
 } from '../agent/claude-models';
 import { resolveAntigravityModelForRun } from '../agent/antigravity-catalog';
-import type { AgentEvent } from '../agent/types';
+import type { AgentEvent, AgentSkillInput } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
 import {
@@ -50,6 +50,7 @@ export interface StartRunFlowInput {
   now: number;
   stopGraceMs?: number;
   appendSystemPrompt?: string;
+  skills?: readonly AgentSkillInput[];
   onSessionReset?: (message: string) => Promise<void>;
   observability?: {
     profile: string;
@@ -241,6 +242,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
           : undefined,
       stopGraceMs: input.stopGraceMs,
       ...(input.appendSystemPrompt ? { appendSystemPrompt: input.appendSystemPrompt } : {}),
+      ...(input.skills && input.skills.length > 0 ? { skills: input.skills } : {}),
       ...((input.scope.source === 'im' || input.scope.source === 'card') && input.scope.chatId ? {
         callbackContext: { chatId: input.scope.chatId, operatorOpenId: input.scope.actorId, agentId: input.capability.agentId },
       } : {}),

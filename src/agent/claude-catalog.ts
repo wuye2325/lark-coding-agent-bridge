@@ -42,8 +42,15 @@ export interface ClaudeModelPickerConfig {
   replaceBuiltInOptions: boolean;
 }
 
+export interface ClaudeDynamicCommandEntry {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+}
+
 export interface ClaudeCatalogDiscoveryOptions {
   binaryPath?: string;
+  cwd?: string;
   settingsPath?: string;
   managedSettingsPath?: string;
   cachePath?: string;
@@ -154,16 +161,8 @@ function readJsonFile(path: string): unknown {
   }
 }
 
-/**
- * Parse `claude -p --input-format stream-json --output-format stream-json`
- * stdout and extract the `control_response` model list.
- * Deduplicates strictly by `value` (never `displayName`).
- */
-export function parseClaudeInitializeResponse(
-  rawStdout: string,
-): { defaultModel?: string; models: ClaudeDynamicModelEntry[] } | undefined {
-  let matchedModels: unknown[] | undefined;
-  let fallbackModels: unknown[] | undefined;
+function extractClaudeInitializePayload(rawStdout: string): Record<string, unknown> | undefined {
+  let fallback: Record<string, unknown> | undefined;
 
   for (const rawLine of rawStdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -183,16 +182,60 @@ export function parseClaudeInitializeResponse(
       response?.response && typeof response.response === 'object'
         ? (response.response as Record<string, unknown>)
         : response;
-    if (!inner || !Array.isArray(inner.models)) continue;
+    if (!inner || (!Array.isArray(inner.models) && !Array.isArray(inner.commands))) continue;
     const reqId = response?.request_id ?? parsed.request_id;
-    if (reqId === 'bridge-models') {
-      matchedModels = inner.models;
-      break;
-    }
-    fallbackModels ??= inner.models;
+    if (reqId === 'bridge-models') return inner;
+    fallback ??= inner;
   }
 
-  const rawModels = matchedModels ?? fallbackModels;
+  return fallback;
+}
+
+/**
+ * Parse `claude -p --input-format stream-json --output-format stream-json`
+ * stdout and extract the `control_response` command list (skills + CLI built-ins).
+ */
+export function parseClaudeInitializeCommands(
+  rawStdout: string,
+): ClaudeDynamicCommandEntry[] | undefined {
+  const inner = extractClaudeInitializePayload(rawStdout);
+  if (!inner || !Array.isArray(inner.commands)) return undefined;
+
+  const seen = new Set<string>();
+  const commands: ClaudeDynamicCommandEntry[] = [];
+  for (const item of inner.commands) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawName = typeof rec.name === 'string' ? rec.name.trim().replace(/^\//, '') : '';
+    if (!rawName || seen.has(rawName)) continue;
+    seen.add(rawName);
+    const description =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? rec.description.trim()
+        : undefined;
+    const argumentHint =
+      typeof rec.argumentHint === 'string' && rec.argumentHint.trim()
+        ? rec.argumentHint.trim()
+        : undefined;
+    commands.push({
+      name: rawName,
+      ...(description ? { description } : {}),
+      ...(argumentHint ? { argumentHint } : {}),
+    });
+  }
+  return commands;
+}
+
+/**
+ * Parse `claude -p --input-format stream-json --output-format stream-json`
+ * stdout and extract the `control_response` model list.
+ * Deduplicates strictly by `value` (never `displayName`).
+ */
+export function parseClaudeInitializeResponse(
+  rawStdout: string,
+): { defaultModel?: string; models: ClaudeDynamicModelEntry[] } | undefined {
+  const inner = extractClaudeInitializePayload(rawStdout);
+  const rawModels = inner && Array.isArray(inner.models) ? inner.models : undefined;
   if (!rawModels) return undefined;
 
   let defaultModel: string | undefined;
@@ -330,9 +373,10 @@ export function readClaudeModelPicker(opts?: ClaudeCatalogDiscoveryOptions): Cla
  * prompt, persisting a session, loading MCP servers, or triggering hooks /
  * auth helper popups.
  */
-export function probeClaudeInitializeModels(
-  opts?: ClaudeCatalogDiscoveryOptions,
-): Promise<{ defaultModel?: string; models: ClaudeDynamicModelEntry[] }> {
+function probeClaudeInitialize<T>(
+  opts: ClaudeCatalogDiscoveryOptions | undefined,
+  parse: (rawStdout: string) => T | undefined,
+): Promise<T> {
   const binary = opts?.binaryPath ?? 'claude';
   const env: NodeJS.ProcessEnv = {
     ...(opts?.env ?? process.env),
@@ -359,6 +403,7 @@ export function probeClaudeInitializeModels(
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
     const child = spawnProcess(binary, args, {
+      ...(opts?.cwd ? { cwd: opts.cwd } : {}),
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -390,7 +435,7 @@ export function probeClaudeInitializeModels(
       killTimer.unref?.();
     };
 
-    const finishOk = (result: { defaultModel?: string; models: ClaudeDynamicModelEntry[] }): void => {
+    const finishOk = (result: T): void => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -414,8 +459,8 @@ export function probeClaudeInitializeModels(
     child.stdout?.on('data', (chunk: Buffer | string) => {
       stdout += String(chunk);
       if (!settled && stdout.includes('"control_response"')) {
-        const parsed = parseClaudeInitializeResponse(stdout);
-        if (parsed) finishOk(parsed);
+        const parsed = parse(stdout);
+        if (parsed !== undefined) finishOk(parsed);
       }
     });
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -424,8 +469,8 @@ export function probeClaudeInitializeModels(
     child.once('error', (err) => finishErr(err));
     child.once('close', (code) => {
       if (settled) return;
-      const parsed = parseClaudeInitializeResponse(stdout);
-      if (parsed) {
+      const parsed = parse(stdout);
+      if (parsed !== undefined) {
         finishOk(parsed);
         return;
       }
@@ -447,6 +492,19 @@ export function probeClaudeInitializeModels(
       finishErr(err);
     }
   });
+}
+
+export function probeClaudeInitializeModels(
+  opts?: ClaudeCatalogDiscoveryOptions,
+): Promise<{ defaultModel?: string; models: ClaudeDynamicModelEntry[] }> {
+  return probeClaudeInitialize(opts, parseClaudeInitializeResponse);
+}
+
+/** Probe Claude Code's available commands/skills (including `disable-model-invocation: true`). */
+export function probeClaudeInitializeCommands(
+  opts?: ClaudeCatalogDiscoveryOptions,
+): Promise<ClaudeDynamicCommandEntry[]> {
+  return probeClaudeInitialize(opts, parseClaudeInitializeCommands);
 }
 
 function readDiskCache(path: string): StoredClaudeCatalogCache | undefined {

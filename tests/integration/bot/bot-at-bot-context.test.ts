@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, AgentRun, AgentRunOptions } from '../../../src/agent/types.js';
+import type { CommandCatalogProvider } from '../../../src/agent/command-catalog.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
@@ -237,10 +238,18 @@ describe('sender identity in bridge_context', () => {
 });
 
 describe('Codex slash command feedback', () => {
-  it('answers an unsupported slash command without forwarding it or dropping queued text', async () => {
+  it('blocks an unknown slash command batch in flush without orphaning queued text', async () => {
     const h = await createHarness();
     h.profileConfig.agentKind = 'codex';
-    await startTestBridge(h);
+    const commandCatalog: CommandCatalogProvider = {
+      async listCommands() {
+        return { ok: true, commands: [] };
+      },
+      async resolveCommand() {
+        return { status: 'unknown' };
+      },
+    };
+    await startTestBridge(h, { commandCatalog });
 
     await h.channel.handlers.message?.(
       message({
@@ -257,13 +266,61 @@ describe('Codex slash command feedback', () => {
       }),
     );
 
-    await waitFor(() => h.agent.runOptions.length === 1);
+    await waitFor(() =>
+      h.channel.sent.some((sent) => JSON.stringify(sent.content).includes('未找到命令或技能')),
+    );
 
-    expect(h.agent.runOptions[0]?.prompt).toContain('请继续处理前一条消息');
-    expect(h.agent.runOptions[0]?.prompt).not.toContain('/retro');
+    expect(h.agent.runOptions).toHaveLength(0);
     expect(
-      h.channel.sent.some((sent) => JSON.stringify(sent.content).includes('$retro')),
+      h.channel.sent.some((sent) => JSON.stringify(sent.content).includes('/retro')),
     ).toBe(true);
+  });
+
+  it('injects UserInput::Skill and rewrites leading token to $retro when catalog resolves an enabled skill', async () => {
+    const h = await createHarness();
+    h.profileConfig.agentKind = 'codex';
+    const commandCatalog: CommandCatalogProvider = {
+      async listCommands() {
+        return {
+          ok: true,
+          commands: [{
+            name: 'retro',
+            description: 'Weekly retro',
+            source: 'repo',
+            path: '/repo/.agents/skills/retro/SKILL.md',
+            enabled: true,
+          }],
+        };
+      },
+      async resolveCommand() {
+        return {
+          status: 'found',
+          canonicalName: 'retro',
+          entry: {
+            name: 'retro',
+            description: 'Weekly retro',
+            source: 'repo',
+            path: '/repo/.agents/skills/retro/SKILL.md',
+            enabled: true,
+          },
+        };
+      },
+    };
+    await startTestBridge(h, { commandCatalog });
+
+    await h.channel.handlers.message?.(
+      message({
+        messageId: 'om_known_slash',
+        content: '/retro',
+        rawSenderType: 'user',
+      }),
+    );
+
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(h.agent.runOptions[0]?.skills).toEqual([
+      { name: 'retro', path: '/repo/.agents/skills/retro/SKILL.md' },
+    ]);
+    expect(h.agent.runOptions[0]?.prompt).toContain('$retro');
   });
 });
 
@@ -519,19 +576,23 @@ async function createHarness(options: { agentEvents?: FakeAgentEvents } = {}): P
   };
 }
 
-async function startTestBridge(h: {
-  profileConfig: ReturnType<typeof createDefaultProfileConfig>;
-  agent: FakeAgentAdapter;
-  sessions: SessionStore;
-  workspaces: WorkspaceStore;
-  controls: ReturnType<typeof createControls>;
-}): Promise<void> {
+async function startTestBridge(
+  h: {
+    profileConfig: ReturnType<typeof createDefaultProfileConfig>;
+    agent: FakeAgentAdapter;
+    sessions: SessionStore;
+    workspaces: WorkspaceStore;
+    controls: ReturnType<typeof createControls>;
+  },
+  opts: { commandCatalog?: CommandCatalogProvider } = {},
+): Promise<void> {
   const bridge = await startChannel({
     cfg: h.profileConfig,
     agent: h.agent,
     sessions: h.sessions,
     workspaces: h.workspaces,
     controls: h.controls,
+    ...(opts.commandCatalog ? { commandCatalog: opts.commandCatalog } : {}),
   });
   cleanups.push(() => bridge.disconnect());
 }

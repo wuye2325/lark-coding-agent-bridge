@@ -138,6 +138,7 @@ import { isMeetingNo } from '../meeting/api';
 import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
+import { cleanMessageForSlash } from '../bot/slash-routing';
 
 export interface Controls {
   profile: string;
@@ -230,7 +231,6 @@ const RESUME_CANDIDATE_TTL_MS = 10 * 60 * 1000;
 const resumeCandidates = new Map<string, ResumeCandidate>();
 const AUDIT_SAFE_COMMAND_REPLY = '命令已处理。';
 const RESUME_APPLIED_REPLY = '已完成，请继续发送下一条消息。';
-const CODEX_SLASH_COMMAND_RE = /^\/[A-Za-z0-9][\w:-]*(?:\s|$)/;
 
 const handlers: Record<string, Handler> = {
   '/new': handleNew,
@@ -285,7 +285,15 @@ function isAdminCommand(cmd: string): boolean {
 }
 
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
-  const trimmed = ctx.msg.content.trim();
+  const trimmed = cleanMessageForSlash(
+    {
+      content: ctx.msg.content,
+      resources: ctx.msg.resources ?? [],
+      mentionedBot: ctx.msg.mentionedBot,
+      mentions: ctx.msg.mentions,
+    },
+    ctx.channel.botIdentity,
+  );
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
   const cmd = (parts[0] ?? '').toLowerCase();
@@ -310,30 +318,6 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
     reportMetric('command_fail', 1, { step: 'dispatch' });
     await reply(ctx, `⚠️ 执行 \`${cmd}\` 失败，请稍后重试或查看日志。`);
   }
-  return true;
-}
-
-/** 提示未识别的 Codex 斜杠命令，但不把提示当作控制命令处理。 */
-export async function tryHandleUnsupportedCodexSlashCommand(
-  ctx: CommandContext,
-): Promise<boolean> {
-  if (ctx.controls.profileConfig.agentKind !== 'codex') return false;
-  if (ctx.msg.rawContentType === 'interactive') return false;
-  const senderType = (
-    ctx.msg.raw as { sender?: { sender_type?: unknown } } | undefined
-  )?.sender?.sender_type;
-  if (senderType === 'app' || senderType === 'bot') return false;
-  const trimmed = ctx.msg.content.trim();
-  if (!CODEX_SLASH_COMMAND_RE.test(trimmed)) return false;
-  const rawCmd = trimmed.split(/\s+/)[0] ?? '';
-  if (handlers[rawCmd.toLowerCase()]) return false;
-
-  await reply(
-    ctx,
-    `未知的 Codex / Bridge 命令：\`${rawCmd}\`。\n\n` +
-      'Bridge 命令请用 `/help` 查看。若要调用 Codex 技能，请把前缀改成 `$` 后重发（如 `$retro`）；' +
-      '也可在 Codex 交互终端使用 `/skills` 选择技能。',
-  );
   return true;
 }
 
