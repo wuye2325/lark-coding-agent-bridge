@@ -8,6 +8,8 @@ import type {
   MeetingConfig,
   MeetingPreflight,
   MeetingsView,
+  SlashCommandsConfig,
+  SlashSyncResponse,
   UserAuthStatus,
   UserChat,
 } from "@/lib/types";
@@ -39,6 +41,7 @@ export function ConfigView({ profile }: { profile: string }) {
   const [cfg, setCfg] = useState<ConfigData | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [savedSlashSnapshot, setSavedSlashSnapshot] = useState<string>("");
   // chat_id → display name, for the allowed-chats list. Seeded from the bot's
   // known chats and topped up with names captured when adding from the picker.
   const [chatNames, setChatNames] = useState<Record<string, string>>({});
@@ -47,6 +50,7 @@ export function ConfigView({ profile }: { profile: string }) {
     apiGet<ConfigData>(`/api/config?profile=${encodeURIComponent(profile)}`)
       .then((c) => {
         setCfg(c);
+        setSavedSlashSnapshot(JSON.stringify(c.slashCommands));
         setError(null);
       })
       .catch((e) => setError(String(e.message ?? e)));
@@ -87,6 +91,7 @@ export function ConfigView({ profile }: { profile: string }) {
       const next = await apiPost<ConfigData>(`/api/config?profile=${encodeURIComponent(profile)}`, {
         mode: cfg.mode,
         meeting: cfg.meeting,
+        slashCommands: cfg.slashCommands,
         model: cfg.model,
         ...(cfg.reasoningEffort ? { reasoningEffort: cfg.reasoningEffort } : {}),
         messageReply: cfg.messageReply,
@@ -100,6 +105,7 @@ export function ConfigView({ profile }: { profile: string }) {
         larkCliIdentity: cfg.larkCliIdentity,
       });
       setCfg(next);
+      setSavedSlashSnapshot(JSON.stringify(next.slashCommands));
       toast.success(next.live ? "已保存，立即生效" : "已保存，下次启动该 profile 生效");
     } catch (e) {
       toast.error(String((e as Error).message ?? e));
@@ -256,6 +262,14 @@ export function ConfigView({ profile }: { profile: string }) {
         onChange={(next) => set("meeting", next)}
       />
 
+      <SlashCommandsCard
+        profile={profile}
+        live={Boolean(cfg.live)}
+        dirty={JSON.stringify(cfg.slashCommands) !== savedSlashSnapshot}
+        cfg={cfg.slashCommands}
+        onChange={(next) => set("slashCommands", next)}
+      />
+
       <Card>
         <CardHeader><CardTitle>访问控制</CardTitle></CardHeader>
         <CardContent className="space-y-4">
@@ -387,6 +401,130 @@ function MeetingPreflightPanel({ pre, checking, onRecheck }: {
         <p className="text-xs text-muted-foreground">未订阅也可用：会自动降级为轮询，只是字幕慢几秒。</p>
       </div>
     </div>
+  );
+}
+
+function parseSkillListInput(text: string): string[] | undefined {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of text.split(/[,\n，]+/)) {
+    const clean = part.trim().replace(/^\/+/, "");
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function SlashCommandsCard({
+  profile,
+  live,
+  dirty,
+  cfg,
+  onChange,
+}: {
+  profile: string;
+  live: boolean;
+  dirty: boolean;
+  cfg: SlashCommandsConfig;
+  onChange: (next: SlashCommandsConfig) => void;
+}) {
+  const [syncing, setSyncing] = useState(false);
+  const [includeText, setIncludeText] = useState((cfg.include ?? []).join(", "));
+  const [excludeText, setExcludeText] = useState((cfg.exclude ?? []).join(", "));
+  const includeKey = JSON.stringify(cfg.include ?? []);
+  const excludeKey = JSON.stringify(cfg.exclude ?? []);
+
+  useEffect(() => {
+    setIncludeText((cfg.include ?? []).join(", "));
+    setExcludeText((cfg.exclude ?? []).join(", "));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile]);
+
+  useEffect(() => {
+    const parsed = JSON.stringify(parseSkillListInput(includeText) ?? []);
+    if (parsed !== includeKey) setIncludeText((cfg.include ?? []).join(", "));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [includeKey]);
+
+  useEffect(() => {
+    const parsed = JSON.stringify(parseSkillListInput(excludeText) ?? []);
+    if (parsed !== excludeKey) setExcludeText((cfg.exclude ?? []).join(", "));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [excludeKey]);
+
+  function updateList(key: "include" | "exclude", text: string) {
+    if (key === "include") setIncludeText(text);
+    else setExcludeText(text);
+    const list = parseSkillListInput(text);
+    const next: SlashCommandsConfig = { ...cfg };
+    if (list) next[key] = list;
+    else delete next[key];
+    onChange(next);
+  }
+
+  async function syncNow() {
+    setSyncing(true);
+    try {
+      const res = await apiPost<SlashSyncResponse>(
+        `/api/slash-commands/sync?profile=${encodeURIComponent(profile)}`,
+        {},
+      );
+      if (res.missingPermission) toast.warning(res.summary);
+      else if (res.ok) toast.success(res.summary);
+      else toast.error(res.summary);
+    } catch (e) {
+      toast.error(String((e as Error).message ?? e));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex-row items-center justify-between">
+        <CardTitle>飞书 / 斜杠面板同步</CardTitle>
+        <Button size="sm" variant="outline" disabled={!live || syncing} onClick={syncNow}>
+          {syncing ? "同步中…" : "立即同步 / 面板"}
+        </Button>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <Field
+          label="同步模式"
+          hint="面板仅置顶保留 5-6 条高频内建命令；默认只同步基准工作区项目技能，不随单聊 /cd 变动。"
+        >
+          <SelectRow
+            value={cfg.mode}
+            onChange={(v) => onChange({ ...cfg, mode: v as SlashCommandsConfig["mode"] })}
+            options={[
+              ["repo", "项目技能（默认）"],
+              ["all", "全量技能（最多 100 条）"],
+              ["off", "仅内建命令"],
+            ]}
+          />
+        </Field>
+        <Field label="置顶白名单（include，逗号分隔）" hint="在项目技能或全量模式下优先装入这些技能（可含安全 CLI 内建指令）。">
+          <Input
+            value={includeText}
+            placeholder="例如：daily-log-refactor, compact"
+            onChange={(e) => updateList("include", e.target.value)}
+          />
+        </Field>
+        <Field label="隐藏黑名单（exclude，逗号分隔）" hint="仅从飞书 / 面板隐藏，不影响手动输入触发。">
+          <Input
+            value={excludeText}
+            placeholder="例如：internal-debug"
+            onChange={(e) => updateList("exclude", e.target.value)}
+          />
+        </Field>
+        {dirty && live && (
+          <p className="text-xs text-primary">有未保存的改动；请先点底部「保存」（保存后会自动同步），再点右上角「立即同步」。</p>
+        )}
+        {!live && (
+          <p className="text-xs text-muted-foreground">该 profile 当前未在线；保存后下次启动生效，启动后可点右上角按钮立即同步。</p>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -734,6 +872,7 @@ function BotChatsPane({ profile, open, added, onPick }: {
 }) {
   const [chats, setChats] = useState<KnownChat[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [savedSlashSnapshot, setSavedSlashSnapshot] = useState<string>("");
 
   useEffect(() => {
     if (!open) return;
@@ -792,6 +931,7 @@ function MyChatsPane({ profile, open, added, onPick }: {
   const [query, setQuery] = useState("");
   const [listing, setListing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [savedSlashSnapshot, setSavedSlashSnapshot] = useState<string>("");
   const [login, setLogin] = useState<DeviceLogin | null>(null);
   const [busy, setBusy] = useState(false);
   // A chat we couldn't add yet because the add-member scope was missing; retried

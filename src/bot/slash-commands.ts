@@ -1,13 +1,123 @@
 import type { LarkChannel } from '@larksuite/channel';
-import type { AgentKind } from '../config/profile-schema';
+import {
+  defaultCommandCatalog,
+  type CommandCatalogEntry,
+  type CommandCatalogProvider,
+  type CommandCatalogSource,
+} from '../agent/command-catalog';
+import type { SlashCommandSyncSummary } from '../card/config-card';
+import type {
+  AgentKind,
+  ProfileConfig,
+  SlashCommandsConfig,
+  SlashCommandsSyncMode,
+} from '../config/profile-schema';
 import { log } from '../core/logger';
 import { hasSlashCommandScopes, SLASH_COMMAND_TENANT_SCOPES } from './app-scope';
+import {
+  emptySlashLedgerAppEntry,
+  SlashPanelLedgerStore,
+  type SlashLedgerAppEntry,
+} from './slash-panel-ledger';
+import { checkBlockedCliCommand } from './slash-routing';
 
 export { SLASH_COMMAND_TENANT_SCOPES };
 
 export const DEFAULT_SLASH_COMMAND_ICON = 'ai-agent_outlined';
+export const SKILL_SLASH_COMMAND_ICON = 'skill_outlined';
 export const DEFAULT_SLASH_COMMAND_TIMEOUT_MS = 15_000;
 export const DEFAULT_SLASH_COMMAND_ORDER_DELAY_MS = 1_100;
+
+/**
+ * Verified live against Feishu OpenAPI `POST /open-apis/application/v7/app_slash_commands`
+ * on 2027-01-02:
+ * - `command`: must match `^[a-z][a-z0-9_-]{0,31}$` (code 40000000 on violation; `-` and `_`
+ *   allowed, `:`, uppercase, `.` and length >= 33 rejected).
+ * - `description.default_value`: length must be <= 100 (code 40000000 at 128).
+ * - Quota: 100 slash commands per app.
+ */
+export const FEISHU_SLASH_COMMAND_MAX_COUNT = 100;
+export const FEISHU_SLASH_COMMAND_MAX_LEN = 32;
+export const FEISHU_SLASH_DESCRIPTION_MAX_LEN = 100;
+export const FEISHU_SLASH_DESCRIPTION_DISPLAY_MAX_LEN = Math.min(60, FEISHU_SLASH_DESCRIPTION_MAX_LEN);
+export const FEISHU_SLASH_COMMAND_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/** Retired pre-#37 built-in slash commands and their exact legacy copy for safe one-time migration. */
+export const LEGACY_RETIRED_BUILTIN_COMMANDS: Readonly<Record<string, { zhCn: string; enUs: string }>> =
+  Object.freeze({
+    config: { zhCn: '调整模型、回复方式与访问控制', enUs: 'Configure model, reply mode, and access' },
+    cd: { zhCn: '切换当前工作目录', enUs: 'Switch working directory' },
+    ws: { zhCn: '查看与管理命名工作目录', enUs: 'View and manage named workspaces' },
+    meeting: { zhCn: '控制智能体入会与会议问答', enUs: 'Manage in-meeting agent' },
+    timeout: { zhCn: '设置当前会话探活超时（分钟）', enUs: 'Set session idle timeout (minutes)' },
+    doctor: { zhCn: '自助诊断近期日志与运行故障', enUs: 'Diagnose recent logs and runtime issues' },
+    reconnect: { zhCn: '强制重连飞书长连接', enUs: 'Force reconnect Feishu WebSocket' },
+    ps: { zhCn: '列出本机运行中的所有 bot', enUs: 'List all running bots on this host' },
+    exit: { zhCn: '关闭指定运行中的 bot', enUs: 'Stop a running bot instance' },
+    account: { zhCn: '查看或更换飞书应用凭据', enUs: 'Inspect or switch Feishu app credentials' },
+    invite: { zhCn: '把用户、管理员或群加入白名单', enUs: 'Add users, admins, or chats to allowlist' },
+    remove: { zhCn: '从白名单移除用户、管理员或群', enUs: 'Remove users, admins, or chats from allowlist' },
+  });
+
+function normalizeSlashName(name: string): string {
+  return name.trim().replace(/^\/+/, '');
+}
+
+/** Return true when `name` satisfies Feishu's live slash command name contract. */
+export function validateFeishuSlashCommandName(name: string): boolean {
+  const clean = normalizeSlashName(name);
+  if (!clean || clean.length > FEISHU_SLASH_COMMAND_MAX_LEN) return false;
+  return FEISHU_SLASH_COMMAND_NAME_RE.test(clean);
+}
+
+/**
+ * 0-Token single-sentence description formatter for synced skills. Splits at
+ * newline first, then sentence boundaries without breaking version strings like
+ * `v1.2` or `SKILL.md`, and trims by Unicode code points.
+ */
+export function formatSkillSlashDescription(
+  name: string,
+  rawDescription?: string,
+  maxChars = FEISHU_SLASH_DESCRIPTION_DISPLAY_MAX_LEN,
+): string {
+  const cleanName = normalizeSlashName(name);
+  const limit = Math.max(2, Math.min(FEISHU_SLASH_DESCRIPTION_MAX_LEN, Math.floor(maxChars)));
+  const firstLine = (rawDescription ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .find(Boolean);
+  if (!firstLine) return `运行 /${cleanName} 技能`;
+
+  const sentenceMatch = /[。；;]|\.(?:\s|$)/.exec(firstLine);
+  const firstSentence = (sentenceMatch ? firstLine.slice(0, sentenceMatch.index) : firstLine)
+    .replace(/[。；;，,：:\s]+$/g, '')
+    .trim();
+  const base = firstSentence || firstLine;
+  const codePoints = Array.from(base);
+  if (codePoints.length <= limit) return base;
+  return `${codePoints.slice(0, limit - 1).join('')}…`;
+}
+
+/** Format up to `limit` skipped entries as compact `name:reason` strings for logs. */
+export function formatSkippedDetails(skipped: readonly SlashSkippedEntry[], limit = 10): string[] {
+  return skipped.slice(0, limit).map((s) => `${s.command}:${s.reason}`);
+}
+
+/**
+ * Fail-closed check for retired legacy Bridge built-ins: only matches when
+ * both name and stored default/i18n copy match the historical Bridge text.
+ */
+export function isLegacyBridgeBuiltin(item: SlashCommandItem): boolean {
+  const name = typeof item.command === 'string' ? item.command.trim().replace(/^\//, '') : '';
+  const expected = LEGACY_RETIRED_BUILTIN_COMMANDS[name];
+  if (!expected || !item.description) return false;
+  if (item.description.default_value !== expected.zhCn) return false;
+  const zh = item.description.i18n?.zh_cn;
+  if (zh !== undefined && zh !== expected.zhCn) return false;
+  const en = item.description.i18n?.en_us;
+  if (en !== undefined && en !== expected.enUs) return false;
+  return true;
+}
 
 const SLASH_ENDPOINT = '/open-apis/application/v7/app_slash_commands';
 const MISSING_PERMISSION_CODES = new Set(['99991640', '99991672']);
@@ -54,13 +164,56 @@ export interface SlashCommandItem {
   [key: string]: unknown;
 }
 
+export type SlashDeleteReason = 'removed-skill' | 'retired-builtin';
+
+export interface SlashDeleteTarget {
+  readonly command: string;
+  readonly commandId: string;
+  readonly reason: SlashDeleteReason;
+}
+
+export type SlashSkipReason =
+  | 'excluded'
+  | 'disabled'
+  | 'blocked-cli'
+  | 'invalid-name'
+  | 'external-conflict'
+  | 'quota-exceeded'
+  | 'not-found-include';
+
+export interface SlashSkippedEntry {
+  readonly command: string;
+  readonly reason: SlashSkipReason;
+}
+
+export interface SlashPanelSyncPlan {
+  readonly manifest: readonly SlashCommandSpec[];
+  readonly deleteTargets: readonly SlashDeleteTarget[];
+  readonly skipped: readonly SlashSkippedEntry[];
+  readonly builtinCount: number;
+  readonly skillCount: number;
+  readonly externalCount: number;
+  readonly managedTargetNames: readonly string[];
+}
+
 export interface SlashCommandSyncResult {
   readonly created: Array<{ command: string; commandId: string | null }>;
   readonly updated: Array<{ command: string; commandId: string | null }>;
+  readonly deleted: Array<{ command: string; commandId: string; reason: SlashDeleteReason }>;
   readonly existing: string[];
   readonly failed: Array<{ command: string; error: string; code?: string }>;
+  readonly commandIds: Record<string, string>;
   readonly missingPermission: boolean;
   readonly aborted: boolean;
+}
+
+export interface ProfileSlashSyncResult extends SlashCommandSyncResult {
+  readonly mode: SlashCommandsSyncMode;
+  readonly builtinCount: number;
+  readonly skillCount: number;
+  readonly externalCount: number;
+  readonly skipped: readonly SlashSkippedEntry[];
+  readonly catalogUnavailable: boolean;
 }
 
 interface LarkEnvelope<T> {
@@ -223,8 +376,9 @@ function unwrapEnvelope<T>(body: unknown, operation: string): T {
 }
 
 /**
- * Build the slash command manifest for a profile in top-to-bottom display order.
- * Omits duplicate alias `reset` and deprecated `doc` (both still work when typed).
+ * Build the streamlined built-in slash panel manifest (5-6 high-frequency
+ * entries) in top-to-bottom display order. Lower-frequency built-ins stay
+ * callable by typing them directly while freeing panel quota for skills.
  */
 export function buildSlashCommandManifest(opts?: {
   agentKind?: AgentKind;
@@ -250,12 +404,6 @@ export function buildSlashCommandManifest(opts?: {
       enUs: 'List and resume recent sessions',
     },
     {
-      command: 'config',
-      icon: 'skill_outlined',
-      zhCn: '调整模型、回复方式与访问控制',
-      enUs: 'Configure model, reply mode, and access',
-    },
-    {
       command: 'status',
       icon: 'ai-functions_outlined',
       zhCn: '查看当前会话与运行状态',
@@ -277,76 +425,6 @@ export function buildSlashCommandManifest(opts?: {
       zhCn: '查看使用帮助与命令清单',
       enUs: 'Show help and command list',
     },
-    {
-      command: 'cd',
-      icon: 'folder_outlined',
-      zhCn: '切换当前工作目录',
-      enUs: 'Switch working directory',
-    },
-    {
-      command: 'ws',
-      icon: 'folder_outlined',
-      zhCn: '查看与管理命名工作目录',
-      enUs: 'View and manage named workspaces',
-    },
-    ...(opts?.meetingEnabled === true
-      ? [
-          {
-            command: 'meeting',
-            icon: 'chat-ai_outlined',
-            zhCn: '控制智能体入会与会议问答',
-            enUs: 'Manage in-meeting agent',
-          },
-        ]
-      : []),
-    {
-      command: 'timeout',
-      icon: 'flag_outlined',
-      zhCn: '设置当前会话探活超时（分钟）',
-      enUs: 'Set session idle timeout (minutes)',
-    },
-    {
-      command: 'doctor',
-      icon: 'ai-functions_outlined',
-      zhCn: '自助诊断近期日志与运行故障',
-      enUs: 'Diagnose recent logs and runtime issues',
-    },
-    {
-      command: 'reconnect',
-      icon: 'ai-functions_outlined',
-      zhCn: '强制重连飞书长连接',
-      enUs: 'Force reconnect Feishu WebSocket',
-    },
-    {
-      command: 'ps',
-      icon: 'ai-functions_outlined',
-      zhCn: '列出本机运行中的所有 bot',
-      enUs: 'List all running bots on this host',
-    },
-    {
-      command: 'exit',
-      icon: 'clear_outlined',
-      zhCn: '关闭指定运行中的 bot',
-      enUs: 'Stop a running bot instance',
-    },
-    {
-      command: 'account',
-      icon: 'ai-agent_outlined',
-      zhCn: '查看或更换飞书应用凭据',
-      enUs: 'Inspect or switch Feishu app credentials',
-    },
-    {
-      command: 'invite',
-      icon: 'flag_outlined',
-      zhCn: '把用户、管理员或群加入白名单',
-      enUs: 'Add users, admins, or chats to allowlist',
-    },
-    {
-      command: 'remove',
-      icon: 'clear_outlined',
-      zhCn: '从白名单移除用户、管理员或群',
-      enUs: 'Remove users, admins, or chats from allowlist',
-    },
   ];
   return Object.freeze(entries);
 }
@@ -367,15 +445,220 @@ export async function listSlashCommands(
   return Array.isArray(data.items) ? (data.items as SlashCommandItem[]) : [];
 }
 
+const SKILL_SOURCE_ORDER: Readonly<Record<CommandCatalogSource, number>> = {
+  repo: 0,
+  user: 1,
+  plugin: 2,
+  system: 3,
+  'cli-builtin': 4,
+};
+
+const SKIP_REASON_LABELS: Readonly<Record<SlashSkipReason, string>> = {
+  excluded: '黑名单',
+  disabled: '已禁用',
+  'blocked-cli': 'CLI 冲突/保留指令',
+  'invalid-name': '命名不符合飞书限制',
+  'external-conflict': '与外部手工指令重名',
+  'quota-exceeded': '超出 100 条配额',
+  'not-found-include': '白名单未在目录中找到',
+};
+
+/**
+ * Compute the desired slash panel manifest, safe deletion list, external
+ * command quota deduction, and skipped diagnostics without performing I/O.
+ */
+export function planSlashPanelSync(input: {
+  builtins: readonly SlashCommandSpec[];
+  catalogEntries: readonly CommandCatalogEntry[];
+  catalogAvailable: boolean;
+  config: SlashCommandsConfig;
+  remoteItems: readonly SlashCommandItem[];
+  ledger?: SlashLedgerAppEntry;
+}): SlashPanelSyncPlan {
+  const { builtins, catalogEntries, catalogAvailable, config, remoteItems, ledger } = input;
+  const builtinNames = new Set(builtins.map((b) => b.command.trim().replace(/^\//, '')));
+
+  const remoteByName = new Map<string, SlashCommandItem>();
+  for (const item of remoteItems) {
+    if (typeof item?.command === 'string' && item.command) {
+      const name = item.command.trim().replace(/^\//, '');
+      if (name && !remoteByName.has(name)) {
+        remoteByName.set(name, item);
+      }
+    }
+  }
+
+  const deleteTargets: SlashDeleteTarget[] = [];
+  const retiredNames = new Set<string>();
+  if (!ledger?.legacyBuiltinsMigrated) {
+    for (const [name, item] of remoteByName) {
+      if (builtinNames.has(name)) continue;
+      if (!isLegacyBridgeBuiltin(item)) continue;
+      const commandId = typeof item.command_id === 'string' && item.command_id ? item.command_id : '';
+      if (!commandId) continue;
+      deleteTargets.push({ command: name, commandId, reason: 'retired-builtin' });
+      retiredNames.add(name);
+    }
+  }
+
+  // Treat current streamlined built-ins as Bridge-owned so pre-ledger upgrades
+  // can update/reorder them instead of stalling on false external conflicts.
+  const previouslyManaged = new Set<string>([
+    ...(ledger?.managedCommands ?? []).map(normalizeSlashName).filter(Boolean),
+    ...builtinNames,
+  ]);
+  const externalSet = new Set<string>();
+  for (const name of remoteByName.keys()) {
+    if (!previouslyManaged.has(name) && !retiredNames.has(name)) {
+      externalSet.add(name);
+    }
+  }
+
+  const externalCount = externalSet.size;
+  const availableBudget = Math.max(0, FEISHU_SLASH_COMMAND_MAX_COUNT - externalCount);
+  const skipped: SlashSkippedEntry[] = [];
+  const manifest: SlashCommandSpec[] = [];
+  const chosenNames = new Set<string>();
+
+  for (const builtin of builtins) {
+    const command = builtin.command.trim().replace(/^\//, '');
+    if (!command || chosenNames.has(command)) continue;
+    if (manifest.length >= availableBudget) {
+      skipped.push({ command, reason: 'quota-exceeded' });
+      continue;
+    }
+    manifest.push({ ...builtin, command });
+    chosenNames.add(command);
+  }
+  const builtinCount = manifest.length;
+  let skillCount = 0;
+
+  if (config.mode !== 'off' && catalogAvailable) {
+    const excludeLowerSet = new Set(
+      (config.exclude ?? []).map((n) => normalizeSlashName(n).toLowerCase()).filter(Boolean),
+    );
+    // Prioritize repo > user > plugin > system before building lookup maps so
+    // `include` resolves duplicate names to the highest-priority enabled source.
+    const sortedCatalog = [...catalogEntries].sort((a, b) => {
+      const diff = SKILL_SOURCE_ORDER[a.source] - SKILL_SOURCE_ORDER[b.source];
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name, 'en');
+    });
+    const entryByName = new Map<string, CommandCatalogEntry>();
+    const entryByLower = new Map<string, CommandCatalogEntry>();
+    for (const entry of sortedCatalog) {
+      const name = normalizeSlashName(entry.name);
+      if (!name) continue;
+      if (!entryByName.has(name)) entryByName.set(name, { ...entry, name });
+      const lower = name.toLowerCase();
+      if (!entryByLower.has(lower)) entryByLower.set(lower, { ...entry, name });
+    }
+
+    const tryAddSkill = (entry: CommandCatalogEntry): void => {
+      const name = normalizeSlashName(entry.name);
+      if (!name || chosenNames.has(name) || builtinNames.has(name)) return;
+      if (excludeLowerSet.has(name.toLowerCase())) {
+        skipped.push({ command: name, reason: 'excluded' });
+        return;
+      }
+      if (!entry.enabled) {
+        skipped.push({ command: name, reason: 'disabled' });
+        return;
+      }
+      if (checkBlockedCliCommand(name)) {
+        skipped.push({ command: name, reason: 'blocked-cli' });
+        return;
+      }
+      if (!validateFeishuSlashCommandName(name)) {
+        skipped.push({ command: name, reason: 'invalid-name' });
+        return;
+      }
+      if (externalSet.has(name)) {
+        skipped.push({ command: name, reason: 'external-conflict' });
+        return;
+      }
+      if (manifest.length >= availableBudget) {
+        skipped.push({ command: name, reason: 'quota-exceeded' });
+        return;
+      }
+      const desc = formatSkillSlashDescription(name, entry.description);
+      manifest.push({
+        command: name,
+        icon: SKILL_SLASH_COMMAND_ICON,
+        zhCn: desc,
+        enUs: desc,
+      });
+      chosenNames.add(name);
+      skillCount += 1;
+    };
+
+    const handledInInclude = new Set<string>();
+    for (const rawName of config.include ?? []) {
+      const clean = normalizeSlashName(rawName);
+      if (!clean || builtinNames.has(clean)) continue;
+      const entry = entryByName.get(clean) ?? entryByLower.get(clean.toLowerCase());
+      if (!entry) {
+        if (excludeLowerSet.has(clean.toLowerCase())) {
+          skipped.push({ command: clean, reason: 'excluded' });
+        } else {
+          skipped.push({ command: clean, reason: 'not-found-include' });
+        }
+        continue;
+      }
+      handledInInclude.add(entry.name);
+      tryAddSkill(entry);
+    }
+
+    const autoCandidates = sortedCatalog.filter((entry) => {
+      if (entry.source === 'cli-builtin') return false;
+      if (config.mode === 'repo') return entry.source === 'repo';
+      return true;
+    });
+
+    for (const entry of autoCandidates) {
+      const name = normalizeSlashName(entry.name);
+      if (!name || handledInInclude.has(name)) continue;
+      tryAddSkill({ ...entry, name });
+    }
+  }
+
+  // Only prune previously managed skills when we have authoritative knowledge of
+  // the desired set; during a catalog outage keep existing skills intact.
+  const canPruneOldSkills = config.mode === 'off' || catalogAvailable;
+  if (canPruneOldSkills) {
+    for (const rawManaged of ledger?.managedCommands ?? []) {
+      const name = rawManaged.trim().replace(/^\//, '');
+      if (!name || chosenNames.has(name) || retiredNames.has(name)) continue;
+      const remote = remoteByName.get(name);
+      const commandId = typeof remote?.command_id === 'string' && remote.command_id ? remote.command_id : '';
+      if (!commandId) continue;
+      deleteTargets.push({ command: name, commandId, reason: 'removed-skill' });
+    }
+  }
+
+  return {
+    manifest: Object.freeze(manifest),
+    deleteTargets,
+    skipped,
+    builtinCount,
+    skillCount,
+    externalCount,
+    managedTargetNames: [...chosenNames],
+  };
+}
+
 /**
  * Idempotently sync managed slash commands to match `manifest` top-to-bottom order
- * and metadata. Feishu sorts commands by `create_time DESC`, so only the unaligned
- * prefix is written in reverse with spacing > 1s; aligned suffix items only PATCH
- * metadata if drifted. External commands not in `manifest` are never modified or deleted.
+ * and metadata. Runs explicit `deleteTargets` first to free quota slots, then
+ * patches aligned suffix drift and rewrites only the unaligned prefix in reverse
+ * with spacing > 1s. External commands not in `manifest` or `deleteTargets` are
+ * never modified or deleted.
  */
 export async function syncSlashCommands(opts: {
   client: SlashCommandRequestClient;
   manifest: readonly SlashCommandSpec[];
+  deleteTargets?: readonly SlashDeleteTarget[];
+  prefetchedItems?: readonly SlashCommandItem[];
   signal?: AbortSignal;
   timeoutMs?: number;
   orderDelayMs?: number;
@@ -383,18 +666,42 @@ export async function syncSlashCommands(opts: {
   const {
     client,
     manifest,
+    deleteTargets = [],
+    prefetchedItems,
     signal,
     timeoutMs = DEFAULT_SLASH_COMMAND_TIMEOUT_MS,
     orderDelayMs = process.env.VITEST === 'true' ? 0 : DEFAULT_SLASH_COMMAND_ORDER_DELAY_MS,
   } = opts;
   const created: Array<{ command: string; commandId: string | null }> = [];
   const updated: Array<{ command: string; commandId: string | null }> = [];
+  const deleted: Array<{ command: string; commandId: string; reason: SlashDeleteReason }> = [];
   const existingSet = new Set<string>();
   const remoteByName = new Map<string, SlashCommandItem>();
   const failed: Array<{ command: string; error: string; code?: string }> = [];
 
+  const collectCommandIds = (): Record<string, string> => {
+    const ids: Record<string, string> = {};
+    for (const [name, item] of remoteByName) {
+      if (typeof item.command_id === 'string' && item.command_id) {
+        ids[name] = item.command_id;
+      }
+    }
+    return ids;
+  };
+  let missingPermission = false;
+  const makeResult = (aborted: boolean): SlashCommandSyncResult => ({
+    created,
+    updated,
+    deleted,
+    existing: [...existingSet],
+    failed,
+    commandIds: collectCommandIds(),
+    missingPermission,
+    aborted,
+  });
+
   if (signal?.aborted) {
-    return { created, updated, existing: [], failed, missingPermission: false, aborted: true };
+    return makeResult(true);
   }
 
   const normalizedManifest: SlashCommandSpec[] = [];
@@ -409,7 +716,7 @@ export async function syncSlashCommands(opts: {
   const currentManaged: Array<{ name: string; item: SlashCommandItem }> = [];
   const listReq = buildRequestSignal(signal, timeoutMs);
   try {
-    const items = await listSlashCommands(client, listReq.requestSignal, 0);
+    const items = prefetchedItems ?? (await listSlashCommands(client, listReq.requestSignal, 0));
     for (const item of items) {
       if (typeof item?.command === 'string' && item.command) {
         const name = item.command.replace(/^\//, '');
@@ -423,24 +730,69 @@ export async function syncSlashCommands(opts: {
       }
     }
   } catch (err) {
-    if (signal?.aborted) {
-      return { created, updated, existing: [], failed, missingPermission: false, aborted: true };
-    }
+    if (signal?.aborted) return makeResult(true);
     if (listReq.timedOut()) {
       failed.push({
         command: '*',
         error: `Feishu slash command request timed out (${timeoutMs}ms)`,
       });
-      return { created, updated, existing: [], failed, missingPermission: false, aborted: false };
+      return makeResult(false);
     }
     const info = extractApiError(err);
-    const missingPermission = isMissingPermissionError(info);
+    missingPermission = isMissingPermissionError(info);
     failed.push({
       command: '*',
       error: info.message,
       ...(info.code ? { code: info.code } : {}),
     });
-    return { created, updated, existing: [], failed, missingPermission, aborted: false };
+    return makeResult(false);
+  }
+
+  // Step 1: Delete retired built-ins and removed managed skills before any POSTs
+  // so quota slots are freed immediately.
+  for (const target of deleteTargets) {
+    if (signal?.aborted) return makeResult(true);
+    const deleteReq = buildRequestSignal(signal, timeoutMs);
+    try {
+      const body = await client.request<unknown>({
+        method: 'DELETE',
+        url: `${SLASH_ENDPOINT}/${encodeURIComponent(target.commandId)}`,
+        ...(deleteReq.requestSignal ? { signal: deleteReq.requestSignal } : {}),
+      });
+      unwrapEnvelope<unknown>(body, `Feishu slash command delete (/${target.command})`);
+      deleted.push({ command: target.command, commandId: target.commandId, reason: target.reason });
+      remoteByName.delete(target.command);
+      existingSet.delete(target.command);
+      const managedIdx = currentManaged.findIndex((c) => c.name === target.command);
+      if (managedIdx >= 0) currentManaged.splice(managedIdx, 1);
+    } catch (err) {
+      if (signal?.aborted) return makeResult(true);
+      if (deleteReq.timedOut()) {
+        failed.push({
+          command: target.command,
+          error: `Feishu slash command request timed out (${timeoutMs}ms)`,
+        });
+        return makeResult(false);
+      }
+      const info = extractApiError(err);
+      if (isNotFoundError(info)) {
+        deleted.push({ command: target.command, commandId: target.commandId, reason: target.reason });
+        remoteByName.delete(target.command);
+        existingSet.delete(target.command);
+        const managedIdx = currentManaged.findIndex((c) => c.name === target.command);
+        if (managedIdx >= 0) currentManaged.splice(managedIdx, 1);
+        continue;
+      }
+      failed.push({
+        command: target.command,
+        error: info.message,
+        ...(info.code ? { code: info.code } : {}),
+      });
+      if (isMissingPermissionError(info)) {
+        missingPermission = true;
+        return makeResult(false);
+      }
+    }
   }
 
   // Find the longest bottom suffix already aligned with manifest order and strictly
@@ -462,19 +814,9 @@ export async function syncSlashCommands(opts: {
     ci -= 1;
   }
 
-  let missingPermission = false;
-  const abortedResult = (): SlashCommandSyncResult => ({
-    created,
-    updated,
-    existing: [...existingSet],
-    failed,
-    missingPermission,
-    aborted: true,
-  });
-
   // Patch metadata drift on already-aligned suffix entries without disturbing create_time order.
   for (let k = 0; k < matchedSuffix; k++) {
-    if (signal?.aborted) return abortedResult();
+    if (signal?.aborted) return makeResult(true);
     const spec = normalizedManifest[normalizedManifest.length - matchedSuffix + k]!;
     const remote = currentManaged[currentManaged.length - matchedSuffix + k]!.item;
     if (metadataMatches(remote, spec)) continue;
@@ -497,20 +839,13 @@ export async function syncSlashCommands(opts: {
       unwrapEnvelope<unknown>(body, `Feishu slash command update (/${spec.command})`);
       updated.push({ command: spec.command, commandId });
     } catch (err) {
-      if (signal?.aborted) return abortedResult();
+      if (signal?.aborted) return makeResult(true);
       if (patchReq.timedOut()) {
         failed.push({
           command: spec.command,
           error: `Feishu slash command request timed out (${timeoutMs}ms)`,
         });
-        return {
-          created,
-          updated,
-          existing: [...existingSet],
-          failed,
-          missingPermission,
-          aborted: false,
-        };
+        return makeResult(false);
       }
       const info = extractApiError(err);
       failed.push({
@@ -520,14 +855,7 @@ export async function syncSlashCommands(opts: {
       });
       if (isMissingPermissionError(info)) {
         missingPermission = true;
-        return {
-          created,
-          updated,
-          existing: [...existingSet],
-          failed,
-          missingPermission,
-          aborted: false,
-        };
+        return makeResult(false);
       }
     }
   }
@@ -539,15 +867,15 @@ export async function syncSlashCommands(opts: {
         currentManaged[currentManaged.length - matchedSuffix]!.item.create_time,
       );
       if (suffixTopTs !== null && suffixTopTs >= Math.floor(Date.now() / 1000)) {
-        if (!(await sleepWithSignal(orderDelayMs, signal))) return abortedResult();
+        if (!(await sleepWithSignal(orderDelayMs, signal))) return makeResult(true);
       }
     }
 
     let didWriteOrderItem = false;
     for (let i = prefix.length - 1; i >= 0; i--) {
-      if (signal?.aborted) return abortedResult();
+      if (signal?.aborted) return makeResult(true);
       if (didWriteOrderItem) {
-        if (!(await sleepWithSignal(orderDelayMs, signal))) return abortedResult();
+        if (!(await sleepWithSignal(orderDelayMs, signal))) return makeResult(true);
       }
 
       const entry = prefix[i]!;
@@ -574,7 +902,7 @@ export async function syncSlashCommands(opts: {
           unwrapEnvelope<unknown>(body, `Feishu slash command delete (/${command})`);
           remoteByName.delete(command);
         } catch (err) {
-          if (signal?.aborted) return abortedResult();
+          if (signal?.aborted) return makeResult(true);
           if (deleteReq.timedOut()) {
             failed.push({
               command,
@@ -600,7 +928,7 @@ export async function syncSlashCommands(opts: {
         }
       }
 
-      if (signal?.aborted) return abortedResult();
+      if (signal?.aborted) return makeResult(true);
       const postReq = buildRequestSignal(signal, timeoutMs);
       try {
         const body = await client.request<unknown>({
@@ -631,7 +959,7 @@ export async function syncSlashCommands(opts: {
         });
         didWriteOrderItem = true;
       } catch (err) {
-        if (signal?.aborted) return abortedResult();
+        if (signal?.aborted) return makeResult(true);
         if (postReq.timedOut()) {
           failed.push({
             command,
@@ -643,6 +971,13 @@ export async function syncSlashCommands(opts: {
         if (info.code === '40000000' && info.msg && ALREADY_EXISTS_RE.test(info.msg)) {
           existingSet.add(command);
           continue;
+        }
+        if (isRecreate) {
+          log.warn('slash-commands', 'recreate-post-failed', {
+            command,
+            ...(info.code ? { code: info.code } : {}),
+            err: info.message,
+          });
         }
         failed.push({
           command,
@@ -657,26 +992,293 @@ export async function syncSlashCommands(opts: {
     }
   }
 
+  return makeResult(false);
+}
+
+const inflightProfileSyncs = new Map<string, { controller: AbortController; promise: Promise<unknown> }>();
+
+function combineSignals(a: AbortSignal, b?: AbortSignal): AbortSignal {
+  return b ? AbortSignal.any([a, b]) : a;
+}
+
+/**
+ * Format a compact single-paragraph summary of a profile slash sync result for
+ * Feishu replies and Web console toasts.
+ */
+export function formatSlashSyncSummaryText(result: ProfileSlashSyncResult): string {
+  const details: string[] = [];
+  if (result.created.length > 0) details.push(`新增 ${result.created.length} 条`);
+  if (result.updated.length > 0) details.push(`重排/更新 ${result.updated.length} 条`);
+  if (result.deleted.length > 0) details.push(`清理 ${result.deleted.length} 条`);
+  if (result.skipped.length > 0) details.push(`跳过 ${result.skipped.length} 条`);
+  if (details.length === 0) details.push('无变更');
+
+  const prefix = result.failed.length > 0 ? '⚠️' : '✅';
+  const lines = [
+    `${prefix} 飞书 \`/\` 指令面板已同步（内建 ${result.builtinCount} 条 + 技能 ${result.skillCount} 条；${details.join('，')}）。`,
+  ];
+  if (result.catalogUnavailable) {
+    lines.push('指令目录探测失败，本轮保留已有托管技能未清理。');
+  }
+  if (result.skipped.length > 0) {
+    const samples = result.skipped
+      .slice(0, 3)
+      .map((s) => `/${s.command}（${SKIP_REASON_LABELS[s.reason]}）`)
+      .join('、');
+    lines.push(`跳过示例：${samples}${result.skipped.length > 3 ? ` 等 ${result.skipped.length} 项` : ''}`);
+  }
+  if (result.failed.length > 0) {
+    lines.push(`失败 ${result.failed.length} 条：${result.failed[0]?.error ?? '未知错误'}`);
+  }
+  lines.push('飞书客户端缓存刷新后，在输入框打 `/` 即可看到指令面板。');
+  return lines.join('\n');
+}
+
+export function toSlashCommandSyncSummary(result: ProfileSlashSyncResult): SlashCommandSyncSummary {
   return {
-    created,
-    updated,
-    existing: [...existingSet],
-    failed,
-    missingPermission,
-    aborted: false,
+    mode: result.mode,
+    builtins: result.builtinCount,
+    skills: result.skillCount,
+    created: result.created.length,
+    updated: result.updated.length,
+    deleted: result.deleted.length,
+    skipped: result.skipped.length,
+    ...(result.skipped.length > 0
+      ? {
+          skippedSamples: result.skipped
+            .slice(0, 3)
+            .map((s) => `/${s.command}（${SKIP_REASON_LABELS[s.reason]}）`),
+        }
+      : {}),
+    ...(result.catalogUnavailable ? { catalogUnavailable: true } : {}),
+    existing: result.existing.length,
+    failed: result.failed.length,
+    ...(result.failed[0]?.error ? { error: result.failed[0].error } : {}),
   };
+}
+
+/**
+ * Shared profile-level orchestrator reused by startup sync, `/config slash`,
+ * `/config` card saves, scope-grant completion, and the Web console. Cancels
+ * any in-flight sync for the same `appId` before running.
+ */
+export async function syncProfileSlashCommands(opts: {
+  channel: LarkChannel;
+  appId: string;
+  profileConfig: ProfileConfig;
+  profileDir: string;
+  stateFile: string;
+  commandCatalog?: CommandCatalogProvider;
+  forceReload?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  orderDelayMs?: number;
+}): Promise<ProfileSlashSyncResult> {
+  const {
+    channel,
+    appId,
+    profileConfig,
+    profileDir,
+    stateFile,
+    commandCatalog = defaultCommandCatalog,
+    forceReload = false,
+    signal,
+    timeoutMs,
+    orderDelayMs,
+  } = opts;
+  const mode = profileConfig.slashCommands.mode;
+  const emptyResult = (
+    overrides: Partial<ProfileSlashSyncResult> = {},
+  ): ProfileSlashSyncResult => ({
+    mode,
+    builtinCount: 0,
+    skillCount: 0,
+    externalCount: 0,
+    skipped: [],
+    catalogUnavailable: false,
+    created: [],
+    updated: [],
+    deleted: [],
+    existing: [],
+    failed: [],
+    commandIds: {},
+    missingPermission: false,
+    aborted: false,
+    ...overrides,
+  });
+
+  if (signal?.aborted) return emptyResult({ aborted: true });
+
+  const client = asSlashCommandClient(channel);
+  if (!client) {
+    return emptyResult({
+      failed: [{ command: '*', error: '当前通道不支持直接调用斜杠指令接口' }],
+    });
+  }
+
+  // Cancel any prior sync for the same appId and wait for it to settle so two
+  // syncs never interleave DELETE/POST calls or ledger writes.
+  const previous = inflightProfileSyncs.get(appId);
+  const controller = new AbortController();
+  const runSignal = combineSignals(controller.signal, signal);
+
+  const runPromise = (async (): Promise<ProfileSlashSyncResult> => {
+    if (previous) {
+      previous.controller.abort();
+      await previous.promise.catch(() => undefined);
+    }
+    if (runSignal.aborted) return emptyResult({ aborted: true });
+
+    const ledgerStore = new SlashPanelLedgerStore(stateFile);
+    const ledger = ledgerStore.read(appId);
+    const builtins = buildSlashCommandManifest({
+      agentKind: profileConfig.agentKind,
+      meetingEnabled: Boolean(profileConfig.meeting?.enabled),
+    });
+
+    const baseCwd = profileConfig.workspaces.default?.trim() || process.cwd();
+    let catalogEntries: readonly CommandCatalogEntry[] = [];
+    let catalogAvailable = true;
+    if (mode !== 'off') {
+      const snapshot = await commandCatalog.listCommands({
+        agentKind: profileConfig.agentKind,
+        cwd: baseCwd,
+        forceReload,
+        ...(profileConfig.agentKind === 'codex' && profileConfig.codex?.binaryPath
+          ? { binaryPath: profileConfig.codex.binaryPath }
+          : profileConfig.agentKind === 'antigravity' && profileConfig.antigravity?.binaryPath
+            ? { binaryPath: profileConfig.antigravity.binaryPath }
+            : {}),
+        ...(profileConfig.agentKind === 'codex'
+          ? {
+              ...(profileConfig.codex?.codexHome ? { codexHome: profileConfig.codex.codexHome } : {}),
+              inheritCodexHome: profileConfig.codex?.inheritCodexHome !== false,
+              profileStateDir: profileDir,
+            }
+          : {}),
+      });
+      if (snapshot.ok) {
+        catalogEntries = snapshot.commands;
+      } else {
+        catalogAvailable = false;
+      }
+    }
+
+    if (runSignal.aborted) return emptyResult({ aborted: true });
+
+    const listReq = buildRequestSignal(runSignal, timeoutMs ?? DEFAULT_SLASH_COMMAND_TIMEOUT_MS);
+    let remoteItems: SlashCommandItem[];
+    try {
+      remoteItems = await listSlashCommands(client, listReq.requestSignal, 0);
+    } catch (err) {
+      if (runSignal.aborted) return emptyResult({ aborted: true });
+      if (listReq.timedOut()) {
+        return emptyResult({
+          catalogUnavailable: !catalogAvailable,
+          failed: [{
+            command: '*',
+            error: `Feishu slash command request timed out (${timeoutMs ?? DEFAULT_SLASH_COMMAND_TIMEOUT_MS}ms)`,
+          }],
+        });
+      }
+      const info = extractApiError(err);
+      return emptyResult({
+        catalogUnavailable: !catalogAvailable,
+        missingPermission: isMissingPermissionError(info),
+        failed: [{
+          command: '*',
+          error: info.message,
+          ...(info.code ? { code: info.code } : {}),
+        }],
+      });
+    }
+
+    const plan = planSlashPanelSync({
+      builtins,
+      catalogEntries,
+      catalogAvailable,
+      config: profileConfig.slashCommands,
+      remoteItems,
+      ledger,
+    });
+
+    const syncRes = await syncSlashCommands({
+      client,
+      manifest: plan.manifest,
+      deleteTargets: plan.deleteTargets,
+      prefetchedItems: remoteItems,
+      signal: runSignal,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(orderDelayMs !== undefined ? { orderDelayMs } : {}),
+    });
+
+    if (!syncRes.missingPermission) {
+      const deletedSet = new Set(syncRes.deleted.map((d) => d.command));
+      const retiredPlanned = plan.deleteTargets.filter((d) => d.reason === 'retired-builtin');
+      const retiredAllCleared = retiredPlanned.every((d) => deletedSet.has(d.command));
+      const nextManagedSet = new Set<string>();
+      for (const name of plan.managedTargetNames) {
+        if (syncRes.commandIds[name]) nextManagedSet.add(name);
+      }
+      for (const prev of ledger.managedCommands) {
+        if (deletedSet.has(prev)) continue;
+        if (syncRes.commandIds[prev]) nextManagedSet.add(prev);
+      }
+      const nextCommandIds: Record<string, string> = {};
+      for (const name of nextManagedSet) {
+        const id = syncRes.commandIds[name];
+        if (id) nextCommandIds[name] = id;
+      }
+      const migrated = ledger.legacyBuiltinsMigrated || (!syncRes.aborted && retiredAllCleared);
+      try {
+        ledgerStore.write(appId, {
+          managedCommands: [...nextManagedSet],
+          commandIds: nextCommandIds,
+          legacyBuiltinsMigrated: migrated,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        log.warn('slash-commands', 'ledger-write-failed', {
+          appId,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      ...syncRes,
+      mode,
+      builtinCount: plan.builtinCount,
+      skillCount: plan.skillCount,
+      externalCount: plan.externalCount,
+      skipped: plan.skipped,
+      catalogUnavailable: !catalogAvailable,
+    };
+  })();
+
+  const tracker = { controller, promise: runPromise };
+  inflightProfileSyncs.set(appId, tracker);
+  try {
+    return await runPromise;
+  } finally {
+    if (inflightProfileSyncs.get(appId) === tracker) {
+      inflightProfileSyncs.delete(appId);
+    }
+  }
 }
 
 /** Best-effort startup sync for native slash commands; never throws or blocks channel connect. */
 export async function startSlashCommandSync(opts: {
   channel: LarkChannel;
   appId: string;
-  agentKind: AgentKind;
-  meetingEnabled: boolean;
+  profileConfig: ProfileConfig;
+  profileDir: string;
+  stateFile: string;
+  commandCatalog?: CommandCatalogProvider;
   signal: AbortSignal;
   timeoutMs?: number;
 }): Promise<void> {
-  const { channel, appId, agentKind, meetingEnabled, signal, timeoutMs } = opts;
+  const { channel, appId, profileConfig, profileDir, stateFile, commandCatalog, signal, timeoutMs } = opts;
   try {
     const raw = (channel as {
       rawClient?: {
@@ -694,10 +1296,13 @@ export async function startSlashCommandSync(opts: {
       log.info('slash-commands', 'skip-missing-scope', { appId });
       return;
     }
-    const manifest = buildSlashCommandManifest({ agentKind, meetingEnabled });
-    const result = await syncSlashCommands({
-      client,
-      manifest,
+    const result = await syncProfileSlashCommands({
+      channel,
+      appId,
+      profileConfig,
+      profileDir,
+      stateFile,
+      ...(commandCatalog ? { commandCatalog } : {}),
       signal,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
@@ -706,24 +1311,34 @@ export async function startSlashCommandSync(opts: {
       log.info('slash-commands', 'skip-missing-scope', { appId });
       return;
     }
-    if (result.failed.length > 0) {
+    const summary = {
+      appId,
+      mode: result.mode,
+      builtins: result.builtinCount,
+      skills: result.skillCount,
+      external: result.externalCount,
+      created: result.created.length,
+      updated: result.updated.length,
+      deleted: result.deleted.length,
+      skipped: result.skipped.length,
+      ...(result.skipped.length > 0 ? { skippedDetails: formatSkippedDetails(result.skipped) } : {}),
+      failed: result.failed.length,
+      catalogUnavailable: result.catalogUnavailable,
+    };
+    if (result.failed.length > 0 || result.catalogUnavailable) {
       log.warn('slash-commands', 'sync-partial', {
-        appId,
-        created: result.created.length,
-        updated: result.updated.length,
-        existing: result.existing.length,
-        failed: result.failed.length,
-        error: result.failed[0]?.error,
+        ...summary,
+        ...(result.failed[0]?.error ? { error: result.failed[0].error } : {}),
       });
       return;
     }
-    if (result.created.length > 0 || result.updated.length > 0) {
-      log.info('slash-commands', 'synced', {
-        appId,
-        created: result.created.length,
-        updated: result.updated.length,
-        existing: result.existing.length,
-      });
+    if (
+      result.created.length > 0 ||
+      result.updated.length > 0 ||
+      result.deleted.length > 0 ||
+      result.skipped.length > 0
+    ) {
+      log.info('slash-commands', 'synced', summary);
     }
   } catch (err) {
     if (signal.aborted) return;

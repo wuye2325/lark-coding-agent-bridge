@@ -61,6 +61,7 @@ type StoredProfileConfig = Pick<
   | 'attachments'
   | 'comments'
   | 'meeting'
+  | 'slashCommands'
   | 'larkCli'
 >;
 
@@ -101,6 +102,7 @@ function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
     attachments: profile.attachments,
     comments: {},
     meeting: profile.meeting,
+    slashCommands: profile.slashCommands,
     larkCli: profile.larkCli,
   };
 }

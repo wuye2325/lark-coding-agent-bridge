@@ -17,6 +17,7 @@ import {
   listChats,
   loadProfileState,
   mutateAccess,
+  syncSlashCommandsView,
   userAuthStatus,
   userChatsView,
   userLoginComplete,
@@ -212,7 +213,23 @@ async function route(
   if (path === '/api/config' && p) {
     const { state, live, controls } = await resolveTargetState(deps, url);
     const body = await readJsonBody(req);
-    sendJson(res, 200, live && controls ? await applyConfig(controls, body) : await applyConfigToDisk(state, body));
+    sendJson(
+      res,
+      200,
+      live && controls
+        ? await applyConfig(controls, body, sup.channelFor(controls.profile))
+        : await applyConfigToDisk(state, body),
+    );
+    return;
+  }
+  if (path === '/api/slash-commands/sync' && p) {
+    const body = (await readJsonBody(req)) as { profile?: string };
+    const profile =
+      url.searchParams.get('profile') ??
+      body.profile ??
+      (await readActiveProfile(deps.rootDir));
+    if (!profile) throw new HttpError(400, 'no profile');
+    sendJson(res, 200, await syncSlashCommandsView(sup.controlsFor(profile), sup.channelFor(profile)));
     return;
   }
   if (path === '/api/access' && p) {

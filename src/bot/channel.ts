@@ -125,7 +125,7 @@ import {
   isSlashPrefixedMessage,
   senderTypeOf,
 } from './slash-routing';
-import type { AppPaths } from '../config/app-paths';
+import { resolveAppPaths, type AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
   CotClient,
@@ -271,11 +271,13 @@ export interface StartChannelDeps {
   /** 测试注入用：覆盖流式卡片长静默报时节奏（默认首次 10s，间隔 10s）。 */
   silentWaitTimings?: { initialMs: number; intervalMs: number };
   appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
-    Partial<Pick<AppPaths, 'profileDir'>>;
+    Partial<Pick<AppPaths, 'profileDir' | 'slashCommandsStateFile'>>;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
+  const commandCatalog = deps.commandCatalog ?? defaultCommandCatalog;
+  controls.commandCatalog ??= commandCatalog;
   const activeRuns = new ActiveRuns();
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
@@ -453,7 +455,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessionCatalog,
           workspaces,
           media,
-          commandCatalog: deps.commandCatalog ?? defaultCommandCatalog,
+          commandCatalog,
           ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
           batch,
           controls,
@@ -712,11 +714,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   await ownerRefresh.start();
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
   const slashSyncAbort = new AbortController();
+  const profilePaths = resolveAppPaths({
+    rootDir: dirname(controls.configPath),
+    profile: controls.profile,
+  });
   void startSlashCommandSync({
     channel,
     appId: cfg.accounts.app.id,
-    agentKind: controls.profileConfig.agentKind,
-    meetingEnabled: Boolean(controls.profileConfig.meeting?.enabled),
+    profileConfig: controls.profileConfig,
+    profileDir: deps.appPaths?.profileDir ?? profilePaths.profileDir,
+    stateFile: deps.appPaths?.slashCommandsStateFile ?? profilePaths.slashCommandsStateFile,
+    commandCatalog,
     signal: slashSyncAbort.signal,
   });
   let recoveryPromise: Promise<void> | undefined;

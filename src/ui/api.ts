@@ -1,5 +1,11 @@
 import type { LarkChannel } from '@larksuite/channel';
+import { hasSlashCommandScopes } from '../bot/app-scope';
 import { fetchKnownChats } from '../bot/lark-info';
+import {
+  formatSkippedDetails,
+  formatSlashSyncSummaryText,
+  syncProfileSlashCommands,
+} from '../bot/slash-commands';
 import {
   ADD_BOT_SCOPES,
   addBotToChat,
@@ -48,10 +54,13 @@ import {
 } from '../config/schema';
 import {
   effectiveLarkCliIdentity,
+  normalizeSlashCommands,
   type MeetingConfig,
   type LarkCliIdentityPreset,
   type ProfileAccess,
   type ProfileMode,
+  type SlashCommandsConfig,
+  type SlashCommandsSyncMode,
 } from '../config/profile-schema';
 import { DEFAULT_MODEL, normalizeModelSelection, normalizeReasoningEffort } from '../agent/models';
 import {
@@ -87,6 +96,7 @@ export interface ConfigView {
   replyStylePresets: readonly ReplyStylePreset[];
   larkCliIdentity: LarkCliIdentityPreset;
   meeting: MeetingConfig;
+  slashCommands: SlashCommandsConfig;
   access: {
     allowedUsers: string[];
     allowedChats: string[];
@@ -138,6 +148,7 @@ export function buildConfigView(state: MutableProfileState, live = false): Confi
     replyStylePresets: REPLY_STYLE_PRESETS,
     larkCliIdentity: state.profileConfig.larkCli.identityPreset,
     meeting: state.profileConfig.meeting,
+    slashCommands: state.profileConfig.slashCommands,
     access: {
       allowedUsers: state.profileConfig.access.allowedUsers,
       allowedChats: state.profileConfig.access.allowedChats,
@@ -233,12 +244,28 @@ function parseMeetingBody(body: unknown, current: MeetingConfig): MeetingConfig 
 interface ParsedConfig {
   mode: ProfileMode;
   meeting: MeetingConfig;
+  slashCommands: SlashCommandsConfig;
+  slashCommandsChanged: boolean;
   larkCliIdentity: LarkCliIdentityPreset;
   requireMentionInGroup: boolean;
   nextPreferences: AppPreferences;
   nextEffectiveIdentity: LarkCliIdentityPreset;
   previousEffectiveIdentity: LarkCliIdentityPreset;
   identityChanged: boolean;
+}
+
+function slashCommandsEqual(a: SlashCommandsConfig, b: SlashCommandsConfig): boolean {
+  const ai = a.include ?? [];
+  const bi = b.include ?? [];
+  const ae = a.exclude ?? [];
+  const be = b.exclude ?? [];
+  return (
+    a.mode === b.mode &&
+    ai.length === bi.length &&
+    ai.every((v, idx) => v === bi[idx]) &&
+    ae.length === be.length &&
+    ae.every((v, idx) => v === be[idx])
+  );
 }
 
 /**
@@ -321,6 +348,11 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
       : (presetBase?.busyMessageMode ?? getBusyMessageMode(state.cfg));
 
   const meeting = parseMeetingBody(fv.meeting, state.profileConfig.meeting);
+  const slashCommands =
+    fv.slashCommands === undefined
+      ? state.profileConfig.slashCommands
+      : normalizeSlashCommands(fv.slashCommands);
+  const slashCommandsChanged = !slashCommandsEqual(slashCommands, state.profileConfig.slashCommands);
 
   const nextEffectiveIdentity: LarkCliIdentityPreset = mode === 'team' ? 'bot-only' : larkCliIdentity;
   const previousEffectiveIdentity = effectiveLarkCliIdentity(state.profileConfig);
@@ -328,6 +360,8 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
   return {
     mode,
     meeting,
+    slashCommands,
+    slashCommandsChanged,
     larkCliIdentity,
     requireMentionInGroup,
     nextEffectiveIdentity,
@@ -354,7 +388,11 @@ function parseConfigBody(state: MutableProfileState, body: unknown): ParsedConfi
  * in-memory, no restart. Runs the lark-cli identity policy (with rollback) like
  * the chat form. Use {@link applyConfigToDisk} for other profiles.
  */
-export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigView> {
+export async function applyConfig(
+  rt: UiRuntime,
+  body: unknown,
+  channel?: LarkChannel,
+): Promise<ConfigView> {
   const p = parseConfigBody(rt, body);
   let identityApplied = false;
   try {
@@ -370,6 +408,7 @@ export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigV
       p.larkCliIdentity,
       p.mode,
       p.meeting,
+      p.slashCommands,
     );
   } catch (err) {
     if (identityApplied) {
@@ -379,6 +418,49 @@ export async function applyConfig(rt: UiRuntime, body: unknown): Promise<ConfigV
     }
     if (err instanceof ApiError) throw err;
     throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (p.slashCommandsChanged && channel) {
+    const appPaths = profileAppPaths(rt);
+    void syncProfileSlashCommands({
+      channel,
+      appId: rt.cfg.accounts.app.id,
+      profileConfig: rt.profileConfig,
+      profileDir: appPaths.profileDir,
+      stateFile: appPaths.slashCommandsStateFile,
+      commandCatalog: rt.commandCatalog,
+      forceReload: true,
+    })
+      .then((res) => {
+        const payload = {
+          profile: rt.profile,
+          mode: res.mode,
+          builtins: res.builtinCount,
+          skills: res.skillCount,
+          created: res.created.length,
+          updated: res.updated.length,
+          deleted: res.deleted.length,
+          skipped: res.skipped.length,
+          ...(res.skipped.length > 0 ? { skippedDetails: formatSkippedDetails(res.skipped) } : {}),
+          failed: res.failed.length,
+          catalogUnavailable: res.catalogUnavailable,
+        };
+        if (res.missingPermission) {
+          log.warn('ui', 'slash-sync-missing-scope', { profile: rt.profile });
+        } else if (res.failed.length > 0 || res.catalogUnavailable) {
+          log.warn('ui', 'slash-sync-after-save-partial', {
+            ...payload,
+            ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
+          });
+        } else {
+          log.info('ui', 'slash-sync-after-save-ok', payload);
+        }
+      })
+      .catch((err) => {
+        log.warn('ui', 'slash-sync-after-save-failed', {
+          profile: rt.profile,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      });
   }
   log.info('ui', 'config-saved', { profile: rt.profile, mode: p.mode, live: true });
   return buildConfigView(rt, true);
@@ -404,12 +486,86 @@ export async function applyConfigToDisk(
       p.larkCliIdentity,
       p.mode,
       p.meeting,
+      p.slashCommands,
     );
   } catch (err) {
     throw new ApiError(500, `保存失败：${err instanceof Error ? err.message : String(err)}`);
   }
   log.info('ui', 'config-saved', { profile: state.profile, mode: p.mode, live: false });
   return buildConfigView(state, false);
+}
+
+export interface SlashSyncResponse {
+  ok: boolean;
+  missingPermission: boolean;
+  mode: SlashCommandsSyncMode;
+  builtinCount: number;
+  skillCount: number;
+  externalCount: number;
+  created: number;
+  updated: number;
+  deleted: number;
+  skipped: number;
+  failed: number;
+  catalogUnavailable: boolean;
+  summary: string;
+}
+
+/** Manually trigger a Feishu slash panel sync for an online profile from the Web console. */
+export async function syncSlashCommandsView(
+  controls: UiRuntime | undefined,
+  channel: LarkChannel | undefined,
+): Promise<SlashSyncResponse> {
+  if (!controls || !channel) {
+    throw new ApiError(400, '该 profile 当前未在线，请启动后再同步');
+  }
+  const appId = controls.cfg.accounts.app.id;
+  const mode = controls.profileConfig.slashCommands.mode;
+  const hasScopes = await hasSlashCommandScopes(channel, appId);
+  if (hasScopes === false) {
+    return {
+      ok: false,
+      missingPermission: true,
+      mode,
+      builtinCount: 0,
+      skillCount: 0,
+      externalCount: 0,
+      created: 0,
+      updated: 0,
+      deleted: 0,
+      skipped: 0,
+      failed: 0,
+      catalogUnavailable: false,
+      summary: '缺少飞书斜杠指令权限，请在飞书发送 /config slash 补授权。',
+    };
+  }
+  const appPaths = profileAppPaths(controls);
+  const res = await syncProfileSlashCommands({
+    channel,
+    appId,
+    profileConfig: controls.profileConfig,
+    profileDir: appPaths.profileDir,
+    stateFile: appPaths.slashCommandsStateFile,
+    commandCatalog: controls.commandCatalog,
+    forceReload: true,
+  });
+  return {
+    ok: !res.missingPermission && res.failed.length === 0,
+    missingPermission: res.missingPermission,
+    mode: res.mode,
+    builtinCount: res.builtinCount,
+    skillCount: res.skillCount,
+    externalCount: res.externalCount,
+    created: res.created.length,
+    updated: res.updated.length,
+    deleted: res.deleted.length,
+    skipped: res.skipped.length,
+    failed: res.failed.length,
+    catalogUnavailable: res.catalogUnavailable,
+    summary: res.missingPermission
+      ? '缺少飞书斜杠指令权限，请在飞书发送 /config slash 补授权。'
+      : formatSlashSyncSummaryText(res),
+  };
 }
 
 type AccessKind = 'user' | 'admin' | 'chat';

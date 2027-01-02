@@ -123,6 +123,16 @@ export interface MeetingConfig {
   summaryTarget: MeetingSummaryTarget;
 }
 
+export type SlashCommandsSyncMode = 'off' | 'repo' | 'all';
+
+export interface SlashCommandsConfig {
+  mode: SlashCommandsSyncMode;
+  include?: string[];
+  exclude?: string[];
+}
+
+export const SLASH_COMMANDS_DEFAULTS: SlashCommandsConfig = { mode: 'repo' };
+
 export type LarkCliIdentityPreset = 'bot-only' | 'user-default';
 
 /**
@@ -179,6 +189,8 @@ export interface ProfileConfig {
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
   meeting: MeetingConfig;
+  /** Feishu native `/` panel skill sync policy. */
+  slashCommands: SlashCommandsConfig;
   larkCli: LarkCliConfig;
 }
 
@@ -220,6 +232,7 @@ export interface CreateDefaultProfileConfigInput {
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
   antigravity?: AntigravityConfig;
+  slashCommands?: Partial<SlashCommandsConfig>;
   secrets?: SecretsConfig;
 }
 
@@ -264,6 +277,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
     meeting?: unknown;
+    slashCommands?: unknown;
     larkCli?: unknown;
   };
 
@@ -291,6 +305,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   const workspaces = normalizeWorkspaces(raw.workspaces);
   const comments = normalizeComments(raw.comments);
   const meeting = normalizeMeeting(raw.meeting);
+  const slashCommands = normalizeSlashCommands(raw.slashCommands);
   const larkCli = normalizeLarkCli(raw.larkCli);
 
   return {
@@ -319,6 +334,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     },
     comments,
     meeting,
+    slashCommands,
     larkCli,
   };
 }
@@ -477,6 +493,39 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+export function normalizeSlashCommands(input: unknown): SlashCommandsConfig {
+  const raw = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as {
+    mode?: unknown;
+    include?: unknown;
+    exclude?: unknown;
+  };
+  const mode: SlashCommandsSyncMode =
+    raw.mode === 'off' || raw.mode === 'all' || raw.mode === 'repo'
+      ? raw.mode
+      : SLASH_COMMANDS_DEFAULTS.mode;
+  const include = normalizeCommandNameList(raw.include);
+  const exclude = normalizeCommandNameList(raw.exclude);
+  return {
+    mode,
+    ...(include.length > 0 ? { include } : {}),
+    ...(exclude.length > 0 ? { exclude } : {}),
+  };
+}
+
+function normalizeCommandNameList(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().replace(/^\/+/, '');
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 function normalizeLarkCli(input: unknown): LarkCliConfig {

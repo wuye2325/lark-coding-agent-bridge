@@ -1,15 +1,34 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { LarkChannel } from '@larksuite/channel';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hasSlashCommandScopes } from '../../../src/bot/app-scope';
 import {
   buildSlashCommandManifest,
+  FEISHU_SLASH_COMMAND_MAX_LEN,
+  FEISHU_SLASH_DESCRIPTION_MAX_LEN,
+  formatSkillSlashDescription,
+  formatSlashSyncSummaryText,
+  isLegacyBridgeBuiltin,
   listSlashCommands,
+  planSlashPanelSync,
   SLASH_COMMAND_TENANT_SCOPES,
+  syncProfileSlashCommands,
   syncSlashCommands,
+  validateFeishuSlashCommandName,
   type SlashCommandItem,
   type SlashCommandRequestClient,
 } from '../../../src/bot/slash-commands';
+import { SlashPanelLedgerStore } from '../../../src/bot/slash-panel-ledger';
+import type { CommandCatalogProvider } from '../../../src/agent/command-catalog';
+import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import { BUILTIN_COMMAND_NAMES } from '../../../src/commands/index';
+
+const tmpDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(tmpDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
 
 const VERIFIED_ICONS = new Set([
   'ai-deepthink_outlined',
@@ -90,7 +109,7 @@ describe('buildSlashCommandManifest', () => {
 
     expect(new Set(full.map((entry) => entry.command)).size).toBe(full.length);
     for (const entry of full) {
-      expect(entry.command).toMatch(/^[a-z][a-z0-9_]*$/);
+      expect(entry.command).toMatch(/^[a-z][a-z0-9_-]{0,31}$/);
       expect(builtinSet.has(`/${entry.command}`), `/${entry.command} missing in BUILTIN_COMMAND_NAMES`).toBe(true);
       expect(entry.zhCn.trim().length).toBeGreaterThan(0);
       expect(entry.enUs.trim().length).toBeGreaterThan(0);
@@ -103,36 +122,126 @@ describe('buildSlashCommandManifest', () => {
       'new',
       'stop',
       'resume',
-      'config',
       'status',
       'usage',
       'help',
-      'cd',
-      'ws',
-      'timeout',
-      'doctor',
-      'reconnect',
-      'ps',
-      'exit',
-      'account',
-      'invite',
-      'remove',
     ]);
 
     const fullNames = new Set(full.map((entry) => entry.command));
     expect(fullNames.has('usage')).toBe(true);
-    expect(fullNames.has('meeting')).toBe(true);
+    expect(fullNames.has('meeting')).toBe(false);
+    expect(fullNames.has('config')).toBe(false);
     expect(fullNames.has('reset')).toBe(false);
     expect(fullNames.has('doc')).toBe(false);
 
     const claudeNames = buildSlashCommandManifest({ agentKind: 'claude', meetingEnabled: false }).map((e) => e.command);
     const codexNames = buildSlashCommandManifest({ agentKind: 'codex', meetingEnabled: false }).map((e) => e.command);
-    expect(claudeNames.slice(0, 6)).toEqual(['new', 'stop', 'resume', 'config', 'status', 'help']);
-    expect(codexNames.slice(0, 6)).toEqual(['new', 'stop', 'resume', 'config', 'status', 'help']);
-    expect(claudeNames).not.toContain('usage');
-    expect(claudeNames).not.toContain('meeting');
-    expect(codexNames).not.toContain('usage');
-    expect(codexNames).not.toContain('meeting');
+    expect(claudeNames).toEqual(['new', 'stop', 'resume', 'status', 'help']);
+    expect(codexNames).toEqual(['new', 'stop', 'resume', 'status', 'help']);
+  });
+});
+
+describe('slash panel helpers & ledger', () => {
+  it('validates Feishu live command name constraints and formats 0-Token skill descriptions', () => {
+    expect(FEISHU_SLASH_COMMAND_MAX_LEN).toBe(32);
+    expect(FEISHU_SLASH_DESCRIPTION_MAX_LEN).toBe(100);
+    expect(validateFeishuSlashCommandName('daily-log_1')).toBe(true);
+    expect(validateFeishuSlashCommandName('a'.repeat(32))).toBe(true);
+    expect(validateFeishuSlashCommandName('a'.repeat(33))).toBe(false);
+    expect(validateFeishuSlashCommandName('plugin:skill')).toBe(false);
+    expect(validateFeishuSlashCommandName('Upper')).toBe(false);
+    expect(validateFeishuSlashCommandName('1start')).toBe(false);
+    expect(validateFeishuSlashCommandName('a.b')).toBe(false);
+
+    expect(formatSkillSlashDescription('demo')).toBe('运行 /demo 技能');
+    expect(formatSkillSlashDescription('demo', '整理 SKILL.md v1.2 规范。用户说「整理」时触发。')).toBe(
+      '整理 SKILL.md v1.2 规范',
+    );
+    expect(formatSkillSlashDescription('demo', 'First sentence. Second sentence.')).toBe(
+      'First sentence',
+    );
+    expect(formatSkillSlashDescription('demo', '第一行无句号\n第二行详情')).toBe('第一行无句号');
+    const truncated = formatSkillSlashDescription('demo', '测'.repeat(80), 20);
+    expect(Array.from(truncated)).toHaveLength(20);
+    expect(truncated.endsWith('…')).toBe(true);
+  });
+
+  it('matches retired legacy builtins only when default copy matches exactly', () => {
+    expect(
+      isLegacyBridgeBuiltin({
+        command: 'doctor',
+        command_id: 'id_doc',
+        description: {
+          default_value: '自助诊断近期日志与运行故障',
+          i18n: {
+            zh_cn: '自助诊断近期日志与运行故障',
+            en_us: 'Diagnose recent logs and runtime issues',
+          },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isLegacyBridgeBuiltin({
+        command: 'doctor',
+        command_id: 'id_doc',
+        description: {
+          default_value: '公司自定义医生预约',
+          i18n: { zh_cn: '公司自定义医生预约', en_us: 'Book doctor' },
+        },
+      }),
+    ).toBe(false);
+    expect(isLegacyBridgeBuiltin({ command: 'doctor', command_id: 'id_doc' })).toBe(false);
+    expect(
+      isLegacyBridgeBuiltin({
+        command: 'help',
+        command_id: 'id_help',
+        description: { default_value: '查看使用帮助与命令清单' },
+      }),
+    ).toBe(false);
+  });
+
+  it('persists managed slash ledger atomically per appId and recovers from corrupt files', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'slash-ledger-'));
+    tmpDirs.push(dir);
+    const filePath = join(dir, 'nested', 'slash-commands-state.json');
+    const store = new SlashPanelLedgerStore(filePath);
+
+    expect(store.read('cli_a')).toEqual({
+      managedCommands: [],
+      commandIds: {},
+      legacyBuiltinsMigrated: false,
+      updatedAt: '',
+    });
+
+    store.write('cli_a', {
+      managedCommands: ['repo-a', 'repo-b'],
+      commandIds: { 'repo-a': '1', 'repo-b': '2' },
+      legacyBuiltinsMigrated: true,
+      updatedAt: '2027-01-02T00:00:00.000Z',
+    });
+    store.write('cli_b', {
+      managedCommands: ['only-b'],
+      commandIds: { 'only-b': '9' },
+      legacyBuiltinsMigrated: false,
+      updatedAt: '2027-01-02T00:01:00.000Z',
+    });
+
+    expect(store.read('cli_a').managedCommands).toEqual(['repo-a', 'repo-b']);
+    expect(store.read('cli_b').managedCommands).toEqual(['only-b']);
+    const raw = JSON.parse(await readFile(filePath, 'utf8'));
+    expect(raw.schemaVersion).toBe(1);
+
+    await writeFile(filePath, '{corrupt json', 'utf8');
+    expect(store.read('cli_a').managedCommands).toEqual([]);
+    store.write('cli_a', {
+      managedCommands: ['after-repair'],
+      commandIds: { 'after-repair': '10' },
+      legacyBuiltinsMigrated: true,
+      updatedAt: '2027-01-02T00:02:00.000Z',
+    });
+    const dirEntries = await readdir(join(dir, 'nested'));
+    expect(dirEntries.some((name) => name.startsWith('slash-commands-state.json.corrupt-'))).toBe(true);
+    expect(store.read('cli_a').managedCommands).toEqual(['after-repair']);
   });
 });
 
@@ -482,5 +591,297 @@ describe('hasSlashCommandScopes', () => {
       await hasSlashCommandScopes(makeChannel({ code: 0, data: { app: {} } }), 'cli_test'),
     ).toBeNull();
     expect(await hasSlashCommandScopes(makeChannel('fail'), 'cli_test')).toBeNull();
+  });
+});
+
+describe('planSlashPanelSync & syncProfileSlashCommands', () => {
+  it('plans repo/all/off modes, deducts external quota, protects external conflicts, and migrates retired builtins', () => {
+    const builtins = buildSlashCommandManifest({ agentKind: 'claude' });
+    const catalogEntries = [
+      { name: 'repo-z', description: '项目技能 Z。更多说明。', source: 'repo' as const, enabled: true },
+      { name: 'repo-a', description: '项目技能 A', source: 'repo' as const, enabled: true },
+      { name: 'user-pin', description: '置顶全局技能', source: 'user' as const, enabled: true },
+      { name: 'user-other', description: '其他全局技能', source: 'user' as const, enabled: true },
+      { name: 'plugin:bad', description: '冒号插件命令', source: 'plugin' as const, enabled: true },
+      { name: 'disabled-one', description: '已禁用', source: 'repo' as const, enabled: false },
+      { name: 'clear', description: 'CLI 内置 clear', source: 'cli-builtin' as const, enabled: true },
+      { name: 'compact', description: '安全 CLI 内置 compact', source: 'cli-builtin' as const, enabled: true },
+      { name: 'ext-dup', description: '与外部手工重名', source: 'repo' as const, enabled: true },
+      { name: 'repo-hidden', description: '黑名单技能', source: 'repo' as const, enabled: true },
+    ];
+    const remoteItems: SlashCommandItem[] = [
+      {
+        command: 'doctor',
+        command_id: 'old_doctor',
+        description: {
+          default_value: '自助诊断近期日志与运行故障',
+          i18n: { zh_cn: '自助诊断近期日志与运行故障', en_us: 'Diagnose recent logs and runtime issues' },
+        },
+      },
+      {
+        command: 'config',
+        command_id: 'custom_config',
+        description: { default_value: '外部手工同名配置' },
+      },
+      { command: 'ext-dup', command_id: 'ext_dup_id', description: { default_value: '外部手工技能' } },
+      { command: 'stale-skill', command_id: 'stale_id', description: { default_value: '旧技能' } },
+    ];
+
+    const plan = planSlashPanelSync({
+      builtins,
+      catalogEntries,
+      catalogAvailable: true,
+      config: {
+        mode: 'repo',
+        include: ['user-pin', 'compact', 'clear', 'missing-inc'],
+        exclude: ['repo-hidden'],
+      },
+      remoteItems,
+      ledger: {
+        managedCommands: ['stale-skill'],
+        commandIds: { 'stale-skill': 'stale_id' },
+        legacyBuiltinsMigrated: false,
+        updatedAt: '',
+      },
+    });
+
+    expect(plan.externalCount).toBe(2); // custom config + ext-dup
+    expect(plan.builtinCount).toBe(5);
+    expect(plan.skillCount).toBe(4); // user-pin, compact, repo-a, repo-z
+    expect(plan.manifest.map((m) => m.command)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'status',
+      'help',
+      'user-pin',
+      'compact',
+      'repo-a',
+      'repo-z',
+    ]);
+    expect(plan.manifest.find((m) => m.command === 'repo-z')).toMatchObject({
+      icon: 'skill_outlined',
+      zhCn: '项目技能 Z',
+      enUs: '项目技能 Z',
+    });
+    expect(plan.deleteTargets).toEqual([
+      { command: 'doctor', commandId: 'old_doctor', reason: 'retired-builtin' },
+      { command: 'stale-skill', commandId: 'stale_id', reason: 'removed-skill' },
+    ]);
+    expect(plan.skipped.map((s) => `${s.command}:${s.reason}`)).toEqual(
+      expect.arrayContaining([
+        'clear:blocked-cli',
+        'missing-inc:not-found-include',
+        'disabled-one:disabled',
+        'ext-dup:external-conflict',
+        'repo-hidden:excluded',
+      ]),
+    );
+
+    const allPlan = planSlashPanelSync({
+      builtins,
+      catalogEntries,
+      catalogAvailable: true,
+      config: { mode: 'all' },
+      remoteItems,
+      ledger: {
+        managedCommands: ['stale-skill'],
+        commandIds: { 'stale-skill': 'stale_id' },
+        legacyBuiltinsMigrated: false,
+        updatedAt: '',
+      },
+    });
+    expect(allPlan.manifest.map((m) => m.command)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'status',
+      'help',
+      'repo-a',
+      'repo-hidden',
+      'repo-z',
+      'user-other',
+      'user-pin',
+    ]);
+    expect(allPlan.skipped.map((s) => `${s.command}:${s.reason}`)).toContain('plugin:bad:invalid-name');
+
+    const offPlan = planSlashPanelSync({
+      builtins,
+      catalogEntries,
+      catalogAvailable: true,
+      config: { mode: 'off', include: ['user-pin'] },
+      remoteItems: [],
+    });
+    expect(offPlan.manifest.map((m) => m.command)).toEqual(['new', 'stop', 'resume', 'status', 'help']);
+    expect(offPlan.skillCount).toBe(0);
+
+    // Enforces 100 - E budget across builtins + skills.
+    const manyExternal: SlashCommandItem[] = Array.from({ length: 94 }, (_, i) => ({
+      command: `ext-${i}`,
+      command_id: `ext_${i}`,
+    }));
+    const tightPlan = planSlashPanelSync({
+      builtins,
+      catalogEntries: [
+        { name: 's-1', source: 'repo', enabled: true },
+        { name: 's-2', source: 'repo', enabled: true },
+      ],
+      catalogAvailable: true,
+      config: { mode: 'repo' },
+      remoteItems: manyExternal,
+    });
+    expect(tightPlan.manifest.map((m) => m.command)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'status',
+      'help',
+      's-1',
+    ]);
+    expect(tightPlan.skipped).toEqual([{ command: 's-2', reason: 'quota-exceeded' }]);
+
+    // Catalog outage must NOT delete previously managed skills.
+    const outagePlan = planSlashPanelSync({
+      builtins,
+      catalogEntries: [],
+      catalogAvailable: false,
+      config: { mode: 'repo' },
+      remoteItems: [{ command: 'keep-me', command_id: 'keep_id' }],
+      ledger: {
+        managedCommands: ['keep-me'],
+        commandIds: { 'keep-me': 'keep_id' },
+        legacyBuiltinsMigrated: true,
+        updatedAt: '',
+      },
+    });
+    expect(outagePlan.deleteTargets).toEqual([]);
+
+    // `include` picks highest-priority source and `exclude` matches case-insensitively.
+    const dupPlan = planSlashPanelSync({
+      builtins,
+      catalogEntries: [
+        { name: 'dup-skill', source: 'user', enabled: false },
+        { name: 'dup-skill', description: '项目版', source: 'repo', enabled: true },
+        { name: 'Case-Me', source: 'repo', enabled: true },
+      ],
+      catalogAvailable: true,
+      config: { mode: 'repo', include: ['dup-skill'], exclude: ['case-me'] },
+      remoteItems: [],
+    });
+    expect(dupPlan.manifest.map((m) => m.command)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'status',
+      'help',
+      'dup-skill',
+    ]);
+    expect(dupPlan.manifest.find((m) => m.command === 'dup-skill')?.zhCn).toBe('项目版');
+    expect(dupPlan.skipped).toEqual([{ command: 'Case-Me', reason: 'excluded' }]);
+  });
+
+  it('orchestrates delete-before-create, persists ledger, preserves external items, and formats summary', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'slash-sync-orch-'));
+    tmpDirs.push(dir);
+    const ledgerPath = join(dir, 'slash-commands-state.json');
+    const backend = createFakeSlashBackend([
+      {
+        command: 'doctor',
+        command_id: 'old_doctor',
+        create_time: '1700000003',
+        description: {
+          default_value: '自助诊断近期日志与运行故障',
+          i18n: { zh_cn: '自助诊断近期日志与运行故障', en_us: 'Diagnose recent logs and runtime issues' },
+        },
+      },
+      {
+        command: 'manual_ext',
+        command_id: 'ext_1',
+        create_time: '1700000002',
+        description: { default_value: '手工指令' },
+      },
+    ], 1_700_000_004);
+
+    let skills = [
+      { name: 'alpha-skill', description: 'Alpha 技能。详情。', source: 'repo' as const, enabled: true },
+    ];
+    const catalog: CommandCatalogProvider = {
+      async listCommands() {
+        return { ok: true, commands: skills };
+      },
+      async resolveCommand() {
+        return { status: 'unknown' };
+      },
+    };
+    const channel = {
+      rawClient: {
+        request: backend.client.request.bind(backend.client),
+        application: {
+          application: {
+            get: async () => ({
+              code: 0,
+              data: { app: { scopes: [...SLASH_COMMAND_TENANT_SCOPES].map((scope) => ({ scope })) } },
+            }),
+          },
+        },
+      },
+    } as unknown as LarkChannel;
+    const profileConfig = createDefaultProfileConfig({
+      agentKind: 'claude',
+      accounts: { app: { id: 'cli_orch', secret: 's', tenant: 'feishu' } },
+      slashCommands: { mode: 'repo' },
+    });
+    profileConfig.workspaces = { default: dir };
+
+    const first = await syncProfileSlashCommands({
+      channel,
+      appId: 'cli_orch',
+      profileConfig,
+      profileDir: dir,
+      stateFile: ledgerPath,
+      commandCatalog: catalog,
+      forceReload: true,
+    });
+    expect(first.failed).toEqual([]);
+    expect(first.deleted).toEqual([{ command: 'doctor', commandId: 'old_doctor', reason: 'retired-builtin' }]);
+    const firstDeleteIdx = backend.calls.findIndex((c) => c.method === 'DELETE' && c.url.endsWith('old_doctor'));
+    const firstPostIdx = backend.calls.findIndex((c) => c.method === 'POST');
+    expect(firstDeleteIdx).toBeGreaterThanOrEqual(0);
+    expect(firstDeleteIdx).toBeLessThan(firstPostIdx);
+    expect(backend.items.map((i) => i.command)).toEqual([
+      'new',
+      'stop',
+      'resume',
+      'status',
+      'help',
+      'alpha-skill',
+      'manual_ext',
+    ]);
+    expect(formatSlashSyncSummaryText(first)).toContain('内建 5 条 + 技能 1 条');
+    expect(formatSlashSyncSummaryText(first)).toContain('清理 1 条');
+    expect(formatSlashSyncSummaryText(first)).toContain('指令面板');
+    expect(formatSlashSyncSummaryText(first)).not.toContain('指令列表');
+
+    const ledgerAfterFirst = new SlashPanelLedgerStore(ledgerPath).read('cli_orch');
+    expect(ledgerAfterFirst.legacyBuiltinsMigrated).toBe(true);
+    expect(ledgerAfterFirst.managedCommands).toContain('alpha-skill');
+    expect(ledgerAfterFirst.managedCommands).not.toContain('manual_ext');
+
+    // Removing alpha-skill cleans it up on next sync while leaving manual_ext intact.
+    skills = [];
+    const second = await syncProfileSlashCommands({
+      channel,
+      appId: 'cli_orch',
+      profileConfig,
+      profileDir: dir,
+      stateFile: ledgerPath,
+      commandCatalog: catalog,
+      forceReload: true,
+    });
+    expect(second.deleted).toEqual([
+      { command: 'alpha-skill', commandId: expect.any(String), reason: 'removed-skill' },
+    ]);
+    expect(backend.items.some((i) => i.command === 'alpha-skill')).toBe(false);
+    expect(backend.items.some((i) => i.command === 'manual_ext')).toBe(true);
   });
 });

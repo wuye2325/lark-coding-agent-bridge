@@ -26,6 +26,7 @@ import {
   configFailedCard,
   configFormCard,
   configSavedCard,
+  formatSlashGrantSummaryStats,
   groupMsgScopeGrantCard,
   groupMsgScopeGrantedCard,
   slashCommandScopeGrantCard,
@@ -35,11 +36,13 @@ import {
 import { GROUP_MSG_SCOPE, hasGroupMsgScope, hasSlashCommandScopes } from '../bot/app-scope';
 import {
   asSlashCommandClient,
-  buildSlashCommandManifest,
+  formatSkippedDetails,
+  formatSlashSyncSummaryText,
   SLASH_COMMAND_TENANT_SCOPES,
-  syncSlashCommands,
-  type SlashCommandSpec,
+  syncProfileSlashCommands,
+  toSlashCommandSyncSummary,
 } from '../bot/slash-commands';
+import type { CommandCatalogProvider } from '../agent/command-catalog';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, isManaged, sendManagedCard, updateManagedCard } from '../card/managed';
 import {
@@ -166,6 +169,8 @@ export interface Controls {
   /** In-meeting agent manager; present only while the channel is connected and
    * `meeting.enabled` is on. Late-bound by startChannel. */
   meeting?: MeetingManager;
+  /** Shared command catalog used by `/config slash` and `/config` card sync. */
+  commandCatalog?: CommandCatalogProvider;
 }
 
 export interface CommandContext {
@@ -2019,7 +2024,8 @@ async function saveAccessConfig(
 // ────────────── /config — preferences form ──────────────
 
 async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
-  const sub = args.trim().split(/\s+/)[0] ?? '';
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  const sub = parts[0] ?? '';
   switch (sub) {
     case '':
       return showConfigForm(ctx);
@@ -2028,9 +2034,9 @@ async function handleConfig(args: string, ctx: CommandContext): Promise<void> {
     case 'cancel':
       return cancelConfig(ctx);
     case 'slash':
-      return handleConfigSlash(ctx);
+      return handleConfigSlash(ctx, parts[1]);
     default:
-      await reply(ctx, '用法：`/config` 或 `/config slash`');
+      await reply(ctx, '用法：`/config` 或 `/config slash [off|repo|all]`');
   }
 }
 
@@ -2047,55 +2053,59 @@ export function cancelPendingSlashScopeGrants(profile?: string): void {
   }
 }
 
-async function handleConfigSlash(ctx: CommandContext): Promise<void> {
+async function handleConfigSlash(ctx: CommandContext, rawMode?: string): Promise<void> {
+  const modeArg = rawMode?.trim().toLowerCase();
+  if (modeArg !== undefined && modeArg !== '') {
+    if (modeArg !== 'off' && modeArg !== 'repo' && modeArg !== 'all') {
+      await reply(ctx, '用法：`/config slash` 或 `/config slash off|repo|all`');
+      return;
+    }
+    await configOps.saveSlashCommandsConfig(ctx.controls, (current) => ({
+      ...current,
+      mode: modeArg,
+    }));
+  }
+
   const appId = ctx.controls.cfg.accounts.app.id;
-  const manifest = buildSlashCommandManifest({
-    agentKind: ctx.controls.profileConfig.agentKind,
-    meetingEnabled: Boolean(ctx.controls.profileConfig.meeting?.enabled),
-  });
   const hasScopes = await hasSlashCommandScopes(ctx.channel, appId);
   if (hasScopes === false) {
-    await promptSlashCommandScopeGrant(ctx, appId, manifest);
+    await promptSlashCommandScopeGrant(ctx, appId);
     return;
   }
 
-  const client = asSlashCommandClient(ctx.channel);
-  if (!client) {
+  if (!asSlashCommandClient(ctx.channel)) {
     await reply(ctx, '⚠️ 当前通道不支持直接调用斜杠指令接口，请检查运行环境。');
     return;
   }
 
-  const res = await syncSlashCommands({ client, manifest });
+  const paths = commandProfilePaths(ctx);
+  const res = await syncProfileSlashCommands({
+    channel: ctx.channel,
+    appId,
+    profileConfig: ctx.controls.profileConfig,
+    profileDir: paths.profileDir,
+    stateFile: paths.slashCommandsStateFile,
+    commandCatalog: ctx.controls.commandCatalog,
+    forceReload: true,
+  });
   if (res.missingPermission) {
-    await promptSlashCommandScopeGrant(ctx, appId, manifest);
+    await promptSlashCommandScopeGrant(ctx, appId);
     return;
   }
-  const updatedPart = res.updated.length > 0 ? `，重排/更新 ${res.updated.length} 条` : '';
-  if (res.failed.length > 0) {
-    await reply(
-      ctx,
-      `⚠️ 飞书 \`/\` 指令面板同步部分失败（新增 ${res.created.length} 条${updatedPart}，已有 ${res.existing.length} 条，失败 ${res.failed.length} 条）：${res.failed[0]?.error ?? '未知错误'}`,
-    );
-    return;
-  }
-  await reply(
-    ctx,
-    `✅ 飞书 \`/\` 指令面板已同步（新增 ${res.created.length} 条${updatedPart}，已有 ${res.existing.length} 条）。\n飞书客户端缓存刷新后，在输入框打 \`/\` 即可看到指令列表。`,
-  );
+  await reply(ctx, formatSlashSyncSummaryText(res));
 }
 
 function formatSlashGrantResultText(summary: SlashCommandSyncSummary): string {
-  const updatedPart = (summary.updated ?? 0) > 0 ? `，重排/更新 ${summary.updated} 条` : '';
+  const stats = formatSlashGrantSummaryStats(summary);
   if (summary.failed > 0) {
-    return `⚠️ 斜杠指令权限已生效，但同步存在失败（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。请稍后重试 \`/config slash\`。`;
+    return `⚠️ 斜杠指令权限已生效，但同步存在失败（${stats}，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。请稍后重试 \`/config slash\`。`;
   }
-  return `✅ 斜杠指令权限已生效，并已自动同步（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条）。飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。`;
+  return `✅ 斜杠指令权限已生效，并已自动同步（${stats}）。飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。`;
 }
 
 async function promptSlashCommandScopeGrant(
   ctx: CommandContext,
   appId: string,
-  manifest: readonly SlashCommandSpec[],
 ): Promise<void> {
   const grantKey = `${ctx.controls.profile}:${appId}`;
   activeSlashScopeGrants.get(grantKey)?.abort();
@@ -2144,7 +2154,7 @@ async function promptSlashCommandScopeGrant(
     log.warn('command', 'slash-scope-grant-card-send-failed', { err: String(err) });
     await reply(
       ctx,
-      `缺少斜杠指令权限，请点此一键补授权（约 ${expireMins} 分钟内有效）：\n${link.url}\n\n_确认授权后会自动同步内建指令面板，无需重启 bot。_`,
+      `缺少斜杠指令权限，请点此一键补授权（约 ${expireMins} 分钟内有效）：\n${link.url}\n\n_确认授权后会自动同步斜杠指令面板，无需重启 bot。_`,
     );
   }
 
@@ -2156,30 +2166,29 @@ async function promptSlashCommandScopeGrant(
           return;
         }
         log.info('command', 'slash-scope-granted', { appId });
-        const client = asSlashCommandClient(ctx.channel);
         let summary: SlashCommandSyncSummary;
-        if (client) {
-          const res = await syncSlashCommands({
-            client,
-            manifest,
+        if (asSlashCommandClient(ctx.channel)) {
+          const paths = commandProfilePaths(ctx);
+          const res = await syncProfileSlashCommands({
+            channel: ctx.channel,
+            appId,
+            profileConfig: ctx.controls.profileConfig,
+            profileDir: paths.profileDir,
+            stateFile: paths.slashCommandsStateFile,
+            commandCatalog: ctx.controls.commandCatalog,
+            forceReload: true,
             signal: controller.signal,
           });
           if (res.aborted || controller.signal.aborted) {
             if (sent) forgetManagedCard(sent.messageId);
             return;
           }
-          summary = {
-            created: res.created.length,
-            updated: res.updated.length,
-            existing: res.existing.length,
-            failed: res.failed.length,
-            ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
-          };
+          summary = toSlashCommandSyncSummary(res);
         } else {
           summary = {
             created: 0,
             existing: 0,
-            failed: manifest.length,
+            failed: 1,
             error: '当前通道不支持直接调用斜杠指令接口',
           };
         }
@@ -2293,6 +2302,7 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     replyInThreadInGroup: getReplyInThreadInGroup(ctx.controls.cfg),
     busyMessageMode: getBusyMessageMode(ctx.controls.cfg),
     larkCliIdentity: ctx.controls.profileConfig.larkCli.identityPreset,
+    slashCommandsMode: ctx.controls.profileConfig.slashCommands.mode,
     allowedUsers: access.allowedUsers,
     allowedChats: access.allowedChats,
     admins: access.admins,
@@ -2469,6 +2479,17 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     rawLarkCliIdentity === 'user-default' || rawLarkCliIdentity === 'bot-only'
       ? rawLarkCliIdentity
       : ctx.controls.profileConfig.larkCli.identityPreset;
+  const rawSlashMode = String(fv.slash_commands_mode ?? '').trim();
+  const prevSlashCommands = ctx.controls.profileConfig.slashCommands;
+  const slashCommandsMode =
+    rawSlashMode === 'off' || rawSlashMode === 'repo' || rawSlashMode === 'all'
+      ? rawSlashMode
+      : prevSlashCommands.mode;
+  const slashModeChanged = slashCommandsMode !== prevSlashCommands.mode;
+  const nextSlashCommands: ProfileConfig['slashCommands'] = {
+    ...prevSlashCommands,
+    mode: slashCommandsMode,
+  };
   // Effective preset = what actually gets applied to lark-cli. Team mode forces
   // bot-only regardless of the stored identity select; the select value is still
   // saved verbatim so it comes back when switching to personal mode. Re-apply
@@ -2526,7 +2547,14 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         larkCliPolicyApplied = true;
         failureStep = 'config.save';
       }
-      await savePreferencesConfig(ctx, nextPreferences, requireMentionInGroup, larkCliIdentity, mode);
+      await savePreferencesConfig(
+        ctx,
+        nextPreferences,
+        requireMentionInGroup,
+        larkCliIdentity,
+        mode,
+        slashModeChanged ? nextSlashCommands : undefined,
+      );
     } catch (err) {
       let rollbackFailed = false;
       if (larkCliIdentityChanged) {
@@ -2586,6 +2614,7 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         replyInThreadInGroup,
         busyMessageMode,
         larkCliIdentity,
+        slashCommandsMode,
         allowedUsers: access.allowedUsers,
         allowedChats: access.allowedChats,
         admins: access.admins,
@@ -2598,6 +2627,51 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     // the scope and, if missing, push a one-click re-authorization link.
     if (!requireMentionInGroup) {
       await promptGroupMsgScopeIfMissing(ctx);
+    }
+    if (slashModeChanged) {
+      const appId = ctx.controls.cfg.accounts.app.id;
+      const hasScopes = await hasSlashCommandScopes(ctx.channel, appId);
+      if (hasScopes === false) {
+        await promptSlashCommandScopeGrant(ctx, appId);
+      } else if (asSlashCommandClient(ctx.channel)) {
+        const paths = commandProfilePaths(ctx);
+        void syncProfileSlashCommands({
+          channel: ctx.channel,
+          appId,
+          profileConfig: ctx.controls.profileConfig,
+          profileDir: paths.profileDir,
+          stateFile: paths.slashCommandsStateFile,
+          commandCatalog: ctx.controls.commandCatalog,
+          forceReload: true,
+        }).then((res) => {
+          if (res.missingPermission) {
+            void promptSlashCommandScopeGrant(ctx, appId).catch(() => {});
+          } else {
+            const payload = {
+              mode: res.mode,
+              builtins: res.builtinCount,
+              skills: res.skillCount,
+              created: res.created.length,
+              updated: res.updated.length,
+              deleted: res.deleted.length,
+              skipped: res.skipped.length,
+              ...(res.skipped.length > 0 ? { skippedDetails: formatSkippedDetails(res.skipped) } : {}),
+              failed: res.failed.length,
+              catalogUnavailable: res.catalogUnavailable,
+            };
+            if (res.failed.length > 0 || res.catalogUnavailable) {
+              log.warn('command', 'config-slash-sync-partial', {
+                ...payload,
+                ...(res.failed[0]?.error ? { error: res.failed[0].error } : {}),
+              });
+            } else {
+              log.info('command', 'config-slash-synced', payload);
+            }
+          }
+        }).catch((err) => {
+          log.warn('command', 'config-slash-sync-failed', { err: String(err) });
+        });
+      }
     }
   })();
 }
@@ -2696,6 +2770,7 @@ async function savePreferencesConfig(
   requireMentionInGroup: boolean,
   larkCliIdentity: ProfileConfig['larkCli']['identityPreset'],
   mode: ProfileMode,
+  slashCommands?: ProfileConfig['slashCommands'],
 ): Promise<void> {
   return configOps.savePreferencesConfig(
     ctx.controls,
@@ -2703,6 +2778,8 @@ async function savePreferencesConfig(
     requireMentionInGroup,
     larkCliIdentity,
     mode,
+    undefined,
+    slashCommands,
   );
 }
 

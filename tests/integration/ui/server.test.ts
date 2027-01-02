@@ -1,7 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { LarkChannel } from '@larksuite/channel';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { CommandCatalogProvider } from '../../../src/agent/command-catalog';
+import { SLASH_COMMAND_TENANT_SCOPES } from '../../../src/bot/slash-commands';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
 import {
   createRootConfig,
@@ -23,6 +26,62 @@ let base: string;
 // profile -> controls (a MutableProfileState/Controls-ish object)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let online: Map<string, any>;
+// profile -> optional fake channel
+let channels: Map<string, LarkChannel>;
+let remoteItems: Array<Record<string, unknown>>;
+
+function createFakeSlashChannel(): LarkChannel {
+  let clock = 1_700_000_010;
+  return {
+    rawClient: {
+      application: {
+        application: {
+          get: async () => ({
+            code: 0,
+            data: { app: { scopes: [...SLASH_COMMAND_TENANT_SCOPES].map((scope) => ({ scope })) } },
+          }),
+        },
+      },
+      request: async (payload: { method: string; url: string; data?: Record<string, unknown> }) => {
+        if (payload.method === 'GET') {
+          return { code: 0, data: { items: remoteItems.map((item) => ({ ...item })) } };
+        }
+        if (payload.method === 'POST') {
+          const cmd = String(payload.data?.command ?? '');
+          const id = `created_${cmd}`;
+          clock += 1;
+          remoteItems.unshift({ ...payload.data, command_id: id, create_time: String(clock) });
+          return { code: 0, data: { command_id: id } };
+        }
+        if (payload.method === 'DELETE') {
+          const id = decodeURIComponent(payload.url.split('/').pop() ?? '');
+          const idx = remoteItems.findIndex((i) => i.command_id === id);
+          if (idx >= 0) remoteItems.splice(idx, 1);
+          return { code: 0, data: {} };
+        }
+        if (payload.method === 'PATCH') {
+          return { code: 0, data: {} };
+        }
+        throw new Error(`Unexpected request: ${payload.method} ${payload.url}`);
+      },
+    },
+  } as unknown as LarkChannel;
+}
+
+const fakeCatalog: CommandCatalogProvider = {
+  async listCommands() {
+    return {
+      ok: true,
+      commands: [
+        { name: 'repo-a', description: '项目技能 A', source: 'repo', enabled: true },
+        { name: 'user-b', description: '全局技能 B', source: 'user', enabled: true },
+      ],
+    };
+  },
+  async resolveCommand() {
+    return { status: 'unknown' };
+  },
+};
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function makeControls(profile: string): Promise<any> {
@@ -34,6 +93,7 @@ async function makeControls(profile: string): Promise<any> {
     profileConfig: root.profiles[profile]!,
     ownerRefreshState: 'unknown',
     processId: 'test',
+    commandCatalog: fakeCatalog,
     refreshOwner: async () => {},
     restart: async () => {},
   };
@@ -43,7 +103,7 @@ function stubSupervisor(): UiSupervisor {
   return {
     isOnline: (p) => online.has(p),
     controlsFor: (p) => online.get(p),
-    channelFor: () => undefined,
+    channelFor: (p) => channels.get(p),
     list: () =>
       [...online.keys()].map((p) => ({
         profile: p,
@@ -96,6 +156,9 @@ beforeEach(async () => {
 
   online = new Map();
   online.set('claude', await makeControls('claude')); // claude online, work offline
+  channels = new Map();
+  remoteItems = [];
+  channels.set('claude', createFakeSlashChannel());
 
   handle = await startUiServer({ supervisor: stubSupervisor(), version: 'test', rootDir });
   base = `http://127.0.0.1:${handle.port}`;
@@ -270,5 +333,41 @@ describe('ui server (supervisor-backed)', () => {
   it('returns 404 for an unknown QR registration session', async () => {
     const res = await get('/api/profiles/qr/status?sessionId=nope', handle.token);
     expect(res.status).toBe(404);
+  });
+
+  it('reads/writes slashCommands via /api/config, syncs live on change, and exposes /api/slash-commands/sync', async () => {
+    const initial = await json(await get('/api/config', handle.token));
+    expect(initial.slashCommands).toEqual({ mode: 'repo' });
+
+    const saved = await json(
+      await post('/api/config', handle.token, {
+        slashCommands: { mode: 'all', include: [' /user-b ', 'user-b'], exclude: ['repo-a'] },
+      }),
+    );
+    expect(saved.slashCommands).toEqual({ mode: 'all', include: ['user-b'], exclude: ['repo-a'] });
+
+    const disk = JSON.parse(await readFile(configPath, 'utf8'));
+    expect(disk.profiles.claude.slashCommands).toEqual({
+      mode: 'all',
+      include: ['user-b'],
+      exclude: ['repo-a'],
+    });
+
+    const synced = await json(
+      await post('/api/slash-commands/sync?profile=claude', handle.token, {}),
+    );
+    expect(synced).toMatchObject({
+      ok: true,
+      missingPermission: false,
+      mode: 'all',
+      builtinCount: 5,
+      skillCount: 1,
+    });
+    expect(synced.summary).toContain('内建 5 条 + 技能 1 条');
+    expect(remoteItems.some((i) => i.command === 'user-b')).toBe(true);
+    expect(remoteItems.some((i) => i.command === 'repo-a')).toBe(false);
+
+    const offline = await post('/api/slash-commands/sync?profile=work', handle.token, {});
+    expect(offline.status).toBe(400);
   });
 });

@@ -6,7 +6,12 @@ import {
   type ModelOption,
 } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
-import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
+import type {
+  AgentKind,
+  LarkCliIdentityPreset,
+  ProfileMode,
+  SlashCommandsSyncMode,
+} from '../config/profile-schema';
 import {
   REPLY_STYLE_PRESETS,
   busyMessageModeLabel,
@@ -53,6 +58,7 @@ export interface ConfigFormOpts {
   replyInThreadInGroup?: boolean;
   busyMessageMode?: BusyMessageMode;
   larkCliIdentity: LarkCliIdentityPreset;
+  slashCommandsMode?: SlashCommandsSyncMode;
   allowedUsers: string[];
   allowedChats: string[];
   admins: string[];
@@ -98,6 +104,10 @@ function replyStylePrefsFromOpts(opts: ConfigFormOpts): ReplyStylePreferences {
     cotMessages: opts.cotMessages,
     busyMessageMode: opts.busyMessageMode === 'steer' ? 'steer' : 'queue',
   };
+}
+
+function slashCommandsModeLabel(mode: SlashCommandsSyncMode): string {
+  return mode === 'off' ? '仅内建命令' : mode === 'all' ? '全量技能（最多 100 条）' : '项目技能（默认）';
 }
 
 /** Form card for `/config`. */
@@ -345,8 +355,30 @@ export function configFormCard(opts: ConfigFormOpts): object {
     },
   ];
 
+  const slashCommandsMode: SlashCommandsSyncMode = opts.slashCommandsMode ?? 'repo';
+  const slashCommandsModeField = [
+    {
+      tag: 'markdown',
+      content:
+        '**`/` 面板技能同步**\n' +
+        '_项目技能(默认):精简内建+工作区项目技能；全量:按优先级填满 100 条；仅内建:不自动同步技能_',
+    },
+    {
+      tag: 'select_static',
+      name: 'slash_commands_mode',
+      initial_option: slashCommandsMode,
+      options: [
+        { text: { tag: 'plain_text', content: '项目技能(默认)' }, value: 'repo' },
+        { text: { tag: 'plain_text', content: '全量技能(最多100条)' }, value: 'all' },
+        { text: { tag: 'plain_text', content: '仅内建命令' }, value: 'off' },
+      ],
+    },
+  ];
+
   const advancedElements: object[] = [
     ...larkCliIdentityField,
+    HR,
+    ...slashCommandsModeField,
     HR,
     ...terminalActionsField,
     HR,
@@ -448,7 +480,8 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n` +
           `**群聊默认话题内回复**:\`${opts.replyInThreadInGroup !== false ? '是' : '否'}\`\n` +
           `**运行中收到新消息**:\`${busyMessageModeLabel(replyStylePrefs.busyMessageMode)}\`\n\n` +
-          `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
+          `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n` +
+          `**\`/\` 面板技能同步**:\`${slashCommandsModeLabel(opts.slashCommandsMode ?? 'repo')}\`\n\n` +
           '**访问控制**' +
           (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +
           '\n' +
@@ -541,19 +574,45 @@ export function slashCommandScopeGrantCard(url: string, expireMins: number): obj
 }
 
 export interface SlashCommandSyncSummary {
+  mode?: SlashCommandsSyncMode;
+  builtins?: number;
+  skills?: number;
   created: number;
   updated?: number;
+  deleted?: number;
+  skipped?: number;
+  skippedSamples?: string[];
+  catalogUnavailable?: boolean;
   existing: number;
   failed: number;
   error?: string;
 }
 
+/** Shared stat summary line formatter for scope-grant cards and plain-text fallbacks. */
+export function formatSlashGrantSummaryStats(summary: SlashCommandSyncSummary): string {
+  const scopePart =
+    summary.builtins !== undefined && summary.skills !== undefined
+      ? `内建 ${summary.builtins} 条 + 技能 ${summary.skills} 条；`
+      : '';
+  const updatedPart = (summary.updated ?? 0) > 0 ? `，重排/更新 ${summary.updated} 条` : '';
+  const deletedPart = (summary.deleted ?? 0) > 0 ? `，清理 ${summary.deleted} 条` : '';
+  const skippedPart = (summary.skipped ?? 0) > 0 ? `，跳过 ${summary.skipped} 条` : '';
+  return `${scopePart}新增 ${summary.created} 条${updatedPart}${deletedPart}${skippedPart}，已有 ${summary.existing} 条`;
+}
+
 /** Replaces {@link slashCommandScopeGrantCard} in place once authorization completes. */
 export function slashCommandScopeGrantedCard(summary: SlashCommandSyncSummary): object {
-  const updatedPart = (summary.updated ?? 0) > 0 ? `，重排/更新 ${summary.updated} 条` : '';
+  const stats = formatSlashGrantSummaryStats(summary);
+  const sampleLine =
+    summary.skippedSamples && summary.skippedSamples.length > 0
+      ? `\n\n_跳过示例：${summary.skippedSamples.join('、')}_`
+      : '';
+  const catalogLine = summary.catalogUnavailable
+    ? '\n\n_指令目录探测失败，本轮保留已有托管技能未清理。_'
+    : '';
   const detail = summary.failed > 0
-    ? `权限已生效，但同步存在失败（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。\n\n_请稍后再执行 \`/config slash\` 重试。_`
-    : `权限已生效，并已自动同步（新增 ${summary.created} 条${updatedPart}，已有 ${summary.existing} 条）。\n\n_飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。_`;
+    ? `权限已生效，但同步存在失败（${stats}，失败 ${summary.failed} 条：${summary.error ?? '未知错误'}）。${sampleLine}${catalogLine}\n\n_请稍后再执行 \`/config slash\` 重试。_`
+    : `权限已生效，并已自动同步（${stats}）。${sampleLine}${catalogLine}\n\n_飞书客户端缓存刷新后，输入 \`/\` 即可看到指令面板。_`;
   return {
     schema: '2.0',
     config: { summary: { content: '授权成功' } },

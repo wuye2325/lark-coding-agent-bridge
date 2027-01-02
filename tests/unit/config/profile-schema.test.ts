@@ -7,6 +7,7 @@ import {
   createDefaultProfileConfig,
   effectiveLarkCliIdentity,
   normalizeProfileConfig,
+  normalizeSlashCommands,
 } from '../../../src/config/profile-schema';
 
 const app = {
@@ -571,6 +572,35 @@ describe('profile schema', () => {
     expect(cfg.permissions).toMatchObject({
       defaultAccess: 'workspace',
       maxAccess: 'workspace',
+    });
+  });
+
+  it('defaults slashCommands mode to repo and normalizes include/exclude lists', () => {
+    const fresh = createDefaultProfileConfig({ agentKind: 'claude', accounts: { app } });
+    expect(fresh.slashCommands).toEqual({ mode: 'repo' });
+
+    const normalized = normalizeProfileConfig({
+      schemaVersion: 2,
+      agentKind: 'claude',
+      accounts: { app },
+      slashCommands: {
+        mode: 'all',
+        include: [' /daily-log ', 'daily-log', 'review', '  '],
+        exclude: ['/secret-skill', 'secret-skill', ''],
+      },
+    });
+    expect(normalized.slashCommands).toEqual({
+      mode: 'all',
+      include: ['daily-log', 'review'],
+      exclude: ['secret-skill'],
+    });
+
+    expect(normalizeSlashCommands({ mode: 'invalid', include: [], exclude: ['  '] })).toEqual({
+      mode: 'repo',
+    });
+    expect(normalizeSlashCommands({ mode: 'off', include: ['a'] })).toEqual({
+      mode: 'off',
+      include: ['a'],
     });
   });
 });

@@ -56,6 +56,30 @@ export interface ModelOption {
   label: string;
 }
 
+export type SlashCommandsSyncMode = "off" | "repo" | "all";
+
+export interface SlashCommandsConfig {
+  mode: SlashCommandsSyncMode;
+  include?: string[];
+  exclude?: string[];
+}
+
+export interface SlashSyncResponse {
+  ok: boolean;
+  missingPermission: boolean;
+  mode: SlashCommandsSyncMode;
+  builtinCount: number;
+  skillCount: number;
+  externalCount: number;
+  created: number;
+  updated: number;
+  deleted: number;
+  skipped: number;
+  failed: number;
+  catalogUnavailable: boolean;
+  summary: string;
+}
+
 export interface ConfigView {
   profile: string;
   agentKind: AgentKind;
@@ -76,6 +100,7 @@ export interface ConfigView {
   replyStylePresets: ReplyStylePreset[];
   larkCliIdentity: LarkCliIdentity;
   meeting: MeetingConfig;
+  slashCommands: SlashCommandsConfig;
   access: {
     allowedUsers: string[];
     allowedChats: string[];

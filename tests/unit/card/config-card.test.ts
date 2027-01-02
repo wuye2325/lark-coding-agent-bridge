@@ -265,6 +265,7 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     }
     for (const advField of [
       'lark_cli_identity',
+      'slash_commands_mode',
       'terminal_actions',
       'max_concurrent_runs',
       'run_idle_timeout_minutes',
@@ -273,6 +274,7 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     }
 
     const json = JSON.stringify(card);
+    expect(json).toContain('"name":"slash_commands_mode"');
     expect(json).toContain('"flex_mode":"bisect"');
     expect(json).toContain('"background_color":"grey-50"');
     expect(json).toContain('"icon_position":"right"');
@@ -317,6 +319,27 @@ describe('configFormCard CardKit 2.0 layout and status cards', () => {
     });
     expect(JSON.stringify(slashGrantedOk)).toContain('新增 5 条');
     expect(JSON.stringify(slashGrantedOk)).toContain('已有 2 条');
+
+    const slashGrantedRich = slashCommandScopeGrantedCard({
+      builtins: 5,
+      skills: 3,
+      created: 2,
+      updated: 1,
+      deleted: 4,
+      skipped: 2,
+      skippedSamples: ['/clear（CLI 冲突/保留指令）'],
+      existing: 6,
+      failed: 0,
+    });
+    const richJson = JSON.stringify(slashGrantedRich);
+    expect(richJson).toContain('内建 5 条 + 技能 3 条');
+    expect(richJson).toContain('清理 4 条');
+    expect(richJson).toContain('跳过 2 条');
+    expect(richJson).toContain('/clear（CLI 冲突/保留指令）');
+
+    const savedWithSlash = JSON.stringify(configSavedCard({ ...base, slashCommandsMode: 'all' }));
+    expect(savedWithSlash).toContain('面板技能同步');
+    expect(savedWithSlash).toContain('全量技能');
 
     const slashGrantedUpdated = slashCommandScopeGrantedCard({
       created: 1,

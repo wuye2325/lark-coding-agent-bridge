@@ -9,7 +9,13 @@ import {
 } from './profile-store';
 import { saveConfig } from './store';
 import { secretKeyForApp, type AppConfig, type AppPreferences } from './schema';
-import type { ProfileAccess, ProfileConfig, ProfileMode } from './profile-schema';
+import {
+  normalizeSlashCommands,
+  type ProfileAccess,
+  type ProfileConfig,
+  type ProfileMode,
+  type SlashCommandsConfig,
+} from './profile-schema';
 import { applyLarkCliIdentityPolicy } from '../lark-cli/identity-policy';
 import { log, reportMetric } from '../core/logger';
 
@@ -167,7 +173,10 @@ export async function savePreferencesConfig(
   mode: ProfileMode,
   /** In-meeting agent settings; omitted by callers that don't edit them. */
   meeting?: ProfileConfig['meeting'],
+  /** Slash panel sync settings; omitted by callers that don't edit them. */
+  slashCommands?: ProfileConfig['slashCommands'],
 ): Promise<void> {
+  const normalizedSlashCommands = slashCommands ? normalizeSlashCommands(slashCommands) : undefined;
   const larkCli = {
     identityPreset: larkCliIdentity,
     localUserImport: {
@@ -183,6 +192,7 @@ export async function savePreferencesConfig(
       state.profileConfig.larkCli = larkCli;
       state.profileConfig.mode = mode;
       if (meeting) state.profileConfig.meeting = meeting;
+      if (normalizedSlashCommands) state.profileConfig.slashCommands = normalizedSlashCommands;
       await saveConfig(state.cfg, state.configPath);
       return;
     }
@@ -202,10 +212,45 @@ export async function savePreferencesConfig(
         requireMentionInGroup,
       },
       ...(meeting ? { meeting } : {}),
+      ...(normalizedSlashCommands ? { slashCommands: normalizedSlashCommands } : {}),
       larkCli,
     };
     await saveRootConfig(root, state.configPath);
     state.profileConfig = root.profiles[state.profile]!;
     state.cfg = runtimeProfileConfig(root, state.profile);
+  });
+}
+
+/**
+ * Mutate the profile's Feishu slash panel sync settings under the config file
+ * lock, persist, and refresh in-memory state.
+ */
+export async function saveSlashCommandsConfig(
+  state: MutableProfileState,
+  mutate: (current: SlashCommandsConfig) => SlashCommandsConfig,
+): Promise<SlashCommandsConfig> {
+  return withConfigFileLock(state.configPath, async () => {
+    const root = await loadRootConfig(state.configPath);
+    if (!root) {
+      const next = normalizeSlashCommands(mutate(state.profileConfig.slashCommands));
+      state.profileConfig = {
+        ...state.profileConfig,
+        slashCommands: next,
+      };
+      await saveConfig(state.cfg, state.configPath);
+      return next;
+    }
+
+    const profile = root.profiles[state.profile];
+    if (!profile) throw new Error(`profile not found: ${state.profile}`);
+    const next = normalizeSlashCommands(mutate(profile.slashCommands));
+    root.profiles[state.profile] = {
+      ...profile,
+      slashCommands: next,
+    };
+    await saveRootConfig(root, state.configPath);
+    state.profileConfig = root.profiles[state.profile]!;
+    state.cfg = runtimeProfileConfig(root, state.profile);
+    return next;
   });
 }

@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CommandCatalogEntry, CommandCatalogProvider } from '../../../src/agent/command-catalog';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { SLASH_COMMAND_TENANT_SCOPES } from '../../../src/bot/slash-commands';
 import {
@@ -12,7 +13,7 @@ import {
   type Controls,
 } from '../../../src/commands/index';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema';
-import { runtimeProfileConfig } from '../../../src/config/profile-store';
+import { createRootConfig, runtimeProfileConfig, saveRootConfig } from '../../../src/config/profile-store';
 import { SessionStore } from '../../../src/session/store';
 import { WorkspaceStore } from '../../../src/workspace/store';
 import { FakeAgentAdapter } from '../../helpers/fake-agent';
@@ -43,10 +44,24 @@ afterEach(async () => {
 });
 
 describe('/config slash command', () => {
-  it('syncs slash commands directly when the app already has both scopes', async () => {
+  it('syncs streamlined builtins + repo skills directly when scopes are present, preserves external, and cleans retired legacy builtins', async () => {
     const h = await createHarness({
       grantedScopes: [...SLASH_COMMAND_TENANT_SCOPES],
-      existingCommands: ['new', 'external_keep'],
+      existingCommands: [
+        'new',
+        'external_keep',
+        {
+          command: 'doctor',
+          description: {
+            default_value: '自助诊断近期日志与运行故障',
+            i18n: { zh_cn: '自助诊断近期日志与运行故障', en_us: 'Diagnose recent logs and runtime issues' },
+          },
+        },
+      ],
+      catalogEntries: [
+        { name: 'repo-tool', description: '工作区工具。说明。', source: 'repo', enabled: true },
+        { name: 'global-tool', description: '全局工具', source: 'user', enabled: true },
+      ],
     });
 
     expect(await h.command('/config slash', 'ou_owner')).toBe(true);
@@ -54,21 +69,70 @@ describe('/config slash command', () => {
 
     const replyText = JSON.stringify(h.channel.sent.at(-1)?.content);
     expect(replyText).toContain('指令面板已同步');
-    expect(replyText).toContain('新增');
-    expect(replyText).toContain('重排/更新 1 条');
-    expect(replyText).toContain('已有 2 条');
+    expect(replyText).toContain('内建 5 条 + 技能 1 条');
+    expect(replyText).toContain('清理 1 条');
     expect(h.remote.has('external_keep')).toBe(true);
-    expect(h.remote.has('help')).toBe(true);
-    expect(h.remote.has('config')).toBe(true);
-    expect(h.items.map((item) => item.command).slice(0, 6)).toEqual([
+    expect(h.remote.has('doctor')).toBe(false);
+    expect(h.remote.has('config')).toBe(false);
+    expect(h.remote.has('repo-tool')).toBe(true);
+    expect(h.remote.has('global-tool')).toBe(false);
+    expect(h.items.map((item) => item.command)).toEqual([
       'new',
       'stop',
       'resume',
-      'config',
       'status',
       'help',
+      'repo-tool',
+      'external_keep',
     ]);
-    expect(h.items.at(-1)?.command).toBe('external_keep');
+  });
+
+  it('persists mode changes via /config slash off|repo|all and rejects invalid modes', async () => {
+    const h = await createHarness({
+      grantedScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+      catalogEntries: [
+        { name: 'repo-tool', description: '项目工具', source: 'repo', enabled: true },
+        { name: 'user-tool', description: '全局工具', source: 'user', enabled: true },
+      ],
+    });
+
+    expect(await h.command('/config slash all', 'ou_owner')).toBe(true);
+    expect(h.controls.profileConfig.slashCommands.mode).toBe('all');
+    expect(h.remote.has('repo-tool')).toBe(true);
+    expect(h.remote.has('user-tool')).toBe(true);
+
+    const diskAfterAll = JSON.parse(await readFile(h.configPath, 'utf8'));
+    expect(diskAfterAll.profiles.claude.slashCommands.mode).toBe('all');
+
+    expect(await h.command('/config slash off', 'ou_owner')).toBe(true);
+    expect(h.remote.has('repo-tool')).toBe(false);
+    expect(h.remote.has('user-tool')).toBe(false);
+
+    expect(await h.command('/config slash bogus', 'ou_owner')).toBe(true);
+    expect(JSON.stringify(h.channel.sent.at(-1)?.content)).toContain('/config slash off|repo|all');
+  });
+
+  it('persists slash_commands_mode on /config card submit and triggers background sync', async () => {
+    const h = await createHarness({
+      grantedScopes: [...SLASH_COMMAND_TENANT_SCOPES],
+      catalogEntries: [
+        { name: 'repo-tool', description: '项目工具', source: 'repo', enabled: true },
+        { name: 'user-tool', description: '全局工具', source: 'user', enabled: true },
+      ],
+    });
+
+    expect(
+      await h.command('/config submit', 'ou_owner', { slash_commands_mode: 'all' }),
+    ).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(h.remote.has('user-tool')).toBe(true);
+        expect(h.remote.has('repo-tool')).toBe(true);
+      },
+      { timeout: 3000 },
+    );
+    const disk = JSON.parse(await readFile(h.configPath, 'utf8'));
+    expect(disk.profiles.claude.slashCommands.mode).toBe('all');
   });
 
   it('sends an incremental auth link card when scopes are missing and auto-syncs after completion', async () => {
@@ -209,29 +273,40 @@ describe('/config slash command', () => {
 
 async function createHarness(opts: {
   grantedScopes: string[];
-  existingCommands?: string[];
+  existingCommands?: Array<string | Record<string, unknown>>;
+  catalogEntries?: CommandCatalogEntry[];
 }) {
   const rootDir = await mkdtemp(join(tmpdir(), 'config-slash-'));
   roots.push(rootDir);
+  const configPath = join(rootDir, 'config.json');
   const profileConfig = createDefaultProfileConfig({
     agentKind: 'claude',
     accounts: { app: { id: 'cli_slash', secret: 'secret', tenant: 'feishu' } },
     access: { allowedUsers: ['ou_owner'], allowedChats: [], admins: [] },
   });
-  const cfg = runtimeProfileConfig(
-    {
-      schemaVersion: 2,
-      activeProfile: 'claude',
-      preferences: {},
-      profiles: { claude: profileConfig },
+  profileConfig.workspaces = { default: rootDir };
+  const root = createRootConfig('claude', profileConfig);
+  await saveRootConfig(root, configPath);
+  const cfg = runtimeProfileConfig(root, 'claude');
+  const items: Array<Record<string, unknown>> = (opts.existingCommands ?? []).map((entry, idx) => {
+    const obj = typeof entry === 'string' ? { command: entry } : entry;
+    const command = String(obj.command);
+    return {
+      ...obj,
+      command,
+      command_id: `id_${command}`,
+      create_time: String(1_700_000_000 - idx),
+    };
+  });
+  const catalogEntries = opts.catalogEntries ?? [];
+  const commandCatalog: CommandCatalogProvider = {
+    async listCommands() {
+      return { ok: true, commands: catalogEntries };
     },
-    'claude',
-  );
-  const items: Array<Record<string, unknown>> = (opts.existingCommands ?? []).map((command, idx) => ({
-    command,
-    command_id: `id_${command}`,
-    create_time: String(1_700_000_000 - idx),
-  }));
+    async resolveCommand() {
+      return { status: 'unknown' };
+    },
+  };
   const remote = new Map<string, Record<string, unknown>>(
     items.map((item) => [item.command as string, item]),
   );
@@ -290,9 +365,10 @@ async function createHarness(opts: {
     async refreshOwner() {},
     async restart() {},
     async exit() {},
-    configPath: join(rootDir, 'config.json'),
+    configPath,
     cfg,
     processId: 'proc-1',
+    commandCatalog,
   };
   const sessions = new SessionStore(join(rootDir, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(rootDir, 'workspaces.json'));
@@ -303,7 +379,13 @@ async function createHarness(opts: {
     channel,
     remote,
     items,
-    async command(content: string, senderId: string): Promise<boolean> {
+    controls,
+    configPath,
+    async command(
+      content: string,
+      senderId: string,
+      formValue?: Record<string, unknown>,
+    ): Promise<boolean> {
       const msg: NormalizedMessage = {
         messageId: 'om_cmd',
         chatId: 'oc_p2p',
@@ -328,6 +410,7 @@ async function createHarness(opts: {
         agent,
         activeRuns,
         controls,
+        ...(formValue ? { fromCardAction: true, formValue } : {}),
       };
       return tryHandleCommand(ctx);
     },

@@ -1,4 +1,5 @@
 import type { LarkChannel } from '@larksuite/channel';
+import type { CommandCatalogProvider } from '../agent/command-catalog';
 import type { KnownChat } from '../bot/lark-info';
 import type { MutableProfileState } from '../config/config-ops';
 import type { Controls } from '../commands';
@@ -13,6 +14,7 @@ import type { ManagedStatus } from '../runtime/supervisor';
 export interface UiRuntime extends MutableProfileState {
   botOwnerId?: string;
   knownChats?: KnownChat[];
+  commandCatalog?: CommandCatalogProvider;
   refreshOwner(channel?: LarkChannel): Promise<void>;
   restart(opts?: { wait?: boolean }): Promise<void>;
 }
