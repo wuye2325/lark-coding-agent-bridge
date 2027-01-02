@@ -1336,91 +1336,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
   });
 
-  // Resolve and gate Agent slash commands after debouncing so preceding
-  // attachments in the same window are never orphaned and unknown commands
-  // stop at 0 tokens before downloading media or fetching quotes.
   let resolvedSlash: ResolvedSlashCommand | undefined;
   if (slashClassification.kind !== 'text') {
-    const { slash, mergedArgs } = slashClassification;
-    const blockedMsg = checkBlockedCliCommand(slash.name);
-    if (blockedMsg) {
-      log.info('slash', 'blocked-cli-command', { scope, command: slash.rawCommand });
-      await channel.send(chatId, { markdown: blockedMsg }, sendOpts);
-      return;
-    }
-    const agentKind = controls.profileConfig.agentKind;
-    const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
-    const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
-    if (ws?.ok) {
-      const lookup = await commandCatalog.resolveCommand({
-        agentKind,
-        cwd: ws.cwdRealpath,
-        commandName: slash.name,
-        ...(agentKind === 'codex' && controls.profileConfig.codex?.binaryPath
-          ? { binaryPath: controls.profileConfig.codex.binaryPath }
-          : {}),
-        ...(agentKind === 'antigravity' && controls.profileConfig.antigravity?.binaryPath
-          ? { binaryPath: controls.profileConfig.antigravity.binaryPath }
-          : {}),
-        ...(controls.profileConfig.codex?.codexHome
-          ? { codexHome: controls.profileConfig.codex.codexHome }
-          : {}),
-        ...(controls.profileConfig.codex?.inheritCodexHome !== undefined
-          ? { inheritCodexHome: controls.profileConfig.codex.inheritCodexHome }
-          : {}),
-        ...(deps.profileDir ? { profileStateDir: deps.profileDir } : {}),
-      });
-      if (lookup.status === 'disabled') {
-        log.info('slash', 'disabled-skill', { scope, command: slash.rawCommand });
-        await channel.send(
-          chatId,
-          {
-            markdown: `技能 \`/${lookup.canonicalName}\` 当前在 Codex 中已禁用，未执行。`,
-          },
-          sendOpts,
-        );
-        return;
-      }
-      if (lookup.status === 'unknown') {
-        log.info('slash', 'unknown-command', { scope, command: slash.rawCommand, agentKind });
-        await channel.send(
-          chatId,
-          {
-            markdown: `未找到命令或技能 \`/${slash.name}\`。\n\n查看 Bridge 内建命令请发送 \`/help\`。`,
-          },
-          sendOpts,
-        );
-        return;
-      }
-      if (lookup.status === 'found') {
-        resolvedSlash = {
-          canonicalName: lookup.canonicalName,
-          args: mergedArgs,
-          separator: slash.separator,
-          ...(lookup.entry.path ? { skillPath: lookup.entry.path } : {}),
-        };
-      } else {
-        log.warn('command-catalog', 'probe-unavailable-fallback', {
-          scope,
-          agentKind,
-          command: slash.rawCommand,
-          error: lookup.error,
-        });
-        resolvedSlash = {
-          canonicalName: slash.name,
-          args: mergedArgs,
-          separator: slash.separator,
-          degradedFallback: true,
-        };
-      }
-    } else {
-      resolvedSlash = {
-        canonicalName: slash.name,
-        args: mergedArgs,
-        separator: slash.separator,
-        degradedFallback: true,
-      };
-    }
+    const gated = await gateSlashCommand({
+      channel,
+      chatId,
+      sendOpts,
+      scope,
+      slash: slashClassification.slash,
+      mergedArgs: slashClassification.mergedArgs,
+      commandCatalog,
+      controls,
+      workspaces,
+      profileDir: deps.profileDir,
+    });
+    if (gated.blocked) return;
+    resolvedSlash = gated.resolved;
   }
 
   const resourceItems = batch.flatMap((m) =>
@@ -3038,6 +2969,104 @@ export interface ResolvedSlashCommand {
   degradedFallback?: boolean;
 }
 
+/**
+ * Resolve and gate Agent slash commands after debouncing so preceding
+ * attachments in the same window are never orphaned and unknown commands
+ * stop at 0 tokens before downloading media or fetching quotes.
+ */
+async function gateSlashCommand(input: {
+  channel: LarkChannel;
+  chatId: string;
+  sendOpts: ReturnType<typeof replySendOpts>;
+  scope: string;
+  slash: { rawCommand: string; name: string; separator: string };
+  mergedArgs: string;
+  commandCatalog: CommandCatalogProvider;
+  controls: Controls;
+  workspaces: WorkspaceStore;
+  profileDir?: string;
+}): Promise<{ blocked: true } | { blocked: false; resolved?: ResolvedSlashCommand }> {
+  const { channel, chatId, sendOpts, scope, slash, mergedArgs, commandCatalog, controls, workspaces, profileDir } = input;
+  const blockedMsg = checkBlockedCliCommand(slash.name);
+  if (blockedMsg) {
+    log.info('slash', 'blocked-cli-command', { scope, command: slash.rawCommand });
+    await channel.send(chatId, { markdown: blockedMsg }, sendOpts);
+    return { blocked: true };
+  }
+  const agentKind = controls.profileConfig.agentKind;
+  const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
+  const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
+  // Do NOT fall back to degraded passthrough when workspace itself is invalid;
+  // let startRunFlow surface the workspace error at 0 tokens.
+  if (!ws?.ok) {
+    return { blocked: false };
+  }
+  const lookup = await commandCatalog.resolveCommand({
+    agentKind,
+    cwd: ws.cwdRealpath,
+    commandName: slash.name,
+    ...(agentKind === 'codex' && controls.profileConfig.codex?.binaryPath
+      ? { binaryPath: controls.profileConfig.codex.binaryPath }
+      : {}),
+    ...(agentKind === 'antigravity' && controls.profileConfig.antigravity?.binaryPath
+      ? { binaryPath: controls.profileConfig.antigravity.binaryPath }
+      : {}),
+    ...(controls.profileConfig.codex?.codexHome
+      ? { codexHome: controls.profileConfig.codex.codexHome }
+      : {}),
+    ...(controls.profileConfig.codex?.inheritCodexHome !== undefined
+      ? { inheritCodexHome: controls.profileConfig.codex.inheritCodexHome }
+      : {}),
+    ...(profileDir ? { profileStateDir: profileDir } : {}),
+  });
+  if (lookup.status === 'disabled') {
+    log.info('slash', 'disabled-skill', { scope, command: slash.rawCommand });
+    const agentLabel =
+      agentKind === 'codex' ? 'Codex' : agentKind === 'antigravity' ? 'Antigravity' : 'Claude';
+    await channel.send(
+      chatId,
+      { markdown: `技能 \`/${lookup.canonicalName}\` 当前在 ${agentLabel} 中已禁用，未执行。` },
+      sendOpts,
+    );
+    return { blocked: true };
+  }
+  if (lookup.status === 'unknown') {
+    log.info('slash', 'unknown-command', { scope, command: slash.rawCommand, agentKind });
+    await channel.send(
+      chatId,
+      { markdown: `未找到命令或技能 \`/${slash.name}\`。\n\n查看 Bridge 内建命令请发送 \`/help\`。` },
+      sendOpts,
+    );
+    return { blocked: true };
+  }
+  if (lookup.status === 'found') {
+    return {
+      blocked: false,
+      resolved: {
+        canonicalName: lookup.canonicalName,
+        args: mergedArgs,
+        separator: slash.separator,
+        ...(lookup.entry.path ? { skillPath: lookup.entry.path } : {}),
+      },
+    };
+  }
+  log.warn('command-catalog', 'probe-unavailable-fallback', {
+    scope,
+    agentKind,
+    command: slash.rawCommand,
+    error: lookup.error,
+  });
+  return {
+    blocked: false,
+    resolved: {
+      canonicalName: slash.name,
+      args: mergedArgs,
+      separator: slash.separator,
+      degradedFallback: true,
+    },
+  };
+}
+
 export function buildPrompt(
   batch: NormalizedMessage[],
   attachments: LocalAttachment[],
@@ -3126,7 +3155,7 @@ export function buildPrompt(
         }),
       };
     }
-    if (agentKind === 'codex' && (effectiveSlash.skillPath || effectiveSlash.degradedFallback)) {
+    if (agentKind === 'codex') {
       const codexUserInput = formatCodexSkillUserText(
         effectiveSlash.canonicalName,
         effectiveSlash.args,

@@ -137,6 +137,7 @@ process.stdin.on('data', () => {
     symlinkSync(join(externalSkill, 'linked-skill'), join(home, '.gemini/config/skills', 'linked-skill'));
     writeSkill(join(dataDir, 'builtin/skills'), 'agy-builtin', 'name: agy-builtin\ndescription: Builtin skill');
     writeSkill(join(home, '.gemini/config/plugins/hud/skills'), 'hud', 'name: hud\ndescription: HUD plugin');
+    writeSkill(join(home, '.gemini/config/plugins/nested/sub/skills'), 'nested-hud', 'name: nested-hud\ndescription: Nested plugin');
 
     const catalog = new CommandCatalogService({
       homeDir: home,
@@ -149,6 +150,7 @@ process.stdin.on('data', () => {
     expect(byName.get('gemini-local')).toMatchObject({ source: 'repo', description: 'Gemini local' });
     expect(byName.get('linked-skill')).toMatchObject({ source: 'user', description: 'Linked skill' });
     expect(byName.get('hud')).toMatchObject({ source: 'plugin', description: 'HUD plugin' });
+    expect(byName.get('nested-hud')).toMatchObject({ source: 'plugin', description: 'Nested plugin' });
     expect(byName.get('agy-builtin')).toMatchObject({ source: 'system', description: 'Builtin skill' });
     expect(byName.get('compact')).toMatchObject({ source: 'cli-builtin' });
     expect(byName.get('plan')).toMatchObject({ source: 'cli-builtin' });
@@ -168,6 +170,54 @@ process.stdin.on('data', () => {
       canonicalName: 'live-runtime-cmd',
       entry: { name: 'live-runtime-cmd', description: 'From ACP', source: 'cli-builtin', enabled: true },
     });
+
+    // Miss triggers forceReload merge without overwriting the cached ACP calibration set.
+    writeSkill(join(cwd, '.agents/skills'), 'late-skill', 'name: late-skill\ndescription: Added later');
+    expect(await catalog.resolveCommand({ agentKind: 'antigravity', cwd, commandName: 'late-skill' })).toMatchObject({
+      status: 'found',
+      canonicalName: 'late-skill',
+    });
+    const afterMiss = await catalog.listCommands({ agentKind: 'antigravity', cwd });
+    expect(afterMiss.commands.map((c) => c.name)).toContain('live-runtime-cmd');
+    expect(afterMiss.commands.map((c) => c.name)).not.toContain('late-skill');
+  });
+
+  it('serves stale cache immediately after TTL expiry while refreshing in background (SWR)', async () => {
+    const dir = makeTempDir('claude-swr-');
+    const stateFile = join(dir, 'state.txt');
+    writeFileSync(stateFile, 'v1', 'utf8');
+    const bin = join(dir, 'mock-claude');
+    writeFileSync(
+      bin,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const state = fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim();
+const commands = state === 'v1'
+  ? [{ name: 'old-cmd', description: 'Old (user)' }]
+  : [{ name: 'fresh-cmd', description: 'Fresh (user)' }];
+process.stdin.resume();
+process.stdin.on('data', () => {
+  process.stdout.write(JSON.stringify({
+    type: 'control_response',
+    response: { request_id: 'bridge-models', response: { models: [], commands } }
+  }) + '\\n');
+});
+`,
+      'utf8',
+    );
+    chmodSync(bin, 0o755);
+
+    let nowMs = 1_000;
+    const catalog = new CommandCatalogService({ claudeBinary: bin, ttlMs: 100, now: () => nowMs });
+    expect((await catalog.listCommands({ agentKind: 'claude', cwd: dir })).commands.map((c) => c.name)).toEqual(['old-cmd']);
+
+    writeFileSync(stateFile, 'v2', 'utf8');
+    nowMs = 2_000;
+    // First read after TTL returns stale snapshot immediately.
+    expect((await catalog.listCommands({ agentKind: 'claude', cwd: dir })).commands.map((c) => c.name)).toEqual(['old-cmd']);
+    // Wait briefly for background refresh to complete.
+    await new Promise((r) => setTimeout(r, 150));
+    expect((await catalog.listCommands({ agentKind: 'claude', cwd: dir })).commands.map((c) => c.name)).toEqual(['fresh-cmd']);
   });
 
   it('probes Codex skills/list, preserves disabled status, and returns unavailable on probe error', async () => {

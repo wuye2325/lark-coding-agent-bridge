@@ -4,12 +4,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { AgentKind } from '../config/profile-schema';
-import {
-  mergeProcessEnv,
-  spawnProcessTree,
-  terminateProcessTree,
-  type SpawnedProcessByStdio,
-} from '../platform/spawn';
+import { mergeProcessEnv, spawnProcess } from '../platform/spawn';
 import { resolveAntigravityDataDirs } from './antigravity/binary';
 import {
   probeClaudeInitializeCommands,
@@ -51,6 +46,11 @@ export interface CommandCatalogQuery {
   readonly env?: NodeJS.ProcessEnv;
 }
 
+export interface AntigravityRuntimeCommand {
+  readonly name: string;
+  readonly description?: string;
+}
+
 export interface CommandCatalogProvider {
   listCommands(query: CommandCatalogQuery): Promise<CommandCatalogSnapshot>;
   resolveCommand(
@@ -58,7 +58,7 @@ export interface CommandCatalogProvider {
   ): Promise<CommandLookupResult>;
   recordAntigravityRuntimeCommands?(
     cwd: string,
-    commands: readonly { name: string; description?: string }[],
+    commands: readonly AntigravityRuntimeCommand[],
   ): void;
 }
 
@@ -217,19 +217,33 @@ function scanSkillsDirectory(dir: string, source: CommandCatalogSource): Command
   return out;
 }
 
-function scanAntigravityPluginSkills(pluginsRoot: string): CommandCatalogEntry[] {
-  if (!existsSync(pluginsRoot)) return [];
-  let plugins: string[];
+function scanAntigravityPluginSkills(
+  pluginsRoot: string,
+  depth = 0,
+): CommandCatalogEntry[] {
+  if (depth > 4 || !existsSync(pluginsRoot)) return [];
+  let entries: string[];
   try {
-    plugins = readdirSync(pluginsRoot);
+    entries = readdirSync(pluginsRoot);
   } catch {
     return [];
   }
   const out: CommandCatalogEntry[] = [];
-  for (const pluginName of plugins) {
-    if (pluginName.startsWith('.')) continue;
-    const skillsDir = join(pluginsRoot, pluginName, 'skills');
-    out.push(...scanSkillsDirectory(skillsDir, 'plugin'));
+  for (const name of entries) {
+    if (name.startsWith('.') || name === 'node_modules') continue;
+    const fullPath = join(pluginsRoot, name);
+    let isDir = false;
+    try {
+      isDir = statSync(fullPath).isDirectory();
+    } catch {
+      continue;
+    }
+    if (!isDir) continue;
+    if (name === 'skills') {
+      out.push(...scanSkillsDirectory(fullPath, 'plugin'));
+      continue;
+    }
+    out.push(...scanAntigravityPluginSkills(fullPath, depth + 1));
   }
   return out;
 }
@@ -263,26 +277,37 @@ function probeCodexSkillsList(opts: {
   return new Promise((resolvePromise, reject) => {
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const child = spawnProcessTree(opts.binary, ['app-server'], {
+    // Short-lived helper command: follow ADR 0003 and use plain spawnProcess.
+    const child = spawnProcess(opts.binary, ['app-server'], {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['pipe', 'pipe', 'pipe'],
-    }) as SpawnedProcessByStdio<Writable, Readable, Readable>;
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    });
+    const stdout = child.stdout as Readable;
+    const stdin = child.stdin as Writable;
+    const rl = createInterface({ input: stdout, crlfDelay: Infinity });
 
     const cleanup = (): void => {
       clearTimeout(timer);
       rl.close();
       try {
-        child.stdin.end();
+        stdin.end();
       } catch {
         /* ignore */
       }
       if (child.exitCode === null && child.signalCode === null) {
-        terminateProcessTree(child, 'SIGTERM');
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
         killTimer = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
-            terminateProcessTree(child, 'SIGKILL');
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              /* ignore */
+            }
           }
         }, 400);
         killTimer.unref?.();
@@ -303,7 +328,7 @@ function probeCodexSkillsList(opts: {
 
     const send = (payload: unknown): void => {
       try {
-        child.stdin.write(`${JSON.stringify(payload)}\n`);
+        stdin.write(`${JSON.stringify(payload)}\n`);
       } catch (err) {
         done(() => reject(err instanceof Error ? err : new Error(String(err))));
       }
@@ -411,7 +436,7 @@ function lookupInSnapshot(
 export class CommandCatalogService implements CommandCatalogProvider {
   private readonly cache = new Map<string, CacheBucket>();
   private readonly inflight = new Map<string, Promise<CommandCatalogSnapshot>>();
-  private readonly antigravityRuntime = new Map<string, readonly { name: string; description?: string }[]>();
+  private readonly antigravityRuntime = new Map<string, readonly AntigravityRuntimeCommand[]>();
   private readonly claudeBinary: string | undefined;
   private readonly codexBinary: string | undefined;
   private readonly homeDir: string | undefined;
@@ -441,7 +466,7 @@ export class CommandCatalogService implements CommandCatalogProvider {
   /** Calibrate the Antigravity command catalog from live ACP `available_commands_update`. */
   recordAntigravityRuntimeCommands(
     cwd: string,
-    commands: readonly { name: string; description?: string }[],
+    commands: readonly AntigravityRuntimeCommand[],
   ): void {
     if (!cwd || commands.length === 0) return;
     const key = canonicalCwdKey(cwd);
@@ -466,16 +491,34 @@ export class CommandCatalogService implements CommandCatalogProvider {
     const existing = this.cache.get(cacheKey);
     const now = this.now();
 
-    if (!query.forceReload && existing && now - existing.fetchedAt <= this.ttlMs) {
+    if (!query.forceReload && existing) {
+      if (now - existing.fetchedAt > this.ttlMs) {
+        // Stale-while-revalidate: serve stale immediately and refresh in background.
+        void this.startLoad(query, cwdKey, cacheKey).catch(() => undefined);
+      }
       return existing.snapshot;
     }
 
+    return this.startLoad(query, cwdKey, cacheKey);
+  }
+
+  private startLoad(
+    query: CommandCatalogQuery,
+    cwdKey: string,
+    cacheKey: string,
+  ): Promise<CommandCatalogSnapshot> {
     const inflightKey = query.forceReload ? `${cacheKey}:force` : cacheKey;
     const active = this.inflight.get(inflightKey);
     if (active) return active;
 
     const promise = this.loadSnapshot(query, cwdKey).then((snapshot) => {
-      if (snapshot.ok) {
+      // Preserve live ACP calibration: a forceReload disk merge must not overwrite
+      // the authoritative runtime cache for Antigravity.
+      const keepExistingAgyRuntime =
+        query.forceReload === true &&
+        query.agentKind === 'antigravity' &&
+        (this.antigravityRuntime.get(cwdKey)?.length ?? 0) > 0;
+      if (snapshot.ok && !keepExistingAgyRuntime) {
         this.cache.set(cacheKey, { fetchedAt: this.now(), snapshot });
       }
       return snapshot;

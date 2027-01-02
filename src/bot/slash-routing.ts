@@ -4,8 +4,6 @@ import { stripAttachmentRefs } from './run-topic';
 /** Match a leading `/command` token followed by whitespace or end-of-text. */
 export const SLASH_COMMAND_RE = /^\/([A-Za-z0-9][\w:-]*)([\s]|$)/;
 
-const LEADING_AT_SLASH_RE = /^@\S+\s+(\/[A-Za-z0-9][\w:-]*(?:\s|$))/;
-
 export interface SlashBotIdentity {
   openId?: string;
   name?: string;
@@ -26,7 +24,6 @@ export type SlashBatchClassification<T extends NormalizedMessage = NormalizedMes
       batch: T[];
       slash: ParsedLeadingSlash;
       mergedArgs: string;
-      mergedCommandText: string;
     }
   | {
       kind: 'split-and-slash';
@@ -34,7 +31,6 @@ export type SlashBatchClassification<T extends NormalizedMessage = NormalizedMes
       deferredMessages: T[];
       slash: ParsedLeadingSlash;
       mergedArgs: string;
-      mergedCommandText: string;
     };
 
 const BLOCKED_TUI_COMMANDS = new Set([
@@ -133,7 +129,12 @@ function collectBotNames(
   const names = new Set<string>();
   if (botIdentity?.name?.trim()) names.add(botIdentity.name.trim());
   for (const mention of msg.mentions ?? []) {
-    if (mention.isBot && mention.name?.trim()) names.add(mention.name.trim());
+    if (!mention.isBot || !mention.name?.trim()) continue;
+    // Never strip another bot's @mention when our own openId is known.
+    if (botIdentity?.openId && mention.openId && mention.openId !== botIdentity.openId) {
+      continue;
+    }
+    names.add(mention.name.trim());
   }
   return [...names].sort((a, b) => b.length - a.length);
 }
@@ -148,11 +149,7 @@ export function isRegisteredBuiltinCommand(
   const builtinSet = new Set(builtinNames.map((n) => (n.startsWith('/') ? n : `/${n}`).toLowerCase()));
   const cleaned = cleanMessageForSlash(msg, botIdentity);
   const direct = extractLeadingSlash(cleaned);
-  if (direct) return builtinSet.has(direct.rawCommand.toLowerCase());
-  const fallbackMatch = LEADING_AT_SLASH_RE.exec(cleaned);
-  if (!fallbackMatch?.[1]) return false;
-  const afterAt = extractLeadingSlash(fallbackMatch[1]);
-  return Boolean(afterAt && builtinSet.has(afterAt.rawCommand.toLowerCase()));
+  return Boolean(direct && builtinSet.has(direct.rawCommand.toLowerCase()));
 }
 
 /** True when the cleaned message starts with `/` (skips steer and queues instead). */
@@ -232,11 +229,6 @@ export function classifySlashBatch<T extends NormalizedMessage>(
     if (extra) argParts.push(extra);
   }
   const mergedArgs = argParts.join('\n\n');
-  const mergedCommandText = formatSlashCommandText(
-    firstSlash.name,
-    mergedArgs,
-    firstSlash.separator,
-  );
 
   if (hasMultiple) {
     return {
@@ -245,7 +237,6 @@ export function classifySlashBatch<T extends NormalizedMessage>(
       deferredMessages,
       slash: firstSlash,
       mergedArgs,
-      mergedCommandText,
     };
   }
   return {
@@ -253,8 +244,19 @@ export function classifySlashBatch<T extends NormalizedMessage>(
     batch: currentBatch,
     slash: firstSlash,
     mergedArgs,
-    mergedCommandText,
   };
+}
+
+function formatPrefixedCommand(
+  prefix: '/' | '$',
+  canonicalName: string,
+  args: string,
+  originalSeparator = ' ',
+): string {
+  const cleanName = canonicalName.replace(/^\//, '');
+  if (!args) return `${prefix}${cleanName}`;
+  const sep = originalSeparator.includes('\n') ? '\n' : ' ';
+  return `${prefix}${cleanName}${sep}${args}`;
 }
 
 /** Rebuild `/<canonicalName>` with preserved separator and multiline args. */
@@ -263,10 +265,7 @@ export function formatSlashCommandText(
   args: string,
   originalSeparator = ' ',
 ): string {
-  const cleanName = canonicalName.replace(/^\//, '');
-  if (!args) return `/${cleanName}`;
-  const sep = originalSeparator.includes('\n') ? '\n' : ' ';
-  return `/${cleanName}${sep}${args}`;
+  return formatPrefixedCommand('/', canonicalName, args, originalSeparator);
 }
 
 /** Rewrite a matched slash command into Codex `$<canonicalName>` text form. */
@@ -275,8 +274,5 @@ export function formatCodexSkillUserText(
   args: string,
   originalSeparator = ' ',
 ): string {
-  const cleanName = canonicalName.replace(/^\//, '');
-  if (!args) return `$${cleanName}`;
-  const sep = originalSeparator.includes('\n') ? '\n' : ' ';
-  return `$${cleanName}${sep}${args}`;
+  return formatPrefixedCommand('$', canonicalName, args, originalSeparator);
 }

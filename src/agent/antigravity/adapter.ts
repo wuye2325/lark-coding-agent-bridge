@@ -5,7 +5,7 @@ import { log } from '../../core/logger';
 import { mergeProcessEnv } from '../../platform/spawn';
 import { SpawnFailed } from '../../runtime/errors';
 import { buildBridgeSystemPrompt } from '../bridge-system-prompt';
-import { defaultCommandCatalog } from '../command-catalog';
+import { defaultCommandCatalog, type AntigravityRuntimeCommand } from '../command-catalog';
 import { buildLarkChannelEnv, type LarkChannelEnvContext } from '../lark-channel-env';
 import {
   AgentPreflightError,
@@ -33,7 +33,7 @@ export interface AntigravityAdapterOptions {
   larkChannel?: LarkChannelEnvContext;
   onAvailableCommands?: (
     cwd: string,
-    commands: readonly { name: string; description?: string }[],
+    commands: readonly AntigravityRuntimeCommand[],
   ) => void;
 }
 
@@ -48,7 +48,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly authCacheTtlMs: number;
   private readonly larkChannel: LarkChannelEnvContext | undefined;
   private readonly onAvailableCommands:
-    | ((cwd: string, commands: readonly { name: string; description?: string }[]) => void)
+    | ((cwd: string, commands: readonly AntigravityRuntimeCommand[]) => void)
     | undefined;
   private resolvedBinary: string | undefined;
   private authVerifiedCache: { binary: string; expiresAt: number } | undefined;
@@ -165,7 +165,7 @@ export class AntigravityAdapter implements AgentAdapter {
     const systemPromptHash = createHash('sha256').update(systemPrompt).digest('hex');
     const cwd = opts.cwd;
     const onAvailableCommands = (
-      commands: readonly { name: string; description?: string }[],
+      commands: readonly AntigravityRuntimeCommand[],
     ): void => {
       if (this.onAvailableCommands) {
         this.onAvailableCommands(cwd, commands);

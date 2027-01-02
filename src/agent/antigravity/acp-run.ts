@@ -11,6 +11,7 @@ import {
   terminateProcessTree,
   type SpawnedProcessByStdio,
 } from '../../platform/spawn';
+import type { AntigravityRuntimeCommand } from '../command-catalog';
 import type { AgentEvent, AgentRun, AgentSteerOptions } from '../types';
 import {
   AntigravityAcpEventTranslator,
@@ -49,7 +50,7 @@ export interface AntigravityAcpRunOptions {
   /** Minimal per-turn context delta for slash-command turns (never alters `systemPromptHash`). */
   turnSystemPromptDelta?: string;
   /** Live command catalog calibration hook fed from `available_commands_update`. */
-  onAvailableCommands?: (commands: readonly { name: string; description?: string }[]) => void;
+  onAvailableCommands?: (commands: readonly AntigravityRuntimeCommand[]) => void;
   env: NodeJS.ProcessEnv;
   stopGraceMs: number;
   runId: string;
@@ -795,7 +796,7 @@ export class AntigravityAcpRun implements AgentRun {
             const description = stringValue(rec?.description)?.trim();
             return { name, ...(description ? { description } : {}) };
           })
-          .filter((item): item is { name: string; description?: string } => Boolean(item));
+          .filter((item): item is AntigravityRuntimeCommand => Boolean(item));
         if (parsed.length > 0) {
           this.opts.onAvailableCommands?.(parsed);
         }

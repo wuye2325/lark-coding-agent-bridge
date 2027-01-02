@@ -107,6 +107,17 @@ describe('slash-routing', () => {
         content: '@张三 /retro',
       });
       expect(cleanMessageForSlash(msgHuman, BOT)).toBe('@张三 /retro');
+
+      const msgOtherBot = makeMsg({
+        chatType: 'group',
+        mentionedBot: true,
+        mentions: [
+          { key: '@_user_3', openId: 'ou_other_bot', name: '别的机器人', isBot: true },
+          { key: '@_user_4', openId: 'ou_bot', name: '小吴助手', isBot: true },
+        ],
+        content: '@别的机器人 /retro @小吴助手',
+      });
+      expect(cleanMessageForSlash(msgOtherBot, BOT)).toBe('@别的机器人 /retro @小吴助手');
     });
   });
 
@@ -133,6 +144,13 @@ describe('slash-routing', () => {
           builtins,
         ),
       ).toBe(true);
+      expect(
+        isRegisteredBuiltinCommand(
+          makeMsg({ chatType: 'group', mentionedBot: true, content: '@张三 /new chat' }),
+          BOT,
+          builtins,
+        ),
+      ).toBe(false);
       expect(isRegisteredBuiltinCommand(makeMsg({ content: '/retro' }), BOT, builtins)).toBe(false);
       expect(isRegisteredBuiltinCommand(makeMsg({ content: '/help-me' }), BOT, builtins)).toBe(false);
       expect(
@@ -202,7 +220,6 @@ describe('slash-routing', () => {
       expect(result.batch).toEqual([img, cmd, extra]);
       expect(result.slash.name).toBe('retro');
       expect(result.mergedArgs).toBe('第一段\n\n补充第二段');
-      expect(result.mergedCommandText).toBe('/retro 第一段\n\n补充第二段');
     });
 
     it('splits when the same human sender sends multiple slash commands inside one debounce window', () => {

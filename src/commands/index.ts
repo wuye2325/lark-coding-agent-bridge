@@ -138,7 +138,7 @@ import { isMeetingNo } from '../meeting/api';
 import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
 import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
-import { cleanMessageForSlash } from '../bot/slash-routing';
+import { cleanMessageForSlash, extractLeadingSlash } from '../bot/slash-routing';
 
 export interface Controls {
   profile: string;
@@ -294,10 +294,10 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
     },
     ctx.channel.botIdentity,
   );
-  if (!trimmed.startsWith('/')) return false;
-  const parts = trimmed.split(/\s+/);
-  const cmd = (parts[0] ?? '').toLowerCase();
-  const args = parts.slice(1).join(' ');
+  const parsed = extractLeadingSlash(trimmed);
+  if (!parsed) return false;
+  const cmd = parsed.rawCommand.toLowerCase();
+  const args = parsed.args;
   const h = handlers[cmd];
   if (!h) return false;
   if (
