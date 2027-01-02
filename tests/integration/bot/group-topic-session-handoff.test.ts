@@ -558,9 +558,7 @@ async function setupBridge(options: {
       const events = (await options.onRun?.(opts, runIdx, registry)) ?? [];
       for (const event of events) yield event;
     },
-    customRun: options.customRun
-      ? (opts, runIdx, base) => options.customRun!(opts, runIdx, base)
-      : undefined,
+    customRun: options.customRun,
   });
 }
 

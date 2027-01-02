@@ -76,18 +76,21 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     await h.sendUserMessage('om_wait_user_1', '帮我想一个方案');
 
     // 等静默计时器自动打开卡片并刷新计时文案
-    await waitFor(() =>
-      h.channel.streamOpened === 1 &&
-      h.cardUpdates.some((card) => JSON.stringify(card).includes('🧠 正在思考 · ')),
+    await waitFor(
+      () =>
+        h.channel.streamOpened === 1 &&
+        h.streamCardUpdates.some((card) => JSON.stringify(card).includes('🧠 正在思考 · ')),
+      4000,
     );
 
     // 放行模型输出
     releaseFirstOutput();
-    await waitFor(() =>
-      h.cardUpdates.some((card) => JSON.stringify(card).includes('上下文 16% (32K/200K)')),
+    await waitFor(
+      () => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('上下文 16% (32K/200K)')),
+      4000,
     );
 
-    const finalCardJson = JSON.stringify(h.cardUpdates[h.cardUpdates.length - 1]);
+    const finalCardJson = JSON.stringify(h.streamCardUpdates[h.streamCardUpdates.length - 1]);
     expect(finalCardJson).toContain('上下文 16% (32K/200K)');
     expect(finalCardJson).not.toContain('🧠 正在思考 · ');
   });
@@ -121,13 +124,13 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     );
     expect(h.channel.streamOpened).toBe(0);
     await waitFor(
-      () => h.channel.streamOpened === 1 && h.cardUpdates.length > 0,
+      () => h.channel.streamOpened === 1 && h.streamCardUpdates.length > 0,
       600,
     );
-    expect(JSON.stringify(h.cardUpdates[h.cardUpdates.length - 1])).toContain('🧰 正在调用工具');
+    expect(JSON.stringify(h.streamCardUpdates[h.streamCardUpdates.length - 1])).toContain('🧰 正在调用工具');
 
     releaseFinal();
-    await waitFor(() => h.sent.some((item) => JSON.stringify(item.content).includes('工具完成后的回答')));
+    await waitFor(() => h.sent.some((item) => JSON.stringify(item.content).includes('工具完成后的回答')), 4000);
   });
 
   it('非 Codex card 模式在零首字输出时立即亮卡，无需等待静默报时阈值', async () => {
@@ -156,7 +159,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
       expect(initialJson).toContain('终止');
 
       releaseTurn();
-      await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes(`完成-${agentKind}`)));
+      await waitFor(() => h.streamCardUpdates.some((card) => JSON.stringify(card).includes(`完成-${agentKind}`)), 4000);
       expect(h.recalled).toHaveLength(0);
     }
   });
@@ -175,12 +178,12 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
 
     await h.sendUserMessage('om_empty_tool', '只跑工具');
     await waitFor(
-      () => h.channel.streamOpened === 1 && h.cardUpdates.some((card) => JSON.stringify(card).includes('已完成')),
+      () => h.channel.streamOpened === 1 && h.streamCardUpdates.some((card) => JSON.stringify(card).includes('已完成')),
       1500,
     );
     await new Promise((resolve) => setTimeout(resolve, 60));
 
-    const finalJson = JSON.stringify(h.cardUpdates[h.cardUpdates.length - 1]);
+    const finalJson = JSON.stringify(h.streamCardUpdates[h.streamCardUpdates.length - 1]);
     expect(finalJson).toContain('已完成');
     expect(finalJson).toContain('未返回内容');
     expect(h.recalled).toHaveLength(0);
@@ -209,7 +212,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
 
     await h.sendUserMessage('om_empty_resume', '继续');
     await waitFor(() => runCount === 2, 4000);
-    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('重试后的正式回复')), 4000);
+    await waitFor(() => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('重试后的正式回复')), 4000);
 
     expect(h.recalled).toEqual(['om_stream_1']);
     expect(h.channel.streamOpened).toBe(2);
@@ -236,7 +239,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     await h.sendUserMessage('om_fast_no_typing', '简单问下');
     await waitFor(() => h.channel.streamOpened === 1, 1500);
     releaseTurn();
-    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('快路径回复')), 1500);
+    await waitFor(() => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('快路径回复')), 1500);
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(h.addedReactions).toHaveLength(0);
     expect(h.removedReactions).toHaveLength(0);
@@ -279,7 +282,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     expect(h.removedReactions).toEqual([{ messageId: 'om_typing_early', reactionId: 'r_1' }]);
 
     releaseTurn();
-    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('完成')), 1500);
+    await waitFor(() => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('完成')), 1500);
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(h.removedReactions).toHaveLength(1);
   });
@@ -437,16 +440,16 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     await waitFor(
       () =>
         h.channel.streamOpened === 1 &&
-        h.cardUpdates.some((card) => JSON.stringify(card).includes('run_command')),
+        h.streamCardUpdates.some((card) => JSON.stringify(card).includes('run_command')),
       2000,
     );
 
     releaseTurn();
     await waitFor(
-      () => h.cardUpdates.some((card) => JSON.stringify(card).includes('仅 final_text 也能展示')),
+      () => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('仅 final_text 也能展示')),
       2000,
     );
-    const finalJson = JSON.stringify(h.cardUpdates.at(-1));
+    const finalJson = JSON.stringify(h.streamCardUpdates.at(-1));
     expect(finalJson).toContain('过程详情');
     expect(finalJson).toContain('仅 final_text 也能展示');
     expect(h.addedReactions).toHaveLength(0);
@@ -503,7 +506,7 @@ describe('流式卡片长静默报时与终态上下文占比端到端验证', (
     });
 
     await h.sendUserMessage('om_fast_debounce', '立即响应');
-    await waitFor(() => h.cardUpdates.some((card) => JSON.stringify(card).includes('快速合并响应')), 400);
+    await waitFor(() => h.streamCardUpdates.some((card) => JSON.stringify(card).includes('快速合并响应')), 400);
     expect(Date.now() - startedAt).toBeLessThan(400);
   });
 });
@@ -558,9 +561,7 @@ async function createCardHarness(options: CardHarnessOptions) {
     hasSession: options.hasSession,
     prepareRun: options.prepareRun,
     onCleanup: options.onCleanup,
-    runEvents: options.runEvents ? () => options.runEvents!() : undefined,
-    customRun: options.customRun
-      ? (opts, runIdx, base) => options.customRun!(opts, runIdx, base)
-      : undefined,
+    runEvents: options.runEvents,
+    customRun: options.customRun,
   });
 }

@@ -13,9 +13,7 @@ import type { AgentAdapter, AgentEvent } from '../../src/agent/types.js';
 import { startChannel, type BridgeChannel } from '../../src/bot/channel.js';
 import { CallbackRegistryStore } from '../../src/card/callback-registry.js';
 import {
-  createDefaultProfileConfig,
-  type AgentKind,
-  type ProfileConfig,
+  createDefaultProfileConfig, type AgentKind, type ProfileConfig,
 } from '../../src/config/profile-schema.js';
 import { SessionCatalog } from '../../src/session/catalog.js';
 import { SessionStore } from '../../src/session/store.js';
@@ -26,8 +24,12 @@ import { createTmpProfile, type TmpProfile } from './tmp-profile.js';
 // 与面向命令测试的 fake-channel.ts 保持隔离，避免改动既有 14 处调用方的类型与行为契约。
 
 export type BotCleanupFn = () => Promise<void>;
+export type BotChatMode = 'p2p' | 'group' | 'topic';
 export type AgentRunOptions = Parameters<AgentAdapter['run']>[0];
 export type AgentRunHandle = ReturnType<AgentAdapter['run']>;
+
+export interface BotReactionRecord { messageId: string; emojiType: string; }
+export interface BotRemovedReactionRecord { messageId: string; reactionId: string; }
 
 export interface BotHandlerMap {
   message?: (msg: NormalizedMessage) => Promise<void> | void;
@@ -37,34 +39,30 @@ export interface BotHandlerMap {
 export interface BotFakeSentMessage { messageId: string; chatId: string; content: unknown; options?: SendOptions; }
 
 export interface BotFakeStream {
-  messageId: string;
-  chatId: string;
-  input: StreamInput;
-  options?: SendOptions;
-  cardUpdates: object[];
-  markdownContents: string[];
+  messageId: string; chatId: string; input: StreamInput; options?: SendOptions; cardUpdates: object[]; markdownContents: string[];
 }
 
 export interface BotFakeRawClient {
   request: ReturnType<typeof vi.fn>;
   application: { v6: { application: { get: ReturnType<typeof vi.fn> } } };
-  im: {
-    v1: {
-      message: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> };
-      messageReaction: { create: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> };
-    };
-  };
+  im: { v1: { message: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> }; messageReaction: { create: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> } } };
+}
+
+export interface BotFakeRawClientOverrides {
+  request?: ReturnType<typeof vi.fn>;
+  application?: { v6?: { application?: { get?: ReturnType<typeof vi.fn> } } };
+  im?: { v1?: { message?: { get?: ReturnType<typeof vi.fn>; list?: ReturnType<typeof vi.fn> }; messageReaction?: { create?: ReturnType<typeof vi.fn>; delete?: ReturnType<typeof vi.fn> } } };
 }
 
 export interface BotFakeChannelHooks {
   botIdentity?: { openId: string; name: string };
-  chatMode?: 'p2p' | 'group' | 'topic';
+  chatMode?: BotChatMode;
   /** 群根开话题 replyInThread 时，自动为发出的消息与流式卡片分配 thread_id 映射。 */
   assignThreadOnReply?: boolean;
   /** 流式调用模式：默认 capture 触发 producer 并记录更新；noop 模拟空实现以走 send 兜底。 */
   streamMode?: 'capture' | 'noop';
-  rawClient?: Partial<BotFakeRawClient>;
-  getChatMode?: (chatId: string) => Promise<'p2p' | 'group' | 'topic'>;
+  rawClient?: BotFakeRawClientOverrides;
+  getChatMode?: (chatId: string) => Promise<BotChatMode>;
   onFetchRawMessage?: (messageId: string) => Promise<Array<{ message_id?: unknown; thread_id?: unknown }>>;
   onSend?: (chatId: string, content: unknown, options?: SendOptions) => Promise<SendResult>;
   onUpdateCard?: (messageId: string, card: unknown) => Promise<void>;
@@ -82,21 +80,21 @@ export interface BotFakeChannel {
   sent: BotFakeSentMessage[];
   streams: BotFakeStream[];
   readonly streamOpened: number;
-  /** 流式卡片 producer 调用 ctrl.update() 产生的所有更新记录（不含 initial）。 */
-  cardUpdates: object[];
-  /** 直接调用 channel.updateCard() 的更新记录，与流式 cardUpdates 区分。 */
+  /** 流式卡片 producer 调用 ctrl.update() 产生的所有更新记录（不含 initial）；避免与 fake-channel.ts 直接 updateCard 的 cardUpdates 混淆。 */
+  streamCardUpdates: object[];
+  /** 直接调用 channel.updateCard() 的更新记录。 */
   directCardUpdates: Array<{ messageId: string; card: unknown }>;
   streamLatestCards: Map<string, unknown>;
   recalled: string[];
-  addedReactions: Array<{ messageId: string; emojiType: string }>;
-  removedReactions: Array<{ messageId: string; reactionId: string }>;
+  addedReactions: BotReactionRecord[];
+  removedReactions: BotRemovedReactionRecord[];
   rawThreadIds: Map<string, string>;
   threadByReplyTo: Map<string, string>;
   rawClient: BotFakeRawClient;
   on(handlers: BotHandlerMap): void;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
-  getChatMode(chatId: string): Promise<'p2p' | 'group' | 'topic'>;
+  getChatMode(chatId: string): Promise<BotChatMode>;
   getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
   fetchRawMessage(messageId: string): Promise<Array<{ message_id?: unknown; thread_id?: unknown }>>;
   send(chatId: string, content: unknown, options?: SendOptions): Promise<SendResult>;
@@ -107,39 +105,44 @@ export interface BotFakeChannel {
   removeReaction(messageId: string, reactionId: string): Promise<void>;
 }
 
-export function createDefaultBotRawClient(): BotFakeRawClient {
+function createDefaultBotRawClient(overrides?: BotFakeRawClientOverrides): BotFakeRawClient {
+  const msg = overrides?.im?.v1?.message;
+  const rx = overrides?.im?.v1?.messageReaction;
   return {
-    request: vi.fn(async () => ({ data: { items: [] } })),
-    application: { v6: { application: { get: vi.fn(async () => ({ data: { app: { owner: { owner_id: 'ou_owner' } } } })) } } },
+    request: overrides?.request ?? vi.fn(async () => ({ data: { items: [] } })),
+    application: { v6: { application: { get: overrides?.application?.v6?.application?.get ?? vi.fn(async () => ({ data: { app: { owner: { owner_id: 'ou_owner' } } } })) } } },
     im: {
       v1: {
-        message: { get: vi.fn(async () => ({ data: { items: [] } })), list: vi.fn(async () => ({ data: { items: [] } })) },
-        messageReaction: { create: vi.fn(async () => ({ data: { reaction_id: 'r1' } })), delete: vi.fn(async () => ({})) },
+        message: { get: msg?.get ?? vi.fn(async () => ({ data: { items: [] } })), list: msg?.list ?? vi.fn(async () => ({ data: { items: [] } })) },
+        messageReaction: { create: rx?.create ?? vi.fn(async () => ({ data: { reaction_id: 'r1' } })), delete: rx?.delete ?? vi.fn(async () => ({})) },
       },
     },
   };
 }
 
 export function createBotFakeChannel(options: BotFakeChannelHooks = {}): BotFakeChannel {
+  if (
+    options.streamMode === 'noop' &&
+    (options.onStream || options.onStreamInitial || options.onStreamUpdate)
+  ) {
+    throw new Error("streamMode 'noop' cannot be combined with onStream/onStreamInitial/onStreamUpdate");
+  }
   const handlers: BotHandlerMap = {};
   const sent: BotFakeSentMessage[] = [];
   const streams: BotFakeStream[] = [];
-  const cardUpdates: object[] = [];
+  const streamCardUpdates: object[] = [];
   const directCardUpdates: Array<{ messageId: string; card: unknown }> = [];
   const streamLatestCards = new Map<string, unknown>();
   const recalled: string[] = [];
-  const addedReactions: Array<{ messageId: string; emojiType: string }> = [];
-  const removedReactions: Array<{ messageId: string; reactionId: string }> = [];
+  const addedReactions: BotReactionRecord[] = [];
+  const removedReactions: BotRemovedReactionRecord[] = [];
   const rawThreadIds = new Map<string, string>();
   const threadByReplyTo = new Map<string, string>();
-  const defaultRawClient = createDefaultBotRawClient();
-  const rawClient: BotFakeRawClient = options.rawClient
-    ? { ...defaultRawClient, ...options.rawClient }
-    : defaultRawClient;
+  const rawClient = createDefaultBotRawClient(options.rawClient);
   const defaultChatMode = options.chatMode ?? 'p2p';
 
   const assignThreadIfOpening = (messageId: string, sendOptions?: SendOptions): void => {
-    if (!options.assignThreadOnReply || !sendOptions?.replyInThread || !sendOptions.replyTo) return;
+    if (!messageId || !options.assignThreadOnReply || !sendOptions?.replyInThread || !sendOptions.replyTo) return;
     const threadId = threadByReplyTo.get(sendOptions.replyTo) ?? `omt_${sendOptions.replyTo}`;
     threadByReplyTo.set(sendOptions.replyTo, threadId);
     rawThreadIds.set(messageId, threadId);
@@ -153,7 +156,7 @@ export function createBotFakeChannel(options: BotFakeChannelHooks = {}): BotFake
     get streamOpened() {
       return streams.length;
     },
-    cardUpdates,
+    streamCardUpdates,
     directCardUpdates,
     streamLatestCards,
     recalled,
@@ -204,8 +207,10 @@ export function createBotFakeChannel(options: BotFakeChannelHooks = {}): BotFake
 
       if (options.onStream) {
         const result = await options.onStream(chatId, input, streamOptions, record);
-        record.messageId = result.messageId;
-        assignThreadIfOpening(record.messageId, streamOptions);
+        if (result?.messageId) {
+          record.messageId = result.messageId;
+          assignThreadIfOpening(result.messageId, streamOptions);
+        }
         return result;
       }
 
@@ -225,7 +230,7 @@ export function createBotFakeChannel(options: BotFakeChannelHooks = {}): BotFake
               typeof next === 'function' ? (next as (prev: object) => object)(current) : next;
             current = resolved;
             record.cardUpdates.push(resolved);
-            cardUpdates.push(resolved);
+            streamCardUpdates.push(resolved);
             streamLatestCards.set(record.messageId, resolved);
             options.onStreamUpdate?.(record.messageId, resolved, streamOptions);
           },
@@ -286,22 +291,11 @@ export interface BotBridgeHarnessOptions extends BotFakeChannelHooks {
 }
 
 export interface BotBridgeHarness {
-  tmp: TmpProfile;
-  workspace: string;
-  workspaceName: string;
-  profileConfig: ProfileConfig;
-  channel: BotFakeChannel;
-  bridge: BridgeChannel;
-  sessions: SessionStore;
-  sessionCatalog: SessionCatalog;
-  workspaces: WorkspaceStore;
-  registry: CallbackRegistryStore;
-  runOptions: AgentRunOptions[];
-  sent: BotFakeSentMessage[];
-  cardUpdates: object[];
-  recalled: string[];
-  addedReactions: Array<{ messageId: string; emojiType: string }>;
-  removedReactions: Array<{ messageId: string; reactionId: string }>;
+  tmp: TmpProfile; workspace: string; workspaceName: string; profileConfig: ProfileConfig;
+  channel: BotFakeChannel; bridge: BridgeChannel;
+  sessions: SessionStore; sessionCatalog: SessionCatalog; workspaces: WorkspaceStore; registry: CallbackRegistryStore;
+  runOptions: AgentRunOptions[]; sent: BotFakeSentMessage[]; streamCardUpdates: object[]; recalled: string[];
+  addedReactions: BotReactionRecord[]; removedReactions: BotRemovedReactionRecord[];
   sendUserMessage(messageId: string, content: string, overrides?: Partial<NormalizedMessage>): Promise<void>;
   cleanup(): Promise<void>;
 }
@@ -367,63 +361,66 @@ export async function startBotBridgeHarness(
     },
   };
 
-  const bridge = await startChannel({
-    cfg: profileConfig,
-    agent,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    controls: {
-      profile: options.agentKind,
-      profileConfig,
-      ownerRefreshState: 'unknown',
-      async refreshOwner() {},
-      async restart() {},
-      async exit() {},
-      configPath: join(tmp.profile, 'config.json'),
+  const flushAll = async (): Promise<void> => {
+    await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush(), registry.flush()]);
+  };
+  const runTeardown = async (bridge?: BridgeChannel): Promise<void> => {
+    await runCleanupSteps([
+      async () => { await options.onCleanup?.(); },
+      ...(bridge ? [() => bridge.disconnect()] : []),
+      flushAll,
+      () => tmp.cleanup(),
+    ]);
+  };
+
+  let bridge: BridgeChannel;
+  try {
+    bridge = await startChannel({
       cfg: profileConfig,
-      processId: options.processId ?? `proc_${options.agentKind}`,
-    },
-    ...(options.deferInterruptedRunRecovery !== undefined ? { deferInterruptedRunRecovery: options.deferInterruptedRunRecovery } : {}),
-    ...(options.debounceMs !== undefined ? { debounceMs: options.debounceMs } : {}),
-    ...(options.silentWaitTimings ? { silentWaitTimings: options.silentWaitTimings } : {}),
-    ...(options.workingReactionDeferMs !== undefined ? { workingReactionDeferMs: options.workingReactionDeferMs } : {}),
-    appPaths: {
-      profileDir: tmp.profile,
-      mediaDir: join(tmp.profile, 'media'),
-      secretsFile: join(tmp.profile, 'secrets.enc'),
-      keystoreSaltFile: join(tmp.profile, '.keystore.salt'),
-    },
-  });
+      agent,
+      sessions,
+      sessionCatalog,
+      workspaces,
+      controls: {
+        profile: options.agentKind,
+        profileConfig,
+        ownerRefreshState: 'unknown',
+        async refreshOwner() {},
+        async restart() {},
+        async exit() {},
+        configPath: join(tmp.profile, 'config.json'),
+        cfg: profileConfig,
+        processId: options.processId ?? `proc_${options.agentKind}`,
+      },
+      ...(options.deferInterruptedRunRecovery !== undefined ? { deferInterruptedRunRecovery: options.deferInterruptedRunRecovery } : {}),
+      ...(options.debounceMs !== undefined ? { debounceMs: options.debounceMs } : {}),
+      ...(options.silentWaitTimings ? { silentWaitTimings: options.silentWaitTimings } : {}),
+      ...(options.workingReactionDeferMs !== undefined ? { workingReactionDeferMs: options.workingReactionDeferMs } : {}),
+      appPaths: {
+        profileDir: tmp.profile,
+        mediaDir: join(tmp.profile, 'media'),
+        secretsFile: join(tmp.profile, 'secrets.enc'),
+        keystoreSaltFile: join(tmp.profile, '.keystore.salt'),
+      },
+    });
+  } catch (err) {
+    await runTeardown();
+    throw err;
+  }
 
   let cleaned = false;
   const cleanup = async (): Promise<void> => {
     if (cleaned) return;
     cleaned = true;
-    await options.onCleanup?.();
-    await bridge.disconnect();
-    await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush(), registry.flush()]);
-    await tmp.cleanup();
+    await runTeardown(bridge);
   };
   options.cleanups?.push(cleanup);
 
   return {
-    tmp,
-    workspace,
-    workspaceName: basename(workspace),
-    profileConfig,
-    channel,
-    bridge,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    registry,
-    runOptions,
-    sent: channel.sent,
-    cardUpdates: channel.cardUpdates,
-    recalled: channel.recalled,
-    addedReactions: channel.addedReactions,
-    removedReactions: channel.removedReactions,
+    tmp, workspace, workspaceName: basename(workspace), profileConfig, channel, bridge,
+    sessions, sessionCatalog, workspaces, registry, runOptions,
+    sent: channel.sent, streamCardUpdates: channel.streamCardUpdates, recalled: channel.recalled,
+    addedReactions: channel.addedReactions, removedReactions: channel.removedReactions,
     async sendUserMessage(messageId, content, overrides = {}) {
       await channel.handlers.message?.(buildBotMessage({ messageId, content, ...overrides }));
     },
@@ -467,7 +464,20 @@ export function terminalActionButtonValues(card: unknown): Array<Record<string, 
 }
 
 export async function runCleanups(cleanups: BotCleanupFn[]): Promise<void> {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  await runCleanupSteps(cleanups.splice(0).reverse());
+}
+
+async function runCleanupSteps(steps: BotCleanupFn[]): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'multiple cleanup steps failed');
 }
 
 export async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
