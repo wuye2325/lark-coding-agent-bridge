@@ -1,8 +1,4 @@
-import type {
-  LarkChannel,
-  LarkChannelOptions,
-  NormalizedMessage,
-} from '@larksuite/channel';
+import type { LarkChannel, LarkChannelOptions } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
@@ -27,13 +23,11 @@ import { STREAM_MAX_ELEMENT_CHARS } from '../card/text-renderer';
 import {
   BUILTIN_COMMAND_NAMES,
   cancelPendingSlashScopeGrants,
-  tryHandleCommand,
   type Controls,
 } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
-  getBusyMessageMode,
   getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
@@ -48,10 +42,9 @@ import { resolveAppSecret } from '../config/secret-resolver';
 import { log, reportMetric, withTrace } from '../core/logger';
 import { MediaCache } from '../media/cache';
 import { toPolicyAttachment } from '../media/attachment';
-import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { canUseDm, canUseGroup } from '../policy/access';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import {
-  acceptedImagePaths,
   batchInstructions,
   landAttachmentBatch,
   renderAttachmentNotice,
@@ -60,7 +53,7 @@ import {
 import { MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
 import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
-import { evaluateRunPolicy, type RunPolicyAllow, type ScopeContext } from '../policy/run-policy';
+import type { ScopeContext } from '../policy/run-policy';
 import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
@@ -76,15 +69,26 @@ import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
 import { InterruptedRunStore, recoverInterruptedRuns } from './interrupted-runs';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
-import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue, type QueuedMessage } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { extractRunTopic } from './run-topic';
 import { replySendOpts } from './reply-send-opts';
-import { lookupMessageThreadId } from './thread-id';
-import { addSteerReaction } from './reaction';
+import {
+  createDebouncedPendingQueue,
+  DEBOUNCE_MS,
+  handleReactionIntake,
+  intakeMessage,
+} from './intake';
+import {
+  createOpenedTopicBinder,
+  createThreadModeOverrideLogger,
+  isOpeningNewGroupTopic,
+  registerOpeningGroupThread,
+  type OpeningGroupThread,
+} from './opening-threads';
+import { enqueueScopeChain } from './steer-router';
 import { fetchKnownChats } from './lark-info';
 import { startSlashCommandSync } from './slash-commands';
 import {
@@ -92,13 +96,11 @@ import {
   CODEX_COT_PROGRESS_INSTRUCTION,
   CODEX_REPLY_ROUTING_INSTRUCTION,
   replyQuoteTargetForMessage,
-  STEER_INSTRUCTION,
 } from './prompt-builder';
 import { gateSlashCommand, type ResolvedSlashCommand } from './slash-gate';
 import {
   classifySlashBatch,
   isRegisteredBuiltinCommand,
-  isSlashPrefixedMessage,
 } from './slash-routing';
 export { buildPrompt };
 export type { ResolvedSlashCommand };
@@ -117,7 +119,6 @@ import {
   EAGER_CARD_TYPING_DEFER_MS,
 } from './stream-lifecycle';
 
-const DEBOUNCE_MS = 600;
 // Lark SDK logs API errors at error level even when the caller catches them.
 // These specific codes are EXPECTED in our flow (wiki-node lookup that
 // usually misses, fileComment.get that we deliberately let fall back to
@@ -279,16 +280,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
     appSecret,
   });
-  const threadModeOverrideWarnedChats = new Set<string>();
-  const logThreadModeOverride: LogThreadModeOverride = ({ chatId, resolvedMode, threadId }) => {
-    const fields = { chatId, cachedMode: resolvedMode, threadId };
-    if (threadModeOverrideWarnedChats.has(chatId)) {
-      log.info('chat', 'mode-overridden-by-thread', fields);
-      return;
-    }
-    threadModeOverrideWarnedChats.add(chatId);
-    log.warn('chat', 'mode-overridden-by-thread', fields);
-  };
+  const logThreadModeOverride = createThreadModeOverrideLogger();
 
   const opts: LarkChannelOptions = {
     appId: cfg.accounts.app.id,
@@ -336,101 +328,40 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
-  // Pending → run handoff: while a run is active on a chat, block its pending
-  // queue so messages keep accumulating without flushing. When the run ends,
-  // unblock arms a fresh quiet-window timer. Net effect: at most one run per
-  // chat in flight, and everything sent during a run merges into the next
-  // batch (only flushed once 600ms of silence has passed *after* the run).
   const debounceMs = deps.debounceMs ?? DEBOUNCE_MS;
-  const pending = new PendingQueue(debounceMs, (scope, batch) => {
-    const firstMsg = batch[0];
-    if (!firstMsg) return;
-    pending.block(scope);
-    let queueBlocked = true;
-    const releaseQueue = (): void => {
-      if (!queueBlocked) return;
-      queueBlocked = false;
-      pending.unblock(scope);
-    };
-    void withTrace({ chatId: firstMsg.chatId }, async () => {
-      log.info('flush', 'start', {
+  const pending = createDebouncedPendingQueue({
+    channel,
+    controls,
+    chatModeCache,
+    logThreadModeOverride,
+    debounceMs,
+    onFlush: ({ pending: queue, scope, batch, mode }) =>
+      runAgentBatch({
+        channel,
+        executor,
+        sessions,
+        sessionCatalog,
+        workspaces,
+        media,
+        commandCatalog,
+        ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
+        batch,
+        controls,
+        cotClient,
+        interruptedRuns,
+        bootId,
+        silentWaitTimings: deps.silentWaitTimings,
+        workingReactionDeferMs: deps.workingReactionDeferMs,
+        callbackAuth,
+        callbackRegistry,
+        terminalActionAuth,
+        activePolicyFingerprints,
+        lastRunModelByScope,
+        openingGroupThreads,
+        pending: queue,
         scope,
-        batchSize: batch.length,
-        chatId: firstMsg.chatId,
-        threadId: firstMsg.threadId,
-        msgId: firstMsg.messageId,
-      });
-      try {
-        const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
-        // Feishu/Lark converted topic groups may still resolve as `group` from
-        // the chat info API/cache, while message events already carry threadId.
-        // Treat threadId as authoritative for IM messages so scope and replies
-        // stay isolated per topic.
-        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (
-          firstMsg.threadId &&
-          resolvedMode !== 'topic' &&
-          chatModeCache.invalidateIfStale(firstMsg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
-        ) {
-          logThreadModeOverride({
-            chatId: firstMsg.chatId,
-            resolvedMode,
-            threadId: firstMsg.threadId,
-          });
-        }
-        const lastMsg = batch[batch.length - 1];
-        const openingNewGroupTopic = Boolean(
-          lastMsg &&
-          isOpeningNewGroupTopic(
-            batch,
-            replySendOpts({
-              chatType: firstMsg.chatType,
-              chatMode: mode,
-              threadId: firstMsg.threadId,
-              messageId: lastMsg.messageId,
-              replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
-            }),
-            firstMsg.threadId,
-          ),
-        );
-        if (openingNewGroupTopic) {
-          // Each group-root message opens an independent topic session, so do
-          // not block unrelated root messages behind this run.
-          releaseQueue();
-        }
-        await runAgentBatch({
-          channel,
-          executor,
-          sessions,
-          sessionCatalog,
-          workspaces,
-          media,
-          commandCatalog,
-          ...(deps.appPaths?.profileDir ? { profileDir: deps.appPaths.profileDir } : {}),
-          batch,
-          controls,
-          cotClient,
-          interruptedRuns,
-          bootId,
-          silentWaitTimings: deps.silentWaitTimings,
-          workingReactionDeferMs: deps.workingReactionDeferMs,
-          callbackAuth,
-          callbackRegistry,
-          terminalActionAuth,
-          activePolicyFingerprints,
-          lastRunModelByScope,
-          openingGroupThreads,
-          pending,
-          scope,
-          mode,
-        });
-      } catch (err) {
-        log.fail('flush', err);
-      } finally {
-        releaseQueue();
-        log.info('flush', 'end');
-      }
-    });
+        mode,
+      }),
   });
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
@@ -520,66 +451,16 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         }).catch((err) => log.fail('comment', err));
       }).catch((err) => log.fail('comment', err));
     },
-    reaction: async (evt) => {
-      const previous = reactionIntakes.get(evt.messageId) ?? Promise.resolve();
-      const task = previous.then(() => withTrace({ msgId: evt.messageId }, async () => {
-        const result = await channel.rawClient.im.v1.message.get({
-          path: { message_id: evt.messageId },
-        });
-        const target = result.data?.items?.[0];
-        const chatId = target?.chat_id;
-        const senderId = target?.sender?.id;
-        if (
-          !chatId || !senderId ||
-          (senderId !== channel.botIdentity?.openId && senderId !== cfg.accounts.app.id)
-        ) {
-          log.info('reaction', 'skip-target', { messageId: evt.messageId, senderId });
-          return;
-        }
-        const mode = await chatModeCache.resolve(channel, chatId);
-        const access = mode === 'p2p'
-          ? canUseDm(controls.profileConfig, controls, evt.operator.openId)
-          : canUseGroup(controls.profileConfig, controls, chatId, evt.operator.openId);
-        if (!access.ok) {
-          log.info('reaction', 'denied', { messageId: evt.messageId, reason: access.reason });
-          return;
-        }
-        const threadId = target.thread_id;
-        const scope = threadId ? `${chatId}:${threadId}` : chatId;
-        pending.push(scope, {
-          messageId: evt.messageId,
-          chatId,
-          chatType: mode === 'p2p' ? 'p2p' : 'group',
-          threadId,
-          senderId: evt.operator.openId,
-          content: `[reaction] ${JSON.stringify({
-            action: evt.action,
-            emojiType: evt.emojiType,
-            operatorOpenId: evt.operator.openId,
-            messageId: evt.messageId,
-          })}`,
-          rawContentType: 'reaction',
-          resources: [],
-          mentions: [],
-          mentionAll: false,
-          mentionedBot: false,
-          createTime: evt.actionTime ?? Date.now(),
-        });
-        log.info('reaction', 'enqueued', { scope, action: evt.action, emojiType: evt.emojiType });
-        if (evt.action === 'added') {
-          // DONE 是飞书的勾选类表情；这里仅表示输入已接受。
-          void channel.addReaction(evt.messageId, 'DONE').catch((err) =>
-            log.warn('reaction', 'ack-failed', { messageId: evt.messageId, err: String(err) }),
-          );
-        }
-      })).catch((err) => log.fail('reaction', err));
-      reactionIntakes.set(evt.messageId, task);
-      try {
-        await task;
-      } finally {
-        if (reactionIntakes.get(evt.messageId) === task) reactionIntakes.delete(evt.messageId);
-      }
-    },
+    reaction: (evt) =>
+      handleReactionIntake({
+        evt,
+        reactionIntakes,
+        channel,
+        appId: cfg.accounts.app.id,
+        controls,
+        chatModeCache,
+        pending,
+      }),
     reconnecting: () => {
       consecutiveReconnects++;
       log.warn('ws', 'reconnecting', { consecutive: consecutiveReconnects });
@@ -794,422 +675,6 @@ function startKnownChatsRefreshTimer(
       clearInterval(timer);
     },
   };
-}
-
-async function sendNonAllowedGroupHint(
-  channel: LarkChannel,
-  chatId: string,
-  replyToMessageId: string,
-): Promise<void> {
-  const text =
-    '当前群尚未加入响应列表，所以 bot 不会处理消息。\n' +
-    'Bot owner/管理员可在本群发 /invite group 加入白名单。';
-  try {
-    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
-  } catch {
-    await channel.send(chatId, { text });
-  }
-}
-
-/**
- * The SDK (@larksuite/channel >= 0.4.1) normalizes a merge_forward whose
- * sub-messages it could not fetch — after its own retries — to this exact
- * sentinel, rather than the empty `<forwarded_messages/>` it emits for a
- * genuinely empty forward. Distinguishing the two is the whole point of that
- * fix: pre-0.4.1 a transient Feishu 5xx/timeout on `im.v1.message.get` was
- * silently indistinguishable from empty, so the agent saw an empty forward and
- * replied "转发内容是空的，请重新转发一次".
- */
-const FORWARD_FETCH_FAILED_CONTENT = '<forwarded_messages status="fetch_failed"/>';
-
-/** True when a message is a merge_forward the SDK failed to fetch (see above). */
-function isForwardFetchFailed(msg: NormalizedMessage): boolean {
-  return (
-    msg.rawContentType === 'merge_forward' &&
-    msg.content.trim() === FORWARD_FETCH_FAILED_CONTENT
-  );
-}
-
-/**
- * Opening a new topic isolates the run as a fresh session. Card-action
- * callbacks always target an existing session via CallbackRegistry, so they
- * must never be treated as a new topic opener even when no threadId exists.
- */
-function isOpeningNewGroupTopic(
-  batch: readonly NormalizedMessage[],
-  sendOpts: { replyInThread?: true },
-  threadId: string | undefined,
-): boolean {
-  return Boolean(
-    sendOpts.replyInThread &&
-      !threadId &&
-      !batch.some((m) => m.rawContentType === 'card_action'),
-  );
-}
-
-const THREAD_MODE_REPROBE_COOLDOWN_MS = 5 * 60_000;
-
-async function sendForwardFetchFailedHint(
-  channel: LarkChannel,
-  chatId: string,
-  sendOpts: { replyTo: string; replyInThread?: boolean },
-): Promise<void> {
-  const text =
-    '这条合并转发的内容没能从飞书拉取到（上游超时/网络抖动，已自动重试仍失败），' +
-    '所以我没收到里面的消息。麻烦稍后重新转发一次。';
-  try {
-    await channel.send(chatId, { text }, sendOpts);
-  } catch {
-    await channel.send(chatId, { text });
-  }
-}
-
-interface OpeningGroupThread {
-  runScope: string;
-  anchorMessageIds: Set<string>;
-  linkedChildScopes: Set<string>;
-  discoveredThreadId?: string;
-  sessionReset?: boolean;
-}
-
-function findMatchingOpeningGroupThread(
-  entries: Set<OpeningGroupThread> | undefined,
-  msg: NormalizedMessage,
-): OpeningGroupThread | undefined {
-  if (!entries || entries.size === 0) return undefined;
-  if (msg.threadId) {
-    for (const entry of entries) {
-      if (entry.discoveredThreadId === msg.threadId) return entry;
-    }
-  }
-  if (msg.rootId) {
-    for (const entry of entries) {
-      if (entry.anchorMessageIds.has(msg.rootId)) return entry;
-    }
-    return undefined;
-  }
-  if (entries.size === 1) {
-    return entries.values().next().value;
-  }
-  return undefined;
-}
-
-interface IntakeDeps {
-  channel: LarkChannel;
-  agent: AgentAdapter;
-  sessions: SessionStore;
-  sessionCatalog?: SessionCatalog;
-  workspaces: WorkspaceStore;
-  activeRuns: ActiveRuns;
-  pending: PendingQueue;
-  msg: NormalizedMessage;
-  controls: Controls;
-  chatModeCache: ChatModeCache;
-  logThreadModeOverride: LogThreadModeOverride;
-  openingGroupThreads: Map<string, Set<OpeningGroupThread>>;
-  executor: RunExecutor;
-  pool: ProcessPool;
-  media: MediaCache;
-  steerWrites: Map<string, Promise<void>>;
-  debounceMs: number;
-}
-
-type LogThreadModeOverride = (input: {
-  chatId: string;
-  resolvedMode: ChatMode;
-  threadId: string;
-}) => void;
-
-async function intakeMessage(deps: IntakeDeps): Promise<void> {
-  const {
-    channel,
-    agent,
-    sessions,
-    sessionCatalog,
-    workspaces,
-    activeRuns,
-    pending,
-    msg,
-    controls,
-    chatModeCache,
-    logThreadModeOverride,
-    openingGroupThreads,
-    executor,
-    pool,
-    media,
-    steerWrites,
-    debounceMs,
-  } = deps;
-  const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
-  // Resolve scope (and underlying chat mode) once at intake — every
-  // downstream consumer keys off these.
-  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
-  // Feishu delivers a sizable fraction of topic-group message events without a
-  // `thread_id` (notably the message that opens a new topic). We route topic
-  // replies (`replyInThread`) and isolate per-topic session scope off it, so a
-  // missing one makes the reply escape into a brand-new topic AND collapses the
-  // scope to the chat level. When getChatMode says this is a topic group but
-  // the event dropped `thread_id`, backfill it from the raw message — the same
-  // recovery the card-click path uses.
-  let threadId = msg.threadId;
-  if (!threadId && resolvedMode === 'topic') {
-    threadId = await lookupMessageThreadId(channel, msg.messageId);
-    if (threadId) {
-      log.info('intake', 'thread-id-backfilled', {
-        chatId: msg.chatId,
-        msgId: msg.messageId,
-        threadId,
-      });
-    }
-  }
-  // Carry the (possibly backfilled) threadId on the message so the batched
-  // flush — which reads `firstMsg.threadId` for reply routing and topic scope —
-  // sees it.
-  const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
-  // Some groups are converted into topic groups after creation. In that state
-  // getChatMode can lag behind the message event shape, so threadId is the
-  // stronger signal for topic-scoped sessions and reply routing.
-  const chatMode = threadId ? 'topic' : resolvedMode;
-  if (
-    threadId &&
-    resolvedMode !== 'topic' &&
-    chatModeCache.invalidateIfStale(msg.chatId, THREAD_MODE_REPROBE_COOLDOWN_MS)
-  ) {
-    logThreadModeOverride({
-      chatId: msg.chatId,
-      resolvedMode,
-      threadId,
-    });
-  }
-  const scope = chatMode === 'topic' && threadId
-    ? `${msg.chatId}:${threadId}`
-    : msg.chatId;
-  log.info('intake', 'enter', {
-    scope,
-    chatType: msg.chatType,
-    chatMode,
-    resolvedMode,
-    threadId,
-    msgId: msg.messageId,
-    sender: msg.senderId,
-    preview,
-    resources: msg.resources.length,
-  });
-
-  const accessDecision =
-    msg.chatType === 'p2p'
-      ? canUseDm(controls.profileConfig, controls, msg.senderId)
-      : canUseGroup(controls.profileConfig, controls, msg.chatId, msg.senderId);
-  if (!accessDecision.ok) {
-    log.info('intake', 'skip-not-allowed-user', {
-      scope,
-      sender: msg.senderId.slice(-6),
-      reason: accessDecision.reason,
-    });
-    if (msg.chatType !== 'p2p' && accessDecision.reason === 'denied-chat' && msg.mentionedBot) {
-      void sendNonAllowedGroupHint(channel, msg.chatId, msg.messageId).catch((err) =>
-        log.warn('intake', 'non-allowed-hint-failed', { err: String(err) }),
-      );
-    }
-    return;
-  }
-
-  // Group-mention policy. p2p is always unrestricted; in groups (regular and
-  // topic) we drop messages that don't @bot when the user has opted into the
-  // quiet-by-default behavior. A per-chat override (set from /config's group
-  // picker) takes priority over the global setting, so one group can respond
-  // to everything while others stay @-only (or vice versa). Slash commands are
-  // NOT exempt — the user chose strict mode so the group stays uniformly quiet
-  // unless mentioned. @全员 is already filtered by SDK
-  // (`respondToMentionAll: false`), so any event reaching here is either
-  // targeted or undirected chatter.
-  if (
-    msg.chatType !== 'p2p' &&
-    requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
-    !msg.mentionedBot
-  ) {
-    log.info('intake', 'skip-no-mention', { scope, chatType: msg.chatType });
-    return;
-  }
-
-  // A merge_forward whose sub-messages the SDK could not fetch (transient
-  // upstream failure, already retried inside @larksuite/channel) arrives as the
-  // fetch_failed sentinel. Feeding it to the agent would read as an empty
-  // forward, so surface a recoverable hint and skip the run — the user can
-  // resend once the upstream recovers.
-  if (isForwardFetchFailed(emsg)) {
-    log.warn('intake', 'forward-fetch-failed', {
-      scope,
-      msgId: emsg.messageId,
-      chatType: emsg.chatType,
-    });
-    await sendForwardFetchFailedHint(
-      channel,
-      emsg.chatId,
-      replySendOpts({
-        chatType: emsg.chatType,
-        chatMode,
-        threadId,
-        messageId: emsg.messageId,
-        replyInThreadInGroup: getReplyInThreadInGroup(controls.cfg),
-      }),
-    ).catch((err) =>
-      log.warn('intake', 'forward-fetch-failed-hint-failed', { err: String(err) }),
-    );
-    return;
-  }
-
-  const canFallbackToGroupScope = resolvedMode === 'group' && Boolean(threadId);
-  const matchedOpening = canFallbackToGroupScope
-    ? findMatchingOpeningGroupThread(openingGroupThreads.get(msg.chatId), emsg)
-    : undefined;
-  if (matchedOpening && threadId && !matchedOpening.discoveredThreadId) {
-    matchedOpening.discoveredThreadId = threadId;
-  }
-
-  const commandContext: Parameters<typeof tryHandleCommand>[0] = {
-    channel,
-    msg: emsg,
-    scope,
-    chatMode,
-    ...(canFallbackToGroupScope ? { fallbackGroupScope: msg.chatId } : {}),
-    ...(matchedOpening
-      ? {
-          fallbackActiveGroupScope: matchedOpening.runScope,
-          onFallbackSessionReset: () => {
-            matchedOpening.sessionReset = true;
-          },
-        }
-      : {}),
-    sessions,
-    workspaces,
-    agent,
-    activeRuns,
-    sessionCatalog,
-    sessionCatalogIdentity: await commandSessionCatalogIdentity({
-      msg: emsg,
-      scope,
-      mode: chatMode,
-      workspaces,
-      controls,
-      access: accessDecision,
-    }),
-    runExecutor: executor,
-    processPool: pool,
-    controls,
-  };
-  const handled = await tryHandleCommand(commandContext);
-  if (handled) {
-    const dropped = pending.cancel(scope);
-    log.info('intake', 'command', { scope, droppedPending: dropped.length });
-    return;
-  }
-
-  if (matchedOpening) {
-    matchedOpening.linkedChildScopes.add(scope);
-    pending.block(scope);
-  }
-
-  // Native real-time steering: when a run is already active on this exact
-  // scope and the adapter supports steer(), inject non-slash follow-up
-  // messages directly into the running turn. Serialize the full per-scope
-  // steer preparation + delivery + fallback push so rapid messages (e.g. an
-  // attachment download followed by plain text) never reorder, and never jump
-  // ahead of messages already queued in `pending`.
-  const shouldAttemptSteer =
-    getBusyMessageMode(controls.cfg) === 'steer' &&
-    !matchedOpening &&
-    !isSlashPrefixedMessage(emsg, channel.botIdentity) &&
-    Boolean(activeRuns.get(scope)?.run.steer);
-  if (shouldAttemptSteer || steerWrites.has(scope)) {
-    await enqueueScopeChain(steerWrites, scope, async () => {
-      const current =
-        getBusyMessageMode(controls.cfg) === 'steer' &&
-        !matchedOpening &&
-        !isSlashPrefixedMessage(emsg, channel.botIdentity) &&
-        !pending.has(scope)
-          ? activeRuns.get(scope)
-          : undefined;
-      if (current && !current.interrupted && current.run.steer) {
-        try {
-          const steerResourceItems = emsg.resources.map((r) => ({
-            messageId: emsg.messageId,
-            resource: r,
-          }));
-          const steerAttachments = await media.resolve(steerResourceItems, {
-            ...controls.profileConfig.attachments,
-            cacheMaxBytes: undefined,
-          });
-          const steerAttachmentNotice = renderAttachmentNotice(steerAttachments);
-          if (steerAttachmentNotice) {
-            log.info('attachment', 'notice', { text: steerAttachmentNotice });
-          }
-          const quotes: QuotedContext[] = [];
-          const quoteTarget = replyQuoteTargetForMessage(emsg, chatMode);
-          if (quoteTarget) {
-            const quoted = await fetchQuotedContext(channel, quoteTarget);
-            if (quoted) {
-              quotes.push(quoted);
-              log.info('quote', 'fetched', {
-                messageId: quoteTarget,
-                type: quoted.rawContentType,
-                contentChars: quoted.content.length,
-              });
-            }
-          }
-          const builtSteer = buildPrompt(
-            [emsg],
-            steerAttachments,
-            quotes,
-            [],
-            channel.botIdentity,
-            [STEER_INSTRUCTION],
-            controls.profileConfig.agentKind,
-          );
-          const steerImages =
-            controls.profileConfig.agentKind === 'codex' ||
-            controls.profileConfig.agentKind === 'antigravity'
-              ? acceptedImagePaths(steerAttachments)
-              : [];
-          const latest = activeRuns.get(scope);
-          const accepted =
-            latest &&
-            latest === current &&
-            !latest.interrupted &&
-            latest.run.steer &&
-            !pending.has(scope) &&
-            getBusyMessageMode(controls.cfg) === 'steer'
-              ? await latest.run.steer(
-                  builtSteer.prompt,
-                  steerImages.length > 0 ? { images: steerImages } : undefined,
-                )
-              : false;
-          if (accepted) {
-            void addSteerReaction(channel, emsg.messageId);
-            log.info('intake', 'steer', {
-              scope,
-              msgId: emsg.messageId,
-              attachments: steerAttachments.length,
-              quotes: quotes.length,
-            });
-            return;
-          }
-        } catch (err) {
-          log.warn('intake', 'steer-failed', {
-            scope,
-            msgId: emsg.messageId,
-            err: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-      const size = pending.push(scope, emsg);
-      log.info('intake', 'queued', { scope, queueSize: size, debounceMs });
-    });
-    return;
-  }
-
-  const size = pending.push(scope, emsg);
-  log.info('intake', 'queued', { scope, queueSize: size, debounceMs });
 }
 
 interface RunBatchDeps {
@@ -1428,31 +893,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // Follow-ups in a topic opened this way get their own scope and pull the
   // thread as context, same as any topic-group conversation.
   const runScope = openingNewGroupTopic ? `${chatId}:opening:${lastMsg.messageId}` : scope;
-  const openingEntry: OpeningGroupThread | undefined = openingNewGroupTopic
-    ? {
-        runScope,
-        anchorMessageIds: new Set(batch.map((m) => m.messageId)),
-        linkedChildScopes: new Set<string>(),
-      }
+  const openingHandle = openingNewGroupTopic
+    ? registerOpeningGroupThread(openingGroupThreads, chatId, runScope, batch)
     : undefined;
-  if (openingEntry) {
-    let entries = openingGroupThreads.get(chatId);
-    if (!entries) {
-      entries = new Set<OpeningGroupThread>();
-      openingGroupThreads.set(chatId, entries);
-    }
-    entries.add(openingEntry);
-  }
+  const openingEntry = openingHandle?.entry;
   const releaseOpeningEntry = (): void => {
-    if (!openingEntry) return;
-    const entries = openingGroupThreads.get(chatId);
-    if (entries) {
-      entries.delete(openingEntry);
-      if (entries.size === 0) openingGroupThreads.delete(chatId);
-    }
-    for (const childScope of openingEntry.linkedChildScopes) {
-      pending.unblock(childScope);
-    }
+    openingHandle?.release(pending);
   };
 
   try {
@@ -1592,22 +1038,41 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } else {
     log.info('session', 'fresh', { scope: runScope, cwd });
   }
-  let observedSystemEvent: Extract<AgentEvent, { type: 'system' }> | undefined;
-  let boundTopic:
-    | { threadId: string; scope: string; policy: RunPolicyAllow }
-    | undefined;
+  const topicBinder = createOpenedTopicBinder({
+    openingNewGroupTopic,
+    openingEntry,
+    channel,
+    chatId,
+    runScope,
+    runId: execution.runId,
+    anchorMessageId: lastMsg.messageId,
+    scopeContext,
+    attachments,
+    prompt,
+    cwd,
+    accessDecision,
+    capability,
+    controls,
+    sessions,
+    sessionCatalog,
+    workspaces,
+    lastRunModelByScope,
+    modelSelection,
+    callbackRegistry,
+  });
   const recordSession = (evt: AgentEvent): void => {
     if (evt.type === 'system' && (evt.sessionId || evt.threadId)) {
-      observedSystemEvent = evt;
+      topicBinder.observeSystemEvent(evt);
     }
+    const bound = topicBinder.getBoundTopic();
     if (openingNewGroupTopic) {
-      if (boundTopic && !openingEntry?.sessionReset) {
+      if (bound && !openingEntry?.sessionReset) {
         recordRunSessionEvent({
-          scopeId: boundTopic.scope,
+          scopeId: bound.scope,
           sessions,
           sessionCatalog,
           capability,
-          policy: boundTopic.policy,
+          policy: bound.policy,
           event: evt,
         });
       }
@@ -1622,12 +1087,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
     }
     if (evt.type === 'system' && evt.sessionId) {
-      log.info('session', 'set', { scope: boundTopic?.scope ?? runScope, sessionId: evt.sessionId });
+      log.info('session', 'set', { scope: bound?.scope ?? runScope, sessionId: evt.sessionId });
     }
-    // Ground truth for "which model is actually running": claude reports the
-    // model it loaded in its init event. Logging requested-vs-actual reveals
-    // whether the --model pin took effect or claude silently fell back (e.g.
-    // an id this claude build/account doesn't recognize).
     if (evt.type === 'system' && evt.model) {
       log.info('session', 'model', {
         requested: requestedModel ?? 'default',
@@ -1635,89 +1096,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
     }
     if (evt.type === 'system' && evt.threadId) {
-      log.info('session', 'set-thread', { scope: boundTopic?.scope ?? runScope, threadId: evt.threadId });
+      log.info('session', 'set-thread', { scope: bound?.scope ?? runScope, threadId: evt.threadId });
     }
   };
-  const tryBindOpenedTopic = async (
-    replyMessageId?: string,
-    opts?: { allowAnchorLookup?: boolean },
-  ): Promise<void> => {
-    if (!openingNewGroupTopic || openingEntry?.sessionReset) return;
-    if (boundTopic) {
-      if (observedSystemEvent) {
-        recordRunSessionEvent({
-          scopeId: boundTopic.scope,
-          sessions,
-          sessionCatalog,
-          capability,
-          policy: boundTopic.policy,
-          event: observedSystemEvent,
-        });
-      }
-      return;
-    }
-    let resolvedThreadId = openingEntry?.discoveredThreadId;
-    if (!resolvedThreadId && replyMessageId) {
-      resolvedThreadId = await lookupMessageThreadId(channel, replyMessageId);
-    }
-    if (!resolvedThreadId && opts?.allowAnchorLookup) {
-      resolvedThreadId = await lookupMessageThreadId(channel, lastMsg.messageId);
-    }
-    if (!resolvedThreadId) return;
-    const topicScope = `${chatId}:${resolvedThreadId}`;
-    const topicPolicy = evaluateRunPolicy({
-      scope: { ...scopeContext, threadId: resolvedThreadId },
-      attachments: policyAttachments,
-      prompt,
-      requestedCwd: cwd,
-      cwdRealpath: cwd,
-      access: accessDecision,
-      capability,
-      profileConfig: controls.profileConfig,
-      now: Date.now(),
-      codexHome: controls.profileConfig.codex?.codexHome,
-      inheritCodexHome: controls.profileConfig.codex?.inheritCodexHome,
-    });
-    if (!topicPolicy.ok) return;
-    if (workspaces.cwdFor(chatId) && !workspaces.cwdFor(topicScope)) {
-      workspaces.setCwd(topicScope, cwd);
-    }
-    const groupIdle = sessions.getIdleTimeoutMinutes(chatId);
-    if (groupIdle !== undefined && sessions.getIdleTimeoutMinutes(topicScope) === undefined) {
-      sessions.setIdleTimeoutMinutes(topicScope, groupIdle);
-    }
-    lastRunModelByScope.set(topicScope, modelSelection);
-    if (observedSystemEvent) {
-      recordRunSessionEvent({
-        scopeId: topicScope,
-        sessions,
-        sessionCatalog,
-        capability,
-        policy: topicPolicy,
-        event: observedSystemEvent,
-      });
-    }
-    if (callbackRegistry) {
-      await callbackRegistry
-        .rebindRunScope(execution.runId, topicScope, topicPolicy.policyFingerprint)
-        .catch((err) => {
-          log.warn('callback-registry', 'rebind-topic-scope-failed', {
-            scope: topicScope,
-            runId: execution.runId,
-            err: err instanceof Error ? err.message : String(err),
-          });
-        });
-    }
-    boundTopic = { threadId: resolvedThreadId, scope: topicScope, policy: topicPolicy };
-    if (openingEntry) openingEntry.discoveredThreadId = resolvedThreadId;
-    log.info('session', 'topic-bound', {
-      fromScope: runScope,
-      scope: topicScope,
-      threadId: resolvedThreadId,
-      ...(observedSystemEvent?.sessionId ? { sessionId: observedSystemEvent.sessionId } : {}),
-      ...(observedSystemEvent?.threadId ? { agentThreadId: observedSystemEvent.threadId } : {}),
-    });
-  };
+  const tryBindOpenedTopic = topicBinder.tryBind;
 
   // Resolve idle-timeout for this run: scope override (on SessionEntry) wins
   // over global default (preferences). 0 / undefined = no watchdog.
@@ -1742,7 +1124,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
   const buildCardRenderOptions = (): RunCardRenderOptions => {
-    const terminalScope = boundTopic?.scope ?? (openingNewGroupTopic ? chatId : scope);
+    const terminalScope = topicBinder.getBoundTopic()?.scope ?? (openingNewGroupTopic ? chatId : scope);
     return {
       ...(callbackAuth
         ? {
@@ -1932,7 +1314,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } catch (err) {
     log.fail('stream', err);
   } finally {
-    if (openingNewGroupTopic && !boundTopic && !openingEntry?.sessionReset) {
+    if (openingNewGroupTopic && !topicBinder.getBoundTopic() && !openingEntry?.sessionReset) {
       await tryBindOpenedTopic(undefined, { allowAnchorLookup: true }).catch((err) => {
         log.warn('session', 'topic-bind-finally-failed', {
           scope: runScope,
@@ -1954,22 +1336,4 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     workingReaction.clear();
   }
-}
-
-function enqueueScopeChain<T>(
-  chains: Map<string, Promise<void>>,
-  key: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  const previous = chains.get(key) ?? Promise.resolve();
-  const run = previous.then(task, task);
-  const tail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  chains.set(key, tail);
-  void tail.then(() => {
-    if (chains.get(key) === tail) chains.delete(key);
-  });
-  return run;
 }

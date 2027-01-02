@@ -54,18 +54,19 @@ describe('/reconnect profile lifecycle', () => {
   });
 
   it('guards direct bridge disconnects and IM commands with the current profile runtime context', async () => {
-    const source = await readFile(new URL('../../../src/bot/channel.ts', import.meta.url), 'utf8');
-    const disconnectBlock = source.slice(
-      source.indexOf('disconnect: async () => {'),
-      source.indexOf('async function commandSessionCatalogIdentity'),
+    const channelSource = await readFile(new URL('../../../src/bot/channel.ts', import.meta.url), 'utf8');
+    const intakeSource = await readFile(new URL('../../../src/bot/intake.ts', import.meta.url), 'utf8');
+    const disconnectBlock = channelSource.slice(
+      channelSource.indexOf('disconnect: async () => {'),
+      channelSource.indexOf('function startKnownChatsRefreshTimer'),
     );
 
-    expect(source).toContain("activeRuns.pauseNewRuns('bridge-disconnect')");
+    expect(channelSource).toContain("activeRuns.pauseNewRuns('bridge-disconnect')");
     expect(disconnectBlock).not.toContain('resumeNewRuns');
     expect(disconnectBlock).toContain('await Promise.allSettled([');
     expect(disconnectBlock).toContain('channel.disconnect()');
     expect(disconnectBlock).toContain('activeRuns.stopAll()');
-    expect(source).toContain('sessionCatalogIdentity: await commandSessionCatalogIdentity({');
+    expect(intakeSource).toContain('sessionCatalogIdentity: await commandSessionCatalogIdentity({');
   });
 });
 

@@ -54,14 +54,15 @@ describe('Claude IM regression boundaries', () => {
   });
 
   it('documents the private intake policy that drops @all and undirected group chatter', async () => {
-    const source = await readFile(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
+    const channelSource = await readFile(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
+    const intakeSource = await readFile(join(process.cwd(), 'src/bot/intake.ts'), 'utf8');
 
-    expect(source).toContain('respondToMentionAll: false');
+    expect(channelSource).toContain('respondToMentionAll: false');
     // The group-mention gate honors a per-chat override first, then the global
     // setting (both resolved by requireMentionForChat).
-    expect(source).toContain('requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId)');
-    expect(source).toContain('!msg.mentionedBot');
-    expect(source).toContain('msg.chatType !== \'p2p\'');
+    expect(intakeSource).toContain('requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId)');
+    expect(intakeSource).toContain('!msg.mentionedBot');
+    expect(intakeSource).toContain('msg.chatType !== \'p2p\'');
   });
 });
 
